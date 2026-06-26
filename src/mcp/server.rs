@@ -1,0 +1,444 @@
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+use anyhow::anyhow;
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::*,
+    serde_json,
+    service::{NotificationContext, QuitReason},
+    tool, tool_router,
+};
+use tokio::sync::{Notify, OnceCell};
+
+use super::params::{
+    EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
+    TraverseParams,
+};
+use crate::{
+    config::Config,
+    db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
+    indexer,
+    watcher::FileWatcher,
+};
+
+const INSTRUCTIONS: &str = include_str!("instructions.md");
+
+pub struct GraphServer {
+    /// Resolved absolute path to the project root directory.
+    project_root: OnceLock<PathBuf>,
+    /// Graph database opened once and shared with background tasks.
+    store: OnceCell<Arc<GraphStore>>,
+    /// File watcher; kept alive as long as the server runs.
+    _watcher: OnceLock<FileWatcher>,
+    config: Config,
+    shutdown: Arc<Notify>,
+
+    #[allow(dead_code)]
+    tool_router: ToolRouter<GraphServer>,
+}
+
+#[tool_router]
+impl GraphServer {
+    pub fn new(config: Config) -> Self {
+        GraphServer {
+            project_root: OnceLock::new(),
+            store: OnceCell::new(),
+            _watcher: OnceLock::new(),
+            config,
+            shutdown: Arc::new(Notify::new()),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Drives the MCP server to completion over stdio.
+    pub async fn run(self) -> anyhow::Result<()> {
+        let shutdown = Arc::clone(&self.shutdown);
+        let service = self.serve(rmcp::transport::stdio()).await?;
+        tracing::info!("graphlite-mcp listening; project root resolves on initialize");
+
+        tokio::select! {
+            result = service.waiting() => {
+                match &result {
+                    Ok(QuitReason::Closed | QuitReason::Cancelled) => {
+                        tracing::debug!(reason = ?result, "server stopped");
+                    }
+                    Ok(QuitReason::JoinError(e)) => {
+                        tracing::warn!(error = %e, "server send task failed");
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::error!(error = %e, "server loop panicked");
+                    }
+                }
+                result.map(|_| ()).map_err(anyhow::Error::from)
+            }
+            _ = shutdown.notified() => {
+                tokio::task::yield_now().await;
+                Err(anyhow!("exiting: initialization failed (see logs)"))
+            }
+        }
+    }
+
+    /// Returns the shared graph store, returning an error when not yet initialized.
+    async fn store(&self) -> Result<&Arc<GraphStore>, McpError> {
+        self.store.get().ok_or_else(|| {
+            tool_err_mcp("graph store not yet initialized; wait for on_initialized to complete")
+        })
+    }
+
+    // ----- MCP tools -----
+
+    /// Re-scans the project (or a specific path) and updates the graph.
+    #[tool(
+        description = "Triggers a re-scan of the project (or a specific path). Runs incrementally: skips files unchanged since the last index. Call without arguments to scan everything."
+    )]
+    async fn graph_index(
+        &self,
+        Parameters(p): Parameters<IndexParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.store().await?;
+        let root = self
+            .project_root
+            .get()
+            .ok_or_else(|| tool_err_mcp("project root not resolved"))?;
+
+        let target = if let Some(rel) = p.path {
+            root.join(&rel)
+        } else {
+            root.clone()
+        };
+
+        let store_clone = Arc::clone(store);
+        let result = tokio::spawn(async move {
+            indexer::scan_project(&target, &store_clone).await
+        })
+        .await
+        .map_err(|e| tool_err_mcp(format!("scan task panicked: {e}")))?;
+
+        match result {
+            Ok(()) => {
+                let stats = store.stats().await.map_err(|e| tool_err_mcp(e.to_string()))?;
+                Ok(CallToolResult::success(vec![Content::text(
+                    serde_json::to_string(&stats).unwrap_or_default(),
+                )]))
+            }
+            Err(e) => tool_err(e),
+        }
+    }
+
+    /// Returns aggregate statistics for the code graph.
+    #[tool(
+        description = "Returns node/edge/file counts for the code graph, broken down by language and kind. Call this first to check if the graph is populated."
+    )]
+    async fn graph_stats(
+        &self,
+        Parameters(_): Parameters<EmptyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.store().await?;
+        let stats = store.stats().await.map_err(|e| tool_err_mcp(e.to_string()))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&stats).unwrap_or_default(),
+        )]))
+    }
+
+    /// Finds nodes by name prefix.
+    #[tool(
+        description = "Finds code symbols whose name starts with the given prefix. Optional language and kind filters narrow the result. Returns fqn, file, and line for each match."
+    )]
+    async fn graph_find(
+        &self,
+        Parameters(p): Parameters<FindParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if p.name.trim().is_empty() {
+            return tool_err("name must not be blank");
+        }
+        let language = p
+            .language
+            .as_deref()
+            .map(|s| s.parse::<Language>())
+            .transpose()
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let kind = p
+            .kind
+            .as_deref()
+            .map(|s| s.parse::<NodeKind>())
+            .transpose()
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let limit = p.limit.unwrap_or(20).clamp(1, 100);
+
+        let store = self.store().await?;
+        let nodes = store
+            .find_nodes(&p.name, language, kind, limit)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&nodes).unwrap_or_default(),
+        )]))
+    }
+
+    /// Returns all symbols in a source file, ordered by line.
+    #[tool(
+        description = "Returns all code symbols in the given source file, ordered by line. Use the project-relative path (e.g. 'src/db/store.rs')."
+    )]
+    async fn graph_file_symbols(
+        &self,
+        Parameters(p): Parameters<FileSymbolsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.store().await?;
+        let nodes = store
+            .file_symbols(&p.file)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&nodes).unwrap_or_default(),
+        )]))
+    }
+
+    /// Returns nodes that have an edge pointing to the given FQN.
+    #[tool(
+        description = "Returns nodes that import or contain-edge-point-to the given FQN. Useful for finding all callers or all files that import a module."
+    )]
+    async fn graph_callers(
+        &self,
+        Parameters(p): Parameters<FqnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.store().await?;
+        let callers = store
+            .callers(&p.fqn)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&callers).unwrap_or_default(),
+        )]))
+    }
+
+    /// Returns all outgoing edges (imports, contains) from the given FQN.
+    #[tool(
+        description = "Returns all outgoing edges from the node with the given FQN: what it contains, imports, or implements."
+    )]
+    async fn graph_callees(
+        &self,
+        Parameters(p): Parameters<FqnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let store = self.store().await?;
+        let callees = store
+            .callees(&p.fqn)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let body: Vec<_> = callees
+            .iter()
+            .map(|(fqn, kind, conf)| {
+                serde_json::json!({ "to_fqn": fqn, "kind": kind.to_string(), "confidence": conf.to_string() })
+            })
+            .collect();
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&body).unwrap_or_default(),
+        )]))
+    }
+
+    /// Returns direct in/out neighbors of the node with the given FQN.
+    #[tool(
+        description = "Returns immediate in/out neighbors of a node. Lighter than graph_traverse for single-hop lookups. Optional kind filter: 'contains', 'imports', or 'implements'."
+    )]
+    async fn graph_neighbors(
+        &self,
+        Parameters(p): Parameters<NeighborsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let kind = p
+            .kind
+            .as_deref()
+            .map(|s| s.parse::<EdgeKind>())
+            .transpose()
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let store = self.store().await?;
+        let neighbors = store
+            .neighbors(&p.fqn, kind)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+
+        let outgoing: Vec<_> = neighbors
+            .outgoing
+            .iter()
+            .map(|(fqn, kind)| serde_json::json!({ "to_fqn": fqn, "kind": kind.to_string() }))
+            .collect();
+        let incoming: Vec<_> = neighbors
+            .incoming
+            .iter()
+            .map(|(node, kind)| serde_json::json!({ "from_node": node, "kind": kind.to_string() }))
+            .collect();
+
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&serde_json::json!({ "outgoing": outgoing, "incoming": incoming }))
+                .unwrap_or_default(),
+        )]))
+    }
+
+    /// Runs BFS traversal from the given FQN.
+    #[tool(
+        description = "BFS traversal from a start FQN. direction: 'out' (default), 'in', or 'both'. depth: 1-5 (default 2). Returns all reachable nodes and traversed edges."
+    )]
+    async fn graph_traverse(
+        &self,
+        Parameters(p): Parameters<TraverseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let direction = TraverseDir::from(p.direction.as_deref());
+        let depth = p.depth.unwrap_or(2).clamp(1, 5) as u32;
+
+        let store = self.store().await?;
+        let result = store
+            .traverse(&p.fqn, direction, depth)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+
+        let edges: Vec<_> = result
+            .edges
+            .iter()
+            .map(|(from, to, kind)| {
+                serde_json::json!({ "from_fqn": from, "to_fqn": to, "kind": kind.to_string() })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "start_fqn": result.start_fqn,
+            "nodes": result.nodes,
+            "edges": edges,
+        });
+
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&body).unwrap_or_default(),
+        )]))
+    }
+
+    /// Returns the top-N nodes by total edge degree.
+    #[tool(
+        description = "Returns the top-N nodes by total edge degree (in + out). These are the architectural hotspots. High out_degree = depends on many things. High in_degree = depended on by many things."
+    )]
+    async fn graph_hubs(
+        &self,
+        Parameters(p): Parameters<HubsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let top_n = p.top_n.unwrap_or(10).clamp(1, 50);
+        let store = self.store().await?;
+        let hubs = store
+            .hubs(top_n)
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&hubs).unwrap_or_default(),
+        )]))
+    }
+}
+
+impl ServerHandler for GraphServer {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("graphlite-mcp", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS.to_string())
+    }
+
+    #[allow(deprecated)]
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        // Guarding against double-initialization
+        if self.store.initialized() {
+            return;
+        }
+
+        let peer = context.peer.peer_info();
+        let supports_roots = peer.is_some_and(|info| info.capabilities.roots.is_some());
+        const LIST_ROOTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let root_uris = if supports_roots {
+            match tokio::time::timeout(LIST_ROOTS_TIMEOUT, context.peer.list_roots()).await {
+                Ok(Ok(result)) => result.roots.into_iter().map(|r| r.uri).collect::<Vec<_>>(),
+                Ok(Err(e)) => {
+                    tracing::warn!("list_roots failed: {e}");
+                    vec![]
+                }
+                Err(_) => {
+                    tracing::warn!("list_roots timed out; falling back to CWD");
+                    vec![]
+                }
+            }
+        } else {
+            vec![]
+        };
+
+        let project_path = match self.config.resolve_project_path(&root_uris) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("fatal: {e}");
+                let _ = context
+                    .peer
+                    .notify_logging_message(LoggingMessageNotificationParam::new(
+                        LoggingLevel::Error,
+                        serde_json::json!(e.to_string()),
+                    ))
+                    .await;
+                self.shutdown.notify_one();
+                return;
+            }
+        };
+
+        let root = PathBuf::from(&project_path);
+        let db_path = self.config.db_path_for(&project_path);
+        tracing::info!(root = %root.display(), db = ?db_path, "resolved paths");
+
+        let _ = self.project_root.set(root.clone());
+
+        // Opening the database (creates it if absent)
+        let store = match GraphStore::open(&db_path).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::error!("failed to open graph store: {e}");
+                self.shutdown.notify_one();
+                return;
+            }
+        };
+        let _ = self.store.set(Arc::clone(&store));
+
+        // Starting the background scan if configured
+        if self.config.scan_on_start {
+            let root_clone = root.clone();
+            let store_clone = Arc::clone(&store);
+            tokio::spawn(async move {
+                if let Err(e) = indexer::scan_project(&root_clone, &store_clone).await {
+                    tracing::error!("background scan failed: {e}");
+                }
+            });
+        }
+
+        // Starting the file watcher if configured
+        if self.config.watch {
+            match FileWatcher::spawn(root, Arc::clone(&store)) {
+                Ok(w) => {
+                    if self._watcher.set(w).is_err() {
+                        tracing::warn!("watcher already set");
+                    } else {
+                        tracing::info!("file watcher started");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("file watcher failed to start: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn tool_err(msg: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
+    let mut result = CallToolResult::success(vec![Content::text(msg.to_string())]);
+    result.is_error = Some(true);
+    Ok(result)
+}
+
+fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
+    McpError::new(
+        rmcp::model::ErrorCode::INTERNAL_ERROR,
+        msg.to_string(),
+        None,
+    )
+}
