@@ -1,7 +1,7 @@
 use anyhow::Result;
 use libsql::Value;
 
-use super::types::{Confidence, Edge, EdgeKind, Language, Node, NodeKind};
+use super::types::{Confidence, EdgeKind, Language, Node, NodeKind};
 
 /// Returns the current Unix timestamp in whole seconds.
 pub(super) fn unix_secs() -> i64 {
@@ -37,38 +37,15 @@ pub(super) fn parse_node_row(row: &libsql::Row) -> Result<Node> {
         line,
         col,
         language: lang_str.parse::<Language>().unwrap_or(Language::Rust),
-        confidence: conf_str.parse::<Confidence>().unwrap_or(Confidence::Extracted),
-        indexed_at,
-    })
-}
-
-/// Deserializes an edge row from a database query result.
-///
-/// Expects columns: 0=id, 1=from_id, 2=to_fqn, 3=kind, 4=confidence, 5=indexed_at.
-#[allow(dead_code)]
-pub(super) fn parse_edge_row(row: &libsql::Row) -> Result<Edge> {
-    let id: i64 = row.get(0)?;
-    let from_id: i64 = row.get(1)?;
-    let to_fqn: String = row.get(2)?;
-    let kind_str: String = row.get(3)?;
-    let conf_str: String = row.get(4)?;
-    let indexed_at: i64 = row.get(5)?;
-
-    Ok(Edge {
-        id,
-        from_id,
-        to_fqn,
-        kind: kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains),
-        confidence: conf_str.parse::<Confidence>().unwrap_or(Confidence::Extracted),
+        confidence: conf_str
+            .parse::<Confidence>()
+            .unwrap_or(Confidence::Extracted),
         indexed_at,
     })
 }
 
 /// Fetches a single node by FQN, returning None when not found.
-pub(super) async fn get_node_by_fqn(
-    conn: &libsql::Connection,
-    fqn: &str,
-) -> Result<Option<Node>> {
+pub(super) async fn get_node_by_fqn(conn: &libsql::Connection, fqn: &str) -> Result<Option<Node>> {
     let mut rows = conn
         .query(
             "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
@@ -83,10 +60,7 @@ pub(super) async fn get_node_by_fqn(
 }
 
 /// Fetches a single node by database identifier, returning None when not found.
-pub(super) async fn get_node_by_id(
-    conn: &libsql::Connection,
-    id: i64,
-) -> Result<Option<Node>> {
+pub(super) async fn get_node_by_id(conn: &libsql::Connection, id: i64) -> Result<Option<Node>> {
     let mut rows = conn
         .query(
             "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
@@ -147,14 +121,4 @@ pub(super) async fn get_edges_to(
         out.push((from_id, from_fqn, kind));
     }
     Ok(out)
-}
-
-/// Builds a placeholder list for use in an IN clause: "(?, ?, ...)".
-#[allow(dead_code)]
-pub(super) fn placeholders(n: usize) -> String {
-    if n == 0 {
-        return "()".to_owned();
-    }
-    let inner = std::iter::repeat_n("?", n).collect::<Vec<_>>().join(", ");
-    format!("({inner})")
 }

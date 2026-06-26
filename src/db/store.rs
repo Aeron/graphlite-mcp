@@ -8,11 +8,13 @@ use anyhow::Result;
 use libsql::{Builder, Database, Value};
 
 use super::{
-    helpers::{get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_node_row, unix_secs},
+    helpers::{
+        get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_node_row, unix_secs,
+    },
     migrations,
     types::{
-        Confidence, EdgeKind, EdgeWithNode, FileEntry, GraphStats, Language, Neighbors,
-        Node, NodeKind, NodeWithDegree, ParseResult, TraverseDir, TraverseNode, TraverseResult,
+        Confidence, EdgeKind, EdgeWithNode, GraphStats, Language, Neighbors, Node, NodeKind,
+        NodeWithDegree, ParseResult, TraverseDir, TraverseNode, TraverseResult,
     },
 };
 
@@ -241,8 +243,15 @@ impl GraphStore {
             let kind_str: String = row.get(11)?;
             let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
             let conf_str: String = row.get(12)?;
-            let confidence = conf_str.parse::<Confidence>().unwrap_or(Confidence::Extracted);
-            out.push(EdgeWithNode { from_node, to_fqn, kind, confidence });
+            let confidence = conf_str
+                .parse::<Confidence>()
+                .unwrap_or(Confidence::Extracted);
+            out.push(EdgeWithNode {
+                from_node,
+                to_fqn,
+                kind,
+                confidence,
+            });
         }
         Ok(out)
     }
@@ -266,7 +275,9 @@ impl GraphStore {
             let kind_str: String = row.get(1)?;
             let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
             let conf_str: String = row.get(2)?;
-            let confidence = conf_str.parse::<Confidence>().unwrap_or(Confidence::Extracted);
+            let confidence = conf_str
+                .parse::<Confidence>()
+                .unwrap_or(Confidence::Extracted);
             out.push((to_fqn, kind, confidence));
         }
         Ok(out)
@@ -379,14 +390,14 @@ impl GraphStore {
                 let out_edges = get_edges_from(&conn, id).await?;
                 for (to_fqn, kind) in out_edges {
                     result_edges.push((fqn.clone(), to_fqn.clone(), kind));
-                    if let Some(target) = get_node_by_fqn(&conn, &to_fqn).await? {
-                        if visited.insert(target.id) {
-                            result_nodes.push(TraverseNode {
-                                node: target.clone(),
-                                depth: depth + 1,
-                            });
-                            queue.push_back((target.id, target.fqn, depth + 1));
-                        }
+                    if let Some(target) = get_node_by_fqn(&conn, &to_fqn).await?
+                        && visited.insert(target.id)
+                    {
+                        result_nodes.push(TraverseNode {
+                            node: target.clone(),
+                            depth: depth + 1,
+                        });
+                        queue.push_back((target.id, target.fqn, depth + 1));
                     }
                 }
             }
@@ -395,14 +406,14 @@ impl GraphStore {
                 let in_edges = get_edges_to(&conn, &fqn).await?;
                 for (caller_id, caller_fqn, kind) in in_edges {
                     result_edges.push((caller_fqn.clone(), fqn.clone(), kind));
-                    if let Some(caller) = get_node_by_id(&conn, caller_id).await? {
-                        if visited.insert(caller.id) {
-                            result_nodes.push(TraverseNode {
-                                node: caller.clone(),
-                                depth: depth + 1,
-                            });
-                            queue.push_back((caller.id, caller_fqn, depth + 1));
-                        }
+                    if let Some(caller) = get_node_by_id(&conn, caller_id).await?
+                        && visited.insert(caller.id)
+                    {
+                        result_nodes.push(TraverseNode {
+                            node: caller.clone(),
+                            depth: depth + 1,
+                        });
+                        queue.push_back((caller.id, caller_fqn, depth + 1));
                     }
                 }
             }
@@ -451,13 +462,25 @@ impl GraphStore {
         let conn = self.db.connect()?;
 
         let mut rows = conn.query("select count(*) from nodes", ()).await?;
-        let total_nodes: i64 = rows.next().await?.map(|r| r.get(0).unwrap_or(0)).unwrap_or(0);
+        let total_nodes: i64 = rows
+            .next()
+            .await?
+            .map(|r| r.get(0).unwrap_or(0))
+            .unwrap_or(0);
 
         let mut rows = conn.query("select count(*) from edges", ()).await?;
-        let total_edges: i64 = rows.next().await?.map(|r| r.get(0).unwrap_or(0)).unwrap_or(0);
+        let total_edges: i64 = rows
+            .next()
+            .await?
+            .map(|r| r.get(0).unwrap_or(0))
+            .unwrap_or(0);
 
         let mut rows = conn.query("select count(*) from files", ()).await?;
-        let total_files: i64 = rows.next().await?.map(|r| r.get(0).unwrap_or(0)).unwrap_or(0);
+        let total_files: i64 = rows
+            .next()
+            .await?
+            .map(|r| r.get(0).unwrap_or(0))
+            .unwrap_or(0);
 
         let mut rows = conn
             .query(
@@ -492,36 +515,5 @@ impl GraphStore {
             nodes_by_language,
             nodes_by_kind,
         })
-    }
-
-    /// Returns all indexed file entries.
-    #[allow(dead_code)]
-    pub async fn indexed_files(&self) -> Result<Vec<FileEntry>> {
-        let conn = self.db.connect()?;
-        let mut rows = conn
-            .query(
-                "select path, language, mtime, indexed_at, node_count, edge_count
-                 from files order by path",
-                (),
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let path: String = row.get(0)?;
-            let lang_str: String = row.get(1)?;
-            let mtime: i64 = row.get(2)?;
-            let indexed_at: i64 = row.get(3)?;
-            let node_count: i64 = row.get(4)?;
-            let edge_count: i64 = row.get(5)?;
-            out.push(FileEntry {
-                path,
-                language: lang_str.parse::<Language>().unwrap_or(Language::Rust),
-                mtime,
-                indexed_at,
-                node_count,
-                edge_count,
-            });
-        }
-        Ok(out)
     }
 }

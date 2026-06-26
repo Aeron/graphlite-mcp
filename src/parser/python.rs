@@ -1,5 +1,6 @@
 use tree_sitter::Node;
 
+use super::{field_text, file_stem, node_text};
 use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Python source file and extracts code symbols and structural edges.
@@ -41,7 +42,9 @@ fn walk_module(
     result: &mut ParseResult,
 ) {
     for i in 0..parent.child_count() {
-        let Some(child) = parent.child(i) else { continue };
+        let Some(child) = parent.child(i) else {
+            continue;
+        };
         match child.kind() {
             "function_definition" => {
                 handle_function(src, child, file, container_fqn, NodeKind::Fn, result);
@@ -156,7 +159,11 @@ fn handle_decorated(
                         .nodes
                         .iter()
                         .any(|n| n.fqn == container_fqn && n.kind == NodeKind::Class);
-                let kind = if is_in_class { NodeKind::Method } else { NodeKind::Fn };
+                let kind = if is_in_class {
+                    NodeKind::Method
+                } else {
+                    NodeKind::Fn
+                };
                 handle_function(src, inner, file, container_fqn, kind, result);
             }
             "class_definition" => {
@@ -206,23 +213,4 @@ fn handle_import_from(src: &[u8], node: Node<'_>, file: &str, result: &mut Parse
             });
         }
     }
-}
-
-fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> String {
-    node.child_by_field_name(field)
-        .and_then(|n| n.utf8_text(src).ok())
-        .unwrap_or("")
-        .to_owned()
-}
-
-fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
-    node.utf8_text(src).unwrap_or("")
-}
-
-fn file_stem(rel_path: &str) -> String {
-    std::path::Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_path)
-        .to_owned()
 }

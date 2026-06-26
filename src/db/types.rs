@@ -95,44 +95,6 @@ pub struct Node {
     pub indexed_at: i64,
 }
 
-/// A directed edge between two nodes stored in the database.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct Edge {
-    /// Row identifier.
-    pub id: i64,
-    /// Source node identifier.
-    pub from_id: i64,
-    /// FQN of the target node (may be unresolved for external imports).
-    pub to_fqn: String,
-    /// Edge category.
-    pub kind: EdgeKind,
-    /// Extraction confidence.
-    pub confidence: Confidence,
-    /// Unix timestamp (seconds) when this row was last indexed.
-    pub indexed_at: i64,
-}
-
-/// Metadata row tracking the index state of a single source file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct FileEntry {
-    /// Project-relative path.
-    pub path: String,
-    /// Source language.
-    pub language: Language,
-    /// Unix mtime (seconds) at the time of last index.
-    pub mtime: i64,
-    /// Unix timestamp (seconds) of the last index run.
-    pub indexed_at: i64,
-    /// Number of nodes extracted from this file.
-    pub node_count: i64,
-    /// Number of edges extracted from this file.
-    pub edge_count: i64,
-}
-
-// --- Parser output types (not stored; produced by the parser, consumed by the indexer) ---
-
 /// A symbol node produced by the parser before database assignment.
 #[derive(Debug, Clone)]
 pub struct ParsedNode {
@@ -169,8 +131,6 @@ pub struct ParseResult {
     pub nodes: Vec<ParsedNode>,
     pub edges: Vec<ParsedEdge>,
 }
-
-// --- Query result types ---
 
 /// Node with its computed in/out degree counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -26,11 +26,10 @@ impl FileWatcher {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
 
         // Creating the notify watcher; closure captures the tokio sender
-        let tx_clone = tx.clone();
         let mut watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 if let Ok(event) = res {
-                    let _ = tx_clone.send(event);
+                    let _ = tx.send(event);
                 }
             },
             Config::default(),
@@ -47,11 +46,7 @@ impl FileWatcher {
 }
 
 /// Runs the debounce loop: collects events, flushes 500 ms after the last one.
-async fn watch_loop(
-    root: PathBuf,
-    store: Arc<GraphStore>,
-    mut rx: mpsc::UnboundedReceiver<Event>,
-) {
+async fn watch_loop(root: PathBuf, store: Arc<GraphStore>, mut rx: mpsc::UnboundedReceiver<Event>) {
     let debounce = Duration::from_millis(500);
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_event = tokio::time::Instant::now();

@@ -4,6 +4,8 @@ mod rust;
 
 use std::path::Path;
 
+use tree_sitter::Node;
+
 use crate::db::{Language, ParseResult};
 
 pub use go::parse_go;
@@ -20,6 +22,28 @@ pub fn language_from_path(path: &Path) -> Option<Language> {
         "py" => Some(Language::Python),
         _ => None,
     }
+}
+
+/// Extracts the text of a named child field from a tree-sitter node.
+pub(super) fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> String {
+    node.child_by_field_name(field)
+        .and_then(|n| n.utf8_text(src).ok())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Returns the UTF-8 text slice for a node.
+pub(super) fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
+    node.utf8_text(src).unwrap_or("")
+}
+
+/// Returns the file stem (base name without extension) from a relative path.
+pub(super) fn file_stem(rel_path: &str) -> String {
+    Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path)
+        .to_owned()
 }
 
 /// Parses a source file and returns extracted nodes and edges.

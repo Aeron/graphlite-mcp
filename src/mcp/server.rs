@@ -15,8 +15,8 @@ use rmcp::{
 use tokio::sync::{Notify, OnceCell};
 
 use super::params::{
-    EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
-    TraverseParams,
+    EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams,
+    NeighborsParams, TraverseParams,
 };
 use crate::{
     config::Config,
@@ -90,8 +90,6 @@ impl GraphServer {
         })
     }
 
-    // ----- MCP tools -----
-
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
         description = "Triggers a re-scan of the project (or a specific path). Runs incrementally: skips files unchanged since the last index. Call without arguments to scan everything."
@@ -113,15 +111,17 @@ impl GraphServer {
         };
 
         let store_clone = Arc::clone(store);
-        let result = tokio::spawn(async move {
-            indexer::scan_project(&target, &store_clone).await
-        })
-        .await
-        .map_err(|e| tool_err_mcp(format!("scan task panicked: {e}")))?;
+        let result =
+            tokio::spawn(async move { indexer::scan_project(&target, &store_clone).await })
+                .await
+                .map_err(|e| tool_err_mcp(format!("scan task panicked: {e}")))?;
 
         match result {
             Ok(()) => {
-                let stats = store.stats().await.map_err(|e| tool_err_mcp(e.to_string()))?;
+                let stats = store
+                    .stats()
+                    .await
+                    .map_err(|e| tool_err_mcp(e.to_string()))?;
                 Ok(CallToolResult::success(vec![Content::text(
                     serde_json::to_string(&stats).unwrap_or_default(),
                 )]))
@@ -139,7 +139,10 @@ impl GraphServer {
         Parameters(_): Parameters<EmptyParams>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.store().await?;
-        let stats = store.stats().await.map_err(|e| tool_err_mcp(e.to_string()))?;
+        let stats = store
+            .stats()
+            .await
+            .map_err(|e| tool_err_mcp(e.to_string()))?;
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&stats).unwrap_or_default(),
         )]))
@@ -273,8 +276,10 @@ impl GraphServer {
             .collect();
 
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&serde_json::json!({ "outgoing": outgoing, "incoming": incoming }))
-                .unwrap_or_default(),
+            serde_json::to_string(
+                &serde_json::json!({ "outgoing": outgoing, "incoming": incoming }),
+            )
+            .unwrap_or_default(),
         )]))
     }
 
@@ -336,7 +341,10 @@ impl GraphServer {
 impl ServerHandler for GraphServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("graphlite-mcp", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new(
+                "graphlite-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
             .with_instructions(INSTRUCTIONS.to_string())
     }
 

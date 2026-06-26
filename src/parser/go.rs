@@ -1,5 +1,6 @@
 use tree_sitter::Node;
 
+use super::{field_text, file_stem, node_text};
 use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Go source file and extracts code symbols and structural edges.
@@ -88,7 +89,7 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
     }
     // Extracting the receiver type name for method containment
     let receiver_type = receiver_type_name(src, node);
-    let (container_fqn, _parent_fqn) = if receiver_type.is_empty() {
+    let (container_fqn, _) = if receiver_type.is_empty() {
         (file.to_owned(), file.to_owned())
     } else {
         (format!("{file}::{receiver_type}"), file.to_owned())
@@ -230,33 +231,16 @@ fn receiver_type_name(src: &[u8], method_node: Node<'_>) -> String {
         return String::new();
     };
     for i in 0..receiver.child_count() {
-        let Some(child) = receiver.child(i) else { continue };
-        if child.kind() == "parameter_declaration" {
-            if let Some(type_node) = child.child_by_field_name("type") {
-                let raw = node_text(type_node, src);
-                // Strip pointer prefix: *TypeName -> TypeName
-                return raw.trim_start_matches('*').to_owned();
-            }
+        let Some(child) = receiver.child(i) else {
+            continue;
+        };
+        if child.kind() == "parameter_declaration"
+            && let Some(type_node) = child.child_by_field_name("type")
+        {
+            let raw = node_text(type_node, src);
+            // Strip pointer prefix: *TypeName -> TypeName
+            return raw.trim_start_matches('*').to_owned();
         }
     }
     String::new()
-}
-
-fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> String {
-    node.child_by_field_name(field)
-        .and_then(|n| n.utf8_text(src).ok())
-        .unwrap_or("")
-        .to_owned()
-}
-
-fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
-    node.utf8_text(src).unwrap_or("")
-}
-
-fn file_stem(rel_path: &str) -> String {
-    std::path::Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_path)
-        .to_owned()
 }

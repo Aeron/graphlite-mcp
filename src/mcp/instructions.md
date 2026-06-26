@@ -1,72 +1,68 @@
 # graphlite-mcp
 
-Code graph MCP server. Indexes Rust, Go, Python source via AST. Persistent SQLite per project. No cloud.
+Code graph server. Indexes Rust/Go/Python via AST. SQLite per project. Local only.
 
-## When to use graph tools
+## When to use
 
-Use these tools **before** grepping when you need to:
-- Find where a symbol is defined (`graph_find`)
-- See all symbols in a file (`graph_file_symbols`)
-- Find what imports or calls a symbol (`graph_callers`)
-- Understand what a function depends on (`graph_callees`)
-- Navigate the architecture from a hub node (`graph_hubs` -> `graph_traverse`)
+Use **before** grep for structural questions:
+- Locate symbol: `graph_find`
+- All symbols in file: `graph_file_symbols`
+- Who imports/calls something: `graph_callers`
+- What something depends on: `graph_callees`
+- Navigate architecture: `graph_hubs` -> `graph_traverse`
 
-Grepping is fine for full-text search. Graph tools are faster for structural navigation.
+Grep for full-text. Graph tools for structure.
 
-## Tool order for a new session
+## New session order
 
-1. `graph_stats` to check if graph is populated; if total_nodes = 0, call graph_index first
-2. `graph_hubs` to see top connected nodes; orient yourself in the architecture
-3. `graph_find` or `graph_file_symbols` to locate specific symbols
-4. `graph_callers` / `graph_callees` to trace dependencies
+1. `graph_stats` -- if total_nodes=0, run `graph_index` first
+2. `graph_hubs` -- top connected nodes; orient in architecture
+3. `graph_find` or `graph_file_symbols` -- locate specific symbols
+4. `graph_callers`/`graph_callees` -- trace dependencies
 
 ## `graph_index`
 
-Triggers a re-scan of the project (or a specific path).
-- Call without arguments to re-index everything.
-- Call with path to re-index one file or subdirectory.
-- Runs incrementally: skips files unchanged since last index.
+Re-scans project or specific path. Skips unchanged files.
+- No args: re-index everything.
+- With path: re-index one file or directory.
 
 ## `graph_find`
 
-Prefix search by symbol name. Returns nodes matching the prefix across all files.
-- Narrow with language ("rust" | "go" | "python") or kind ("fn" | "struct" | "class" | ...).
-- Returns fqn, file, line for each match.
+Prefix search by symbol name. Returns FQN, file, line.
+- Filter by language ("rust"|"go"|"python") or kind ("fn"|"struct"|"class"|...).
 
 ## `graph_file_symbols`
 
-Returns all symbols in a given file, ordered by line.
-- Use the project-relative path (e.g. "src/db/store.rs").
+All symbols in file, ordered by line. Use project-relative path ("src/db/store.rs").
 
 ## `graph_callers`
 
-Returns nodes that import or contain-edge-point-to a given FQN.
-- Useful for finding all callers or all files that import a module.
+Nodes with edges pointing **to** FQN. Finds all callers or importers.
 
 ## `graph_callees`
 
-Returns all outgoing edges (imports, contains) from a given FQN.
+Outgoing edges **from** FQN: what it contains, imports, or implements.
 
 ## `graph_neighbors`
 
-Direct in/out edges of a node. Lighter than traverse for one-hop lookups.
+Direct in/out edges of node. One-hop; lighter than traverse.
 
 ## `graph_traverse`
 
-BFS from a start FQN. direction: "out" (default), "in", "both". depth: 1-5 (default 2).
-- Use "out" to see what a node depends on.
-- Use "in" to see what depends on a node.
-- Use "both" to see the local neighborhood.
+BFS from start FQN. direction: "out" (default)/"in"/"both". depth: 1-5 (default 2).
+- "out": what node depends on.
+- "in": what depends on node.
+- "both": local neighborhood.
 
 ## `graph_hubs`
 
-Top N nodes by total degree (in + out). These are the architectural hotspots.
-- High out_degree: imports/uses many things (likely core utilities).
-- High in_degree: imported/used by many things (likely stable interfaces).
+Top N nodes by total degree (in+out). Architectural hotspots.
+- High out_degree: depends on many things (core utilities).
+- High in_degree: depended on by many things (stable interfaces).
 
 ## FQN format
 
-All FQNs follow: `{rel_file_path}::{container}::{name}` or `{rel_file_path}::{name}` for top-level.
+`{rel_file_path}::{container}::{name}` or `{rel_file_path}::{name}` for top-level.
 
 Examples:
 - `src/db/store.rs` -- file node
@@ -76,5 +72,4 @@ Examples:
 
 ## Index freshness
 
-The graph is updated on file changes (if `--watch` is enabled) and on server start (if `--scan-on-start` is enabled).
-Call `graph_index` to force a fresh scan at any time.
+Graph updates on file change (`--watch`) and server start (`--scan-on-start`). Call `graph_index` to force fresh scan.
