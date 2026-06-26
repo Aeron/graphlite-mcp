@@ -244,3 +244,108 @@ fn receiver_type_name(src: &[u8], method_node: Node<'_>) -> String {
     }
     String::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_go;
+    use crate::db::{EdgeKind, NodeKind};
+
+    fn find_node<'a>(
+        r: &'a crate::db::ParseResult,
+        name: &str,
+    ) -> Option<&'a crate::db::ParsedNode> {
+        r.nodes.iter().find(|n| n.name == name)
+    }
+
+    fn has_import(r: &crate::db::ParseResult, path: &str) -> bool {
+        r.edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Imports && e.to_fqn == path)
+    }
+
+    #[test]
+    fn file_node_always_present() {
+        let r = parse_go("package main", "cmd/main.go");
+        assert!(
+            r.nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::File && n.fqn == "cmd/main.go")
+        );
+    }
+
+    #[test]
+    fn top_level_function() {
+        let src = "package main\nfunc Run() {}";
+        let r = parse_go(src, "cmd/main.go");
+        let node = find_node(&r, "Run").unwrap();
+        assert_eq!(node.kind, NodeKind::Fn);
+        assert_eq!(node.fqn, "cmd/main.go::Run");
+        assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn method_pointer_receiver_strips_star() {
+        let src = "package main\ntype Foo struct{}\nfunc (f *Foo) Bar() {}";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "Bar").unwrap();
+        assert_eq!(node.kind, NodeKind::Method);
+        assert_eq!(node.fqn, "pkg/foo.go::Foo::Bar");
+    }
+
+    #[test]
+    fn method_value_receiver() {
+        let src = "package main\ntype Foo struct{}\nfunc (f Foo) Method() {}";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "Method").unwrap();
+        assert_eq!(node.kind, NodeKind::Method);
+        assert_eq!(node.fqn, "pkg/foo.go::Foo::Method");
+    }
+
+    #[test]
+    fn struct_type_declaration() {
+        let src = "package main\ntype MyStruct struct { X int }";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "MyStruct").unwrap();
+        assert_eq!(node.kind, NodeKind::Struct);
+        assert_eq!(node.fqn, "pkg/foo.go::MyStruct");
+    }
+
+    #[test]
+    fn interface_type_declaration() {
+        let src = "package main\ntype Reader interface { Read() error }";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "Reader").unwrap();
+        assert_eq!(node.kind, NodeKind::Interface);
+    }
+
+    #[test]
+    fn single_import() {
+        let src = "package main\nimport \"fmt\"";
+        let r = parse_go(src, "cmd/main.go");
+        assert!(has_import(&r, "fmt"));
+    }
+
+    #[test]
+    fn grouped_imports() {
+        let src = "package main\nimport (\n\t\"fmt\"\n\t\"os\"\n)";
+        let r = parse_go(src, "cmd/main.go");
+        assert!(has_import(&r, "fmt"));
+        assert!(has_import(&r, "os"));
+    }
+
+    #[test]
+    fn const_declaration() {
+        let src = "package main\nconst Pi = 3.14";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "Pi").unwrap();
+        assert_eq!(node.kind, NodeKind::Const);
+    }
+
+    #[test]
+    fn var_declaration() {
+        let src = "package main\nvar Count int";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "Count").unwrap();
+        assert_eq!(node.kind, NodeKind::Var);
+    }
+}

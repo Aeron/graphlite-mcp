@@ -290,13 +290,13 @@ impl GraphStore {
         // Collecting outgoing edges (to_fqn may be unresolved/external)
         let out_sql = if let Some(kf) = kind_filter {
             format!(
-                "select to_fqn, kind from edges e
+                "select e.to_fqn, e.kind from edges e
                  join nodes n on n.id = e.from_id
                  where n.fqn = ? and e.kind = '{}' order by e.kind",
                 kf
             )
         } else {
-            "select to_fqn, kind from edges e
+            "select e.to_fqn, e.kind from edges e
              join nodes n on n.id = e.from_id
              where n.fqn = ? order by e.kind"
                 .to_owned()
@@ -515,5 +515,421 @@ impl GraphStore {
             nodes_by_language,
             nodes_by_kind,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::GraphStore;
+    use crate::db::{
+        Confidence, EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
+    };
+
+    async fn new_store() -> (GraphStore, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let store = GraphStore::open(&dir.path().join("test.db")).await.unwrap();
+        (store, dir)
+    }
+
+    fn sample_result() -> ParseResult {
+        ParseResult {
+            nodes: vec![
+                ParsedNode {
+                    kind: NodeKind::File,
+                    name: "lib".into(),
+                    fqn: "src/lib.rs".into(),
+                    line: 0,
+                    col: 0,
+                    confidence: Confidence::Extracted,
+                },
+                ParsedNode {
+                    kind: NodeKind::Struct,
+                    name: "Foo".into(),
+                    fqn: "src/lib.rs::Foo".into(),
+                    line: 1,
+                    col: 0,
+                    confidence: Confidence::Extracted,
+                },
+                ParsedNode {
+                    kind: NodeKind::Method,
+                    name: "new".into(),
+                    fqn: "src/lib.rs::Foo::new".into(),
+                    line: 2,
+                    col: 0,
+                    confidence: Confidence::Extracted,
+                },
+            ],
+            edges: vec![
+                ParsedEdge {
+                    from_fqn: "src/lib.rs".into(),
+                    to_fqn: "src/lib.rs::Foo".into(),
+                    kind: EdgeKind::Contains,
+                    confidence: Confidence::Extracted,
+                },
+                ParsedEdge {
+                    from_fqn: "src/lib.rs::Foo".into(),
+                    to_fqn: "src/lib.rs::Foo::new".into(),
+                    kind: EdgeKind::Contains,
+                    confidence: Confidence::Extracted,
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn file_mtime_none_for_unknown() {
+        let (store, _dir) = new_store().await;
+        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn file_mtime_returns_stored_value() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 12345, sample_result())
+            .await
+            .unwrap();
+        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), Some(12345));
+    }
+
+    #[tokio::test]
+    async fn file_symbols_excludes_file_node() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().all(|n| n.kind != NodeKind::File));
+    }
+
+    #[tokio::test]
+    async fn file_symbols_ordered_by_line() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
+        assert!(nodes.windows(2).all(|w| w[0].line <= w[1].line));
+    }
+
+    #[tokio::test]
+    async fn file_symbols_empty_for_unknown_file() {
+        let (store, _dir) = new_store().await;
+        assert!(store.file_symbols("no/such.rs").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn find_nodes_prefix_matches() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let results = store.find_nodes("Fo", None, None, 10).await.unwrap();
+        assert!(results.iter().any(|n| n.name == "Foo"));
+    }
+
+    #[tokio::test]
+    async fn find_nodes_no_match_returns_empty() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .find_nodes("Zzz", None, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn find_nodes_kind_filter() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let results = store
+            .find_nodes("", None, Some(NodeKind::Struct), 10)
+            .await
+            .unwrap();
+        assert!(results.iter().all(|n| n.kind == NodeKind::Struct));
+        assert!(results.iter().any(|n| n.name == "Foo"));
+    }
+
+    #[tokio::test]
+    async fn find_nodes_language_filter_excludes_other_langs() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .find_nodes("Foo", Some(Language::Go), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn find_nodes_respects_limit() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let results = store.find_nodes("", None, None, 1).await.unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn callers_finds_parent_container() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let callers = store.callers("src/lib.rs::Foo::new").await.unwrap();
+        assert!(callers.iter().any(|c| c.from_node.fqn == "src/lib.rs::Foo"));
+    }
+
+    #[tokio::test]
+    async fn callers_empty_for_unreferenced_node() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        assert!(store.callers("src/lib.rs").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn callees_lists_outgoing_edges() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let callees = store.callees("src/lib.rs::Foo").await.unwrap();
+        assert!(
+            callees
+                .iter()
+                .any(|(fqn, _, _)| fqn == "src/lib.rs::Foo::new")
+        );
+    }
+
+    #[tokio::test]
+    async fn neighbors_outgoing() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let n = store.neighbors("src/lib.rs::Foo", None).await.unwrap();
+        assert!(
+            n.outgoing
+                .iter()
+                .any(|(fqn, _)| fqn == "src/lib.rs::Foo::new")
+        );
+    }
+
+    #[tokio::test]
+    async fn neighbors_incoming() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let n = store.neighbors("src/lib.rs::Foo::new", None).await.unwrap();
+        assert!(
+            n.incoming
+                .iter()
+                .any(|(node, _)| node.fqn == "src/lib.rs::Foo")
+        );
+    }
+
+    #[tokio::test]
+    async fn neighbors_kind_filter_excludes_mismatched() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let n = store
+            .neighbors("src/lib.rs::Foo", Some(EdgeKind::Imports))
+            .await
+            .unwrap();
+        assert!(n.outgoing.is_empty());
+        assert!(n.incoming.is_empty());
+    }
+
+    #[tokio::test]
+    async fn traverse_out_reaches_descendants() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let result = store
+            .traverse("src/lib.rs", TraverseDir::Out, 2)
+            .await
+            .unwrap();
+        let fqns: Vec<_> = result.nodes.iter().map(|n| n.node.fqn.as_str()).collect();
+        assert!(fqns.contains(&"src/lib.rs"));
+        assert!(fqns.contains(&"src/lib.rs::Foo"));
+        assert!(fqns.contains(&"src/lib.rs::Foo::new"));
+    }
+
+    #[tokio::test]
+    async fn traverse_in_reaches_ancestors() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let result = store
+            .traverse("src/lib.rs::Foo::new", TraverseDir::In, 2)
+            .await
+            .unwrap();
+        let fqns: Vec<_> = result.nodes.iter().map(|n| n.node.fqn.as_str()).collect();
+        assert!(fqns.contains(&"src/lib.rs::Foo"));
+        assert!(fqns.contains(&"src/lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn traverse_depth_limits_expansion() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let result = store
+            .traverse("src/lib.rs", TraverseDir::Out, 1)
+            .await
+            .unwrap();
+        let fqns: Vec<_> = result.nodes.iter().map(|n| n.node.fqn.as_str()).collect();
+        assert!(fqns.contains(&"src/lib.rs"));
+        assert!(fqns.contains(&"src/lib.rs::Foo"));
+        // Foo::new is depth 2; should not appear
+        assert!(!fqns.contains(&"src/lib.rs::Foo::new"));
+    }
+
+    #[tokio::test]
+    async fn traverse_missing_start_returns_empty() {
+        let (store, _dir) = new_store().await;
+        let result = store
+            .traverse("no::such::node", TraverseDir::Out, 2)
+            .await
+            .unwrap();
+        assert!(result.nodes.is_empty());
+        assert!(result.edges.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_file_removes_nodes_and_mtime() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        store.delete_file("src/lib.rs").await.unwrap();
+        assert!(store.file_symbols("src/lib.rs").await.unwrap().is_empty());
+        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reindex_replaces_stale_nodes() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+
+        let updated = ParseResult {
+            nodes: vec![
+                ParsedNode {
+                    kind: NodeKind::File,
+                    name: "lib".into(),
+                    fqn: "src/lib.rs".into(),
+                    line: 0,
+                    col: 0,
+                    confidence: Confidence::Extracted,
+                },
+                ParsedNode {
+                    kind: NodeKind::Fn,
+                    name: "bar".into(),
+                    fqn: "src/lib.rs::bar".into(),
+                    line: 1,
+                    col: 0,
+                    confidence: Confidence::Extracted,
+                },
+            ],
+            edges: vec![ParsedEdge {
+                from_fqn: "src/lib.rs".into(),
+                to_fqn: "src/lib.rs::bar".into(),
+                kind: EdgeKind::Contains,
+                confidence: Confidence::Extracted,
+            }],
+        };
+        store
+            .index_file("src/lib.rs", Language::Rust, 2, updated)
+            .await
+            .unwrap();
+
+        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "bar");
+        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn hubs_ordered_by_degree_descending() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let hubs = store.hubs(10).await.unwrap();
+        assert!(!hubs.is_empty());
+        assert!(
+            hubs.windows(2)
+                .all(|w| w[0].total_degree >= w[1].total_degree)
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_counts_match_indexed_data() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let stats = store.stats().await.unwrap();
+        assert_eq!(stats.total_files, 1);
+        assert_eq!(stats.total_nodes, 3); // file node + Foo + new
+        assert_eq!(stats.total_edges, 2);
+        assert_eq!(
+            stats.nodes_by_language.first().map(|(l, _)| l.as_str()),
+            Some("rust")
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_empty_when_no_data() {
+        let (store, _dir) = new_store().await;
+        let stats = store.stats().await.unwrap();
+        assert_eq!(stats.total_files, 0);
+        assert_eq!(stats.total_nodes, 0);
+        assert_eq!(stats.total_edges, 0);
     }
 }

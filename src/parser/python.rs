@@ -214,3 +214,116 @@ fn handle_import_from(src: &[u8], node: Node<'_>, file: &str, result: &mut Parse
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_python;
+    use crate::db::{EdgeKind, NodeKind};
+
+    fn find_node<'a>(
+        r: &'a crate::db::ParseResult,
+        name: &str,
+    ) -> Option<&'a crate::db::ParsedNode> {
+        r.nodes.iter().find(|n| n.name == name)
+    }
+
+    fn has_import(r: &crate::db::ParseResult, path: &str) -> bool {
+        r.edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Imports && e.to_fqn == path)
+    }
+
+    #[test]
+    fn file_node_always_present() {
+        let r = parse_python("", "src/foo.py");
+        assert!(
+            r.nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::File && n.fqn == "src/foo.py")
+        );
+    }
+
+    #[test]
+    fn empty_source_yields_only_file_node() {
+        let r = parse_python("", "src/foo.py");
+        assert_eq!(r.nodes.len(), 1);
+        assert!(r.edges.is_empty());
+    }
+
+    #[test]
+    fn top_level_function() {
+        let src = "def hello():\n    pass";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "hello").unwrap();
+        assert_eq!(node.kind, NodeKind::Fn);
+        assert_eq!(node.fqn, "src/foo.py::hello");
+        assert_eq!(node.line, 1);
+    }
+
+    #[test]
+    fn class_with_method() {
+        let src = "class MyClass:\n    def method(self):\n        pass";
+        let r = parse_python(src, "src/foo.py");
+        let cls = find_node(&r, "MyClass").unwrap();
+        assert_eq!(cls.kind, NodeKind::Class);
+        assert_eq!(cls.fqn, "src/foo.py::MyClass");
+        let method = find_node(&r, "method").unwrap();
+        assert_eq!(method.kind, NodeKind::Method);
+        assert_eq!(method.fqn, "src/foo.py::MyClass::method");
+    }
+
+    #[test]
+    fn class_contains_edge() {
+        let src = "class Cls:\n    def go(self):\n        pass";
+        let r = parse_python(src, "src/foo.py");
+        assert!(r.edges.iter().any(|e| {
+            e.from_fqn == "src/foo.py::Cls"
+                && e.to_fqn == "src/foo.py::Cls::go"
+                && e.kind == EdgeKind::Contains
+        }));
+    }
+
+    #[test]
+    fn import_statement() {
+        let r = parse_python("import os", "src/foo.py");
+        assert!(has_import(&r, "os"));
+    }
+
+    #[test]
+    fn import_aliased() {
+        let r = parse_python("import numpy as np", "src/foo.py");
+        assert!(has_import(&r, "numpy"));
+    }
+
+    #[test]
+    fn from_import_statement() {
+        let r = parse_python("from os.path import join", "src/foo.py");
+        assert!(has_import(&r, "os.path"));
+    }
+
+    #[test]
+    fn decorated_function() {
+        let src = "@decorator\ndef func():\n    pass";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "func").unwrap();
+        assert_eq!(node.kind, NodeKind::Fn);
+        assert_eq!(node.fqn, "src/foo.py::func");
+    }
+
+    #[test]
+    fn decorated_method_in_class() {
+        let src = "class Cls:\n    @staticmethod\n    def method():\n        pass";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "method").unwrap();
+        assert_eq!(node.kind, NodeKind::Method);
+        assert_eq!(node.fqn, "src/foo.py::Cls::method");
+    }
+
+    #[test]
+    fn decorated_class() {
+        let src = "@dataclass\nclass Point:\n    x: int";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "Point").unwrap();
+        assert_eq!(node.kind, NodeKind::Class);
+    }
+}

@@ -60,7 +60,7 @@ fn walk_block(
             "trait_item" => {
                 handle_named_item(src, child, file, container_fqn, NodeKind::Trait, result);
             }
-            "type_alias" => {
+            "type_item" => {
                 handle_named_item(src, child, file, container_fqn, NodeKind::Type, result);
             }
             "const_item" => {
@@ -199,7 +199,153 @@ fn handle_use(
     });
 }
 
-/// Builds a FQN by appending `name` to `parent` with "::" separator.
+/// Builds a FQN by joining `parent` and `name` with "::".
 fn make_fqn(parent: &str, name: &str) -> String {
     format!("{parent}::{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rust;
+    use crate::db::{EdgeKind, NodeKind};
+
+    fn has_node(r: &crate::db::ParseResult, name: &str, kind: NodeKind) -> bool {
+        r.nodes.iter().any(|n| n.name == name && n.kind == kind)
+    }
+
+    fn find_fqn<'a>(r: &'a crate::db::ParseResult, name: &str) -> Option<&'a str> {
+        r.nodes
+            .iter()
+            .find(|n| n.name == name)
+            .map(|n| n.fqn.as_str())
+    }
+
+    fn has_edge(r: &crate::db::ParseResult, from: &str, to: &str, kind: EdgeKind) -> bool {
+        r.edges
+            .iter()
+            .any(|e| e.from_fqn == from && e.to_fqn == to && e.kind == kind)
+    }
+
+    #[test]
+    fn empty_source_yields_only_file_node() {
+        let r = parse_rust("", "src/lib.rs");
+        assert_eq!(r.nodes.len(), 1);
+        assert_eq!(r.nodes[0].kind, NodeKind::File);
+        assert_eq!(r.nodes[0].fqn, "src/lib.rs");
+        assert!(r.edges.is_empty());
+    }
+
+    #[test]
+    fn top_level_function() {
+        let r = parse_rust("fn foo() {}", "src/lib.rs");
+        assert!(has_node(&r, "foo", NodeKind::Fn));
+        assert_eq!(find_fqn(&r, "foo"), Some("src/lib.rs::foo"));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs",
+            "src/lib.rs::foo",
+            EdgeKind::Contains
+        ));
+    }
+
+    #[test]
+    fn function_line_number() {
+        let r = parse_rust("\nfn bar() {}", "src/lib.rs");
+        let node = r.nodes.iter().find(|n| n.name == "bar").unwrap();
+        assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn struct_extraction() {
+        let r = parse_rust("struct Point { x: i32, y: i32 }", "src/lib.rs");
+        assert!(has_node(&r, "Point", NodeKind::Struct));
+        assert_eq!(find_fqn(&r, "Point"), Some("src/lib.rs::Point"));
+    }
+
+    #[test]
+    fn enum_extraction() {
+        let r = parse_rust("enum Color { Red, Green, Blue }", "src/lib.rs");
+        assert!(has_node(&r, "Color", NodeKind::Enum));
+    }
+
+    #[test]
+    fn trait_extraction() {
+        let r = parse_rust("trait Display { fn fmt(&self); }", "src/lib.rs");
+        assert!(has_node(&r, "Display", NodeKind::Trait));
+    }
+
+    #[test]
+    fn type_alias_extraction() {
+        let r = parse_rust("type Count = i64;", "src/lib.rs");
+        assert!(has_node(&r, "Count", NodeKind::Type));
+    }
+
+    #[test]
+    fn const_extraction() {
+        let r = parse_rust("const MAX: usize = 100;", "src/lib.rs");
+        assert!(has_node(&r, "MAX", NodeKind::Const));
+    }
+
+    #[test]
+    fn static_extraction() {
+        let r = parse_rust("static GLOBAL: u8 = 0;", "src/lib.rs");
+        assert!(has_node(&r, "GLOBAL", NodeKind::Var));
+    }
+
+    #[test]
+    fn impl_methods_scoped_under_type() {
+        let src = "struct Foo {} impl Foo { fn new() -> Self { Foo {} } fn get(&self) {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert!(has_node(&r, "new", NodeKind::Method));
+        assert_eq!(find_fqn(&r, "new"), Some("src/lib.rs::Foo::new"));
+        assert_eq!(find_fqn(&r, "get"), Some("src/lib.rs::Foo::get"));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::Foo",
+            "src/lib.rs::Foo::new",
+            EdgeKind::Contains
+        ));
+    }
+
+    #[test]
+    fn use_declaration_produces_import_edge() {
+        let r = parse_rust("use std::collections::HashMap;", "src/lib.rs");
+        let import = r
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Imports)
+            .unwrap();
+        assert_eq!(import.from_fqn, "src/lib.rs");
+        assert!(import.to_fqn.contains("HashMap"));
+    }
+
+    #[test]
+    fn inline_mod_recurses_into_body() {
+        let src = "mod inner { fn inside() {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert!(has_node(&r, "inner", NodeKind::Mod));
+        assert_eq!(find_fqn(&r, "inner"), Some("src/lib.rs::inner"));
+        assert!(has_node(&r, "inside", NodeKind::Fn));
+        assert_eq!(find_fqn(&r, "inside"), Some("src/lib.rs::inner::inside"));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs",
+            "src/lib.rs::inner",
+            EdgeKind::Contains
+        ));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::inner",
+            "src/lib.rs::inner::inside",
+            EdgeKind::Contains
+        ));
+    }
+
+    #[test]
+    fn multiple_items_in_same_file() {
+        let src = "struct A {} fn b() {} enum C { X }";
+        let r = parse_rust(src, "src/lib.rs");
+        // file node + 3 items
+        assert_eq!(r.nodes.len(), 4);
+    }
 }

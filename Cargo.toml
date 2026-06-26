@@ -56,6 +56,9 @@ walkdir = "2"
 # File watching for incremental re-index
 notify = "6"
 
+[dev-dependencies]
+tempfile = "3"
+
 [[bin]]
 name = "graphlite-mcp"
 path = "src/main.rs"
