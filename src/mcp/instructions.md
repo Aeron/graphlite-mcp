@@ -1,74 +1,62 @@
-# graphlite-mcp
+Local agent code graph store. Indexes Rust/Go/Python via AST.
 
-Code graph server. Indexes Rust/Go/Python via AST. SQLite per project. Local only.
+## Tools
 
-## When to use
+- `graph_stats`: graph counts; node/edge totals, language and kind breakdown
+- `graph_index`: re-scans project or specific path; skips unchanged files. No args = full re-index; with `path` = single file or directory
+- `graph_find`: prefix search by symbol name; returns FQN, file, line. Optional: `language` ("rust"|"go"|"python"), `kind` ("fn"|"struct"|"class"|...), `limit` (default 20)
+- `graph_file_symbols`: all symbols in file ordered by line. Use project-relative path (e.g. "src/db/store.rs")
+- `graph_callers`: nodes with edges pointing to FQN; finds all callers or importers
+- `graph_callees`: outgoing edges from FQN; what it contains, imports, or implements
+- `graph_neighbors`: direct in/out edges of node; one-hop; lighter than traverse. Optional: `kind` filter ("contains"/"imports"/"implements")
+- `graph_traverse`: BFS from start FQN. `direction`: "out" (default)/"in"/"both"; `depth`: 1-5 (default 2). "out" = what node depends on; "in" = what depends on node; "both" = local neighborhood
+- `graph_hubs`: top-N nodes by total degree (in+out); architectural hotspots. Optional: `top_n` (default 10)
 
-Use **before** grep for structural questions:
+## Workflow
+
+### Session start
+
+1. `graph_stats`; if `total_nodes=0`, run `graph_index` first
+2. `graph_hubs`; orient in architecture, find hotspots
+3. `graph_find` or `graph_file_symbols`; locate specific symbols
+4. `graph_callers`/`graph_callees`; trace dependencies
+
+### Graph vs grep
+
+Graph tools for structural questions; grep for full-text search.
+
+Prefer graph for:
 - Locate symbol: `graph_find`
 - All symbols in file: `graph_file_symbols`
 - Who imports/calls something: `graph_callers`
 - What something depends on: `graph_callees`
 - Navigate architecture: `graph_hubs` -> `graph_traverse`
 
-Grep for full-text. Graph tools for structure.
+### Graph navigation
 
-## New session order
+Use when you have FQNs and want to explore connections, not discover from scratch:
 
-1. `graph_stats` -- if total_nodes=0, run `graph_index` first
-2. `graph_hubs` -- top connected nodes; orient in architecture
-3. `graph_find` or `graph_file_symbols` -- locate specific symbols
-4. `graph_callers`/`graph_callees` -- trace dependencies
+- `graph_neighbors`: immediate links from/to a node; one hop
+- `graph_traverse`: BFS cluster from seed; deeper dependency chains
+- `graph_hubs`: most-connected nodes; good orientation on unfamiliar project
+- `graph_stats`: graph shape overview; check before any session
 
-## `graph_index`
+### Degree interpretation
 
-Re-scans project or specific path. Skips unchanged files.
-- No args: re-index everything.
-- With path: re-index one file or directory.
-
-## `graph_find`
-
-Prefix search by symbol name. Returns FQN, file, line.
-- Filter by language ("rust"|"go"|"python") or kind ("fn"|"struct"|"class"|...).
-
-## `graph_file_symbols`
-
-All symbols in file, ordered by line. Use project-relative path ("src/db/store.rs").
-
-## `graph_callers`
-
-Nodes with edges pointing **to** FQN. Finds all callers or importers.
-
-## `graph_callees`
-
-Outgoing edges **from** FQN: what it contains, imports, or implements.
-
-## `graph_neighbors`
-
-Direct in/out edges of node. One-hop; lighter than traverse.
-
-## `graph_traverse`
-
-BFS from start FQN. direction: "out" (default)/"in"/"both". depth: 1-5 (default 2).
-- "out": what node depends on.
-- "in": what depends on node.
-- "both": local neighborhood.
-
-## `graph_hubs`
-
-Top N nodes by total degree (in+out). Architectural hotspots.
-- High out_degree: depends on many things (core utilities).
-- High in_degree: depended on by many things (stable interfaces).
+| Metric | High value means |
+|---|---|
+| `out_degree` | Depends on many things; core utilities |
+| `in_degree` | Depended on by many; stable interfaces |
 
 ## FQN format
 
 `{rel_file_path}::{container}::{name}` or `{rel_file_path}::{name}` for top-level.
 
 Examples:
-- `src/db/store.rs` -- file node
-- `src/db/store.rs::GraphStore` -- struct
-- `src/db/store.rs::GraphStore::open` -- method
-- `cmd/main.go::main` -- Go function
+- `src/db/store.rs` (file node)
+- `src/db/store.rs::GraphStore` (struct)
+- `src/db/store.rs::GraphStore::open` (method)
+- `cmd/main.go::main` (Go function)
 
 ## Index freshness
 

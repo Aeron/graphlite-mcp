@@ -10,7 +10,7 @@ use rmcp::{
     model::*,
     serde_json,
     service::{NotificationContext, QuitReason},
-    tool, tool_router,
+    tool, tool_handler, tool_router,
 };
 use tokio::sync::{Notify, OnceCell};
 
@@ -338,6 +338,7 @@ impl GraphServer {
     }
 }
 
+#[tool_handler]
 impl ServerHandler for GraphServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
