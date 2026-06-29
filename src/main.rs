@@ -3,6 +3,7 @@ use tracing::info;
 
 mod config;
 mod db;
+mod errors;
 mod indexer;
 mod mcp;
 mod parser;

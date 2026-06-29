@@ -87,16 +87,13 @@ impl GraphServer {
     /// resolved or the store has not finished opening yet.
     async fn store(&self) -> Result<&Arc<GraphStore>, McpError> {
         if self.project_root.get().is_none() {
-            return Err(self.path_not_resolved());
+            return Err(tool_err_mcp(
+                "store unavailable: project path not yet resolved",
+            ));
         }
         self.store.get().ok_or_else(|| {
             tool_err_mcp("graph store not yet available; initialization still in progress")
         })
-    }
-
-    /// Builds an MCP error for when the project path was never resolved at startup.
-    fn path_not_resolved(&self) -> McpError {
-        tool_err_mcp("store unavailable: project path not yet resolved")
     }
 
     /// Re-scans the project (or a specific path) and updates the graph.

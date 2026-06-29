@@ -35,12 +35,9 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
         let Some(lang) = parser::language_from_path(path) else {
             continue;
         };
-        let rel = match path.strip_prefix(root) {
-            Ok(r) => r.to_string_lossy().into_owned(),
-            Err(_) => continue,
+        let Some(rel) = to_rel(path, root) else {
+            continue;
         };
-        // Normalizing path separators to forward slashes for cross-platform DB keys
-        let rel = rel.replace('\\', "/");
         let mtime = match file_mtime(path) {
             Ok(m) => m,
             Err(e) => {
