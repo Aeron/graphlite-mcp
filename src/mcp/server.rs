@@ -83,11 +83,20 @@ impl GraphServer {
         }
     }
 
-    /// Returns the shared graph store, returning an error when not yet initialized.
+    /// Returns the shared graph store, or an error when the project path was not
+    /// resolved or the store has not finished opening yet.
     async fn store(&self) -> Result<&Arc<GraphStore>, McpError> {
+        if self.project_root.get().is_none() {
+            return Err(self.path_not_resolved());
+        }
         self.store.get().ok_or_else(|| {
-            tool_err_mcp("graph store not yet initialized; wait for on_initialized to complete")
+            tool_err_mcp("graph store not yet available; initialization still in progress")
         })
+    }
+
+    /// Builds an MCP error for when the project path was never resolved at startup.
+    fn path_not_resolved(&self) -> McpError {
+        tool_err_mcp("store unavailable: project path not yet resolved")
     }
 
     /// Re-scans the project (or a specific path) and updates the graph.
@@ -354,8 +363,9 @@ impl ServerHandler for GraphServer {
 
     #[allow(deprecated)]
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        // Guarding against double-initialization
-        if self.store.initialized() {
+        // Guarding against double-initialization; project_root is set as soon as the
+        // path resolves, so it remains the correct sentinel even when DB open fails
+        if self.project_root.get().is_some() {
             return;
         }
 
