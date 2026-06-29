@@ -12,6 +12,10 @@ pub use go::parse_go;
 pub use python::parse_python;
 pub use rust::parse_rust;
 
+pub use go::extract_call_sites as extract_go_call_sites;
+pub use python::extract_call_sites as extract_python_call_sites;
+pub use rust::extract_call_sites as extract_rust_call_sites;
+
 /// Detects the language of a source file from its extension.
 ///
 /// Returns None for unsupported extensions.
@@ -44,6 +48,22 @@ pub(super) fn file_stem(rel_path: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(rel_path)
         .to_owned()
+}
+
+/// Extracts call sites from a source file for later cross-file resolution.
+///
+/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
+/// inside function or method bodies. Dispatches to the language-specific extractor.
+pub fn extract_call_sites(
+    source: &str,
+    rel_path: &str,
+    language: Language,
+) -> Vec<(String, String)> {
+    match language {
+        Language::Rust => extract_rust_call_sites(source, rel_path),
+        Language::Go => extract_go_call_sites(source, rel_path),
+        Language::Python => extract_python_call_sites(source, rel_path),
+    }
 }
 
 /// Parses a source file and returns extracted nodes and edges.

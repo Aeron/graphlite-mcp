@@ -516,6 +516,97 @@ impl GraphStore {
             nodes_by_kind,
         })
     }
+
+    /// Returns all indexed file paths and their languages.
+    ///
+    /// Used by the call-graph resolution pass to iterate over files that
+    /// need their call sites re-parsed.
+    pub async fn all_indexed_files(&self) -> Result<Vec<(String, Language)>> {
+        let conn = self.db.connect()?;
+        let mut rows = conn.query("select path, language from files", ()).await?;
+        let mut files = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let path: String = row.get(0)?;
+            let lang_str: String = row.get(1)?;
+            if let Ok(lang) = lang_str.parse::<Language>() {
+                files.push((path, lang));
+            }
+        }
+        Ok(files)
+    }
+
+    /// Builds a map of short symbol name to all FQNs with that name.
+    ///
+    /// Used by the call-graph resolution pass to resolve raw callee names.
+    pub async fn name_index(&self) -> Result<HashMap<String, Vec<String>>> {
+        let conn = self.db.connect()?;
+        let mut rows = conn
+            .query("select name, fqn from nodes where kind != 'file'", ())
+            .await?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        while let Some(row) = rows.next().await? {
+            let name: String = row.get(0)?;
+            let fqn: String = row.get(1)?;
+            map.entry(name).or_default().push(fqn);
+        }
+        Ok(map)
+    }
+
+    /// Returns a map of FQN to database node id for all nodes in a file.
+    ///
+    /// Used to look up `from_id` when inserting calls edges.
+    pub async fn file_fqn_ids(&self, file: &str) -> Result<HashMap<String, i64>> {
+        let conn = self.db.connect()?;
+        let mut rows = conn
+            .query(
+                "select fqn, id from nodes where file = ?",
+                libsql::params_from_iter([Value::Text(file.to_owned())]),
+            )
+            .await?;
+        let mut map = HashMap::new();
+        while let Some(row) = rows.next().await? {
+            let fqn: String = row.get(0)?;
+            let id: i64 = row.get(1)?;
+            map.insert(fqn, id);
+        }
+        Ok(map)
+    }
+
+    /// Deletes all existing `calls` edges to allow a clean re-resolution.
+    pub async fn delete_calls_edges(&self) -> Result<()> {
+        let conn = self.db.connect()?;
+        conn.execute("delete from edges where kind = 'calls'", ())
+            .await?;
+        Ok(())
+    }
+
+    /// Batch-inserts resolved calls edges with `inferred` confidence.
+    ///
+    /// Returns the number of edges inserted.
+    pub async fn insert_calls_edges(&self, edges: &[(i64, String)]) -> Result<usize> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.db.connect()?;
+        let now = unix_secs();
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        for (from_id, to_fqn) in edges {
+            tx.execute(
+                "insert into edges (from_id, to_fqn, kind, confidence, indexed_at)
+                 values (?, ?, 'calls', 'inferred', ?)",
+                libsql::params_from_iter(vec![
+                    Value::Integer(*from_id),
+                    Value::Text(to_fqn.clone()),
+                    Value::Integer(now),
+                ]),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(edges.len())
+    }
 }
 
 #[cfg(test)]
@@ -931,5 +1022,77 @@ mod tests {
         assert_eq!(stats.total_files, 0);
         assert_eq!(stats.total_nodes, 0);
         assert_eq!(stats.total_edges, 0);
+    }
+
+    #[tokio::test]
+    async fn name_index_maps_short_names() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let idx = store.name_index().await.unwrap();
+        // sample_result has nodes named "lib" (File), "Foo" (Struct), "new" (Fn)
+        // file nodes excluded from name_index
+        assert!(idx.contains_key("Foo"));
+        assert!(idx.contains_key("new"));
+        assert!(!idx.contains_key("lib"));
+    }
+
+    #[tokio::test]
+    async fn file_fqn_ids_covers_all_nodes() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let map = store.file_fqn_ids("src/lib.rs").await.unwrap();
+        assert!(map.contains_key("src/lib.rs"));
+        assert!(map.contains_key("src/lib.rs::Foo"));
+        assert!(map.contains_key("src/lib.rs::Foo::new"));
+    }
+
+    #[tokio::test]
+    async fn all_indexed_files_returns_indexed_path() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let files = store.all_indexed_files().await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "src/lib.rs");
+        assert_eq!(files[0].1, Language::Rust);
+    }
+
+    #[tokio::test]
+    async fn insert_and_delete_calls_edges() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let map = store.file_fqn_ids("src/lib.rs").await.unwrap();
+        let from_id = *map.get("src/lib.rs::Foo::new").unwrap();
+
+        // Inserting a calls edge
+        let n = store
+            .insert_calls_edges(&[(from_id, "src/lib.rs::Foo".to_owned())])
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+
+        // Edge should appear in callees: Vec<(to_fqn, kind, confidence)>
+        let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
+        assert!(
+            callees
+                .iter()
+                .any(|(to, kind, _)| to == "src/lib.rs::Foo" && *kind == EdgeKind::Calls)
+        );
+
+        // Deleting calls edges removes it
+        store.delete_calls_edges().await.unwrap();
+        let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
+        assert!(!callees.iter().any(|(_, kind, _)| *kind == EdgeKind::Calls));
     }
 }

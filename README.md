@@ -1,4 +1,4 @@
-# graphlite-mcp
+# GraphLite MCP
 
 A local-only MCP server that gives AI agents structural understanding of a codebase via an AST-derived code graph, backed by **libsql** (SQLite) and **tree-sitter**.
 
@@ -6,7 +6,12 @@ Companion to [memlite-mcp](https://github.com/Aeron/memlite-mcp). Where memlite 
 
 ## What it does
 
-graphlite-mcp parses your source files (Rust, Go, Python) using tree-sitter and builds a directed graph of code symbols (functions, structs, classes, modules) and their structural relationships (contains, imports, implements). Agents can then:
+graphlite-mcp parses your source files (Rust, Go, Python) using tree-sitter and builds a directed graph of code symbols (functions, structs, classes, modules) and their relationships:
+
+- **Structural edges** (extracted): `contains` (scope hierarchy), `imports` (module imports), `implements` (trait/interface)
+- **Call edges** (inferred): `calls` — resolved by name uniqueness across all indexed files after every scan
+
+Agents can:
 
 - Find symbol definitions by name without grepping
 - See all symbols in a file (outline)
@@ -22,6 +27,7 @@ graphlite-mcp parses your source files (Rust, Go, Python) using tree-sitter and 
 - **File watching**: automatically re-indexes changed files (opt-out with `--no-watch`)
 - **Scan on start**: indexes the project on server startup (opt-out with `--no-scan-on-start`)
 - **On-demand indexing**: `graph_index` tool triggers a scan at any time
+- **Call-graph resolution**: after every scan and file-watcher batch, infers `calls` edges across files using name-uniqueness resolution (no LSP required)
 - **Graph traversal**: BFS, callers, callees, neighbors, hub detection
 - **FQN-based addressing**: every symbol has a stable `file::container::name` key
 
@@ -52,9 +58,9 @@ cargo build --release
 | `graph_stats` | Node/edge/file counts by language and kind. Call first to check if graph is populated. |
 | `graph_find` | Finds symbols by name prefix. Optional language and kind filters. |
 | `graph_file_symbols` | All symbols in a file, ordered by line. |
-| `graph_callers` | Nodes that import or have an edge pointing to a given FQN. |
-| `graph_callees` | All outgoing edges from a given FQN. |
-| `graph_neighbors` | Direct in/out neighbors of a node. |
+| `graph_callers` | Nodes with an edge pointing to a given FQN; finds callers (`calls`) and importers (`imports`). |
+| `graph_callees` | All outgoing edges from a given FQN: what it contains, imports, calls, or implements. |
+| `graph_neighbors` | Direct in/out neighbors. Optional `kind` filter: contains/imports/implements/calls. |
 | `graph_traverse` | BFS traversal from a start FQN. direction: out/in/both. depth: 1-5. |
 | `graph_hubs` | Top-N nodes by total edge degree (architectural hotspots). |
 
@@ -102,6 +108,16 @@ project source files
 The graph schema:
 - **nodes**: id, kind, name, fqn, file, line, language, confidence
 - **edges**: from_id, to_fqn, kind, confidence (cascade-deleted when source node is removed)
+  - Edge kinds: `contains`, `imports`, `implements`, `calls`
 - **files**: path, language, mtime, node_count, edge_count (staleness tracking)
 
-Phase 2 (not yet implemented): semantic search over code chunks using fastembed embeddings, mirroring memlite's approach.
+### Call-graph resolution
+
+After every scan (startup, `graph_index`, file watcher batch), a resolution pass:
+1. Reads all indexed files from the store and re-parses each for call sites
+2. Resolves raw callee names against a project-wide name index using name-uniqueness heuristics
+3. Stores resolved edges as `calls` with `inferred` confidence
+
+External/stdlib calls and ambiguous dispatch (multiple candidates, no type info) are dropped. No LSP required.
+
+Phase 2b (planned): semantic search over code chunks using fastembed embeddings, brute-force cosine over SQLite BLOBs.

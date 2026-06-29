@@ -1,8 +1,4 @@
-use std::{
-    path::Path,
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{collections::HashSet, path::Path, sync::Arc, time::SystemTime};
 
 use anyhow::Result;
 use walkdir::WalkDir;
@@ -134,6 +130,153 @@ fn is_ignored(entry: &walkdir::DirEntry) -> bool {
         ) || name.starts_with('.')
     } else {
         false
+    }
+}
+
+/// Resolves call-graph edges across all indexed files.
+///
+/// Reads all indexed files from the store, re-parses each for call sites,
+/// resolves raw callee names against the project name index, and stores
+/// `calls` edges with `inferred` confidence. Clears all previous `calls`
+/// edges first so repeated calls are idempotent.
+///
+/// `root` must be the project root (not a sub-directory), because relative
+/// paths from the store are joined against it to read source files.
+pub async fn resolve_call_graph(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
+    tracing::info!(root = %root.display(), "resolving call graph");
+
+    let name_idx = store.name_index().await?;
+    if name_idx.is_empty() {
+        tracing::debug!("name index empty; skipping call-graph resolution");
+        return Ok(());
+    }
+
+    store.delete_calls_edges().await?;
+
+    let files = store.all_indexed_files().await?;
+    let mut total_resolved = 0usize;
+    let mut total_skipped = 0usize;
+
+    for (rel_path, lang) in &files {
+        let abs_path = root.join(rel_path);
+        let source = match std::fs::read_to_string(&abs_path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(file = %rel_path, error = %e, "read failed; skipping call resolution");
+                continue;
+            }
+        };
+
+        let call_sites = parser::extract_call_sites(&source, rel_path, *lang);
+        if call_sites.is_empty() {
+            continue;
+        }
+
+        let fqn_ids = store.file_fqn_ids(rel_path).await?;
+        let mut edges: HashSet<(i64, String)> = HashSet::new();
+
+        for (caller_fqn, raw_callee) in &call_sites {
+            let Some(&from_id) = fqn_ids.get(caller_fqn.as_str()) else {
+                total_skipped += 1;
+                continue;
+            };
+            match resolve_raw_callee(raw_callee, caller_fqn, &name_idx) {
+                Some(target_fqn) => {
+                    edges.insert((from_id, target_fqn));
+                }
+                None => {
+                    total_skipped += 1;
+                }
+            }
+        }
+
+        if !edges.is_empty() {
+            let batch: Vec<(i64, String)> = edges.into_iter().collect();
+            total_resolved += store.insert_calls_edges(&batch).await?;
+        }
+    }
+
+    tracing::info!(
+        resolved = total_resolved,
+        skipped = total_skipped,
+        "call-graph resolution complete"
+    );
+    Ok(())
+}
+
+/// Resolves a raw callee text to a single project FQN, or returns None when
+/// the call is external or ambiguous.
+///
+/// Resolution strategy:
+/// 1. Extract the short name (last segment after "::" or ".").
+/// 2. If exactly one project symbol has that name: return it (Inferred).
+/// 3. If multiple: try container-hint narrowing for scoped calls (e.g.
+///    "Type::method" -> filter candidates containing "::Type::method").
+/// 4. Fall back to same-file preference: prefer a candidate in the caller's
+///    file if it is the only one.
+/// 5. Else: ambiguous, return None (not stored).
+fn resolve_raw_callee(
+    raw: &str,
+    caller_fqn: &str,
+    name_idx: &std::collections::HashMap<String, Vec<String>>,
+) -> Option<String> {
+    let short = callee_short_name(raw);
+    if short.is_empty() {
+        return None;
+    }
+
+    let candidates = name_idx.get(short)?;
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
+    }
+
+    // Container hint: "Type::method" -> filter candidates where FQN contains "::Type::method"
+    if raw.contains("::") {
+        let segs: Vec<&str> = raw.split("::").collect();
+        if segs.len() >= 2 {
+            let container = segs[segs.len() - 2];
+            let suffix = format!("::{container}::{short}");
+            let hit: Vec<_> = candidates
+                .iter()
+                .filter(|fqn| fqn.contains(&suffix))
+                .collect();
+            if hit.len() == 1 {
+                return Some(hit[0].clone());
+            }
+        }
+    }
+
+    // Same-file preference: pick the unique candidate that lives in the caller's file
+    if let Some(sep) = caller_fqn.find("::") {
+        let file_prefix = &caller_fqn[..sep];
+        let same_file: Vec<_> = candidates
+            .iter()
+            .filter(|fqn| {
+                fqn.len() > file_prefix.len()
+                    && fqn.starts_with(file_prefix)
+                    && fqn[file_prefix.len()..].starts_with("::")
+            })
+            .collect();
+        if same_file.len() == 1 {
+            return Some(same_file[0].clone());
+        }
+    }
+
+    None
+}
+
+/// Extracts the short name (last path segment) from a raw callee expression.
+fn callee_short_name(raw: &str) -> &str {
+    if let Some(pos) = raw.rfind("::") {
+        &raw[pos + 2..]
+    } else if let Some(pos) = raw.rfind('.') {
+        &raw[pos + 1..]
+    } else {
+        raw
     }
 }
 

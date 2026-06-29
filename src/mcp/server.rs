@@ -110,11 +110,14 @@ impl GraphServer {
             root.clone()
         };
 
+        let root_clone = root.clone();
         let store_clone = Arc::clone(store);
-        let result =
-            tokio::spawn(async move { indexer::scan_project(&target, &store_clone).await })
-                .await
-                .map_err(|e| tool_err_mcp(format!("scan task panicked: {e}")))?;
+        let result = tokio::spawn(async move {
+            indexer::scan_project(&target, &store_clone).await?;
+            indexer::resolve_call_graph(&root_clone, &store_clone).await
+        })
+        .await
+        .map_err(|e| tool_err_mcp(format!("scan task panicked: {e}")))?;
 
         match result {
             Ok(()) => {
@@ -416,6 +419,10 @@ impl ServerHandler for GraphServer {
             tokio::spawn(async move {
                 if let Err(e) = indexer::scan_project(&root_clone, &store_clone).await {
                     tracing::error!("background scan failed: {e}");
+                    return;
+                }
+                if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
+                    tracing::error!("call-graph resolution failed: {e}");
                 }
             });
         }

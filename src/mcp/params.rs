@@ -41,7 +41,7 @@ pub struct FqnParams {
 pub struct NeighborsParams {
     /// Fully-qualified name of the node.
     pub fqn: String,
-    /// Restrict to edges of this kind: "contains", "imports", or "implements".
+    /// Restrict to edges of this kind: "contains", "imports", "implements", or "calls".
     pub kind: Option<String>,
 }
 

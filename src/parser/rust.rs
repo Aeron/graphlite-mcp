@@ -199,6 +199,141 @@ fn handle_use(
     });
 }
 
+/// Extracts call sites from a Rust source file.
+///
+/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
+/// inside function or method bodies. Callee text is the raw AST expression
+/// (short name, dotted name, or scoped path); resolution happens separately.
+pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
+    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return vec![];
+    }
+    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+        return vec![];
+    };
+    let mut sites = Vec::new();
+    let src = source.as_bytes();
+    walk_for_calls(src, tree.root_node(), rel_path, rel_path, &mut sites);
+    sites
+}
+
+/// Walks declaration-level nodes to locate function/method bodies.
+fn walk_for_calls(
+    src: &[u8],
+    parent: Node<'_>,
+    file: &str,
+    container_fqn: &str,
+    sites: &mut Vec<(String, String)>,
+) {
+    for i in 0..parent.child_count() {
+        let Some(child) = parent.child(i) else {
+            continue;
+        };
+        match child.kind() {
+            "function_item" => {
+                let name = field_text(child, "name", src);
+                if name.is_empty() {
+                    continue;
+                }
+                let caller_fqn = format!("{container_fqn}::{name}");
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_call_exprs(src, body, &caller_fqn, sites);
+                }
+            }
+            "impl_item" => {
+                let type_name = field_text(child, "type", src);
+                if type_name.is_empty() {
+                    continue;
+                }
+                let impl_fqn = format!("{file}::{type_name}");
+                if let Some(body) = child.child_by_field_name("body") {
+                    walk_for_calls(src, body, file, &impl_fqn, sites);
+                }
+            }
+            "mod_item" => {
+                let name = field_text(child, "name", src);
+                if name.is_empty() {
+                    continue;
+                }
+                let mod_fqn = format!("{container_fqn}::{name}");
+                if let Some(body) = child.child_by_field_name("body") {
+                    walk_for_calls(src, body, file, &mod_fqn, sites);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Recursively collects call_expression and method_call_expression in a subtree.
+fn collect_call_exprs(
+    src: &[u8],
+    node: Node<'_>,
+    caller_fqn: &str,
+    sites: &mut Vec<(String, String)>,
+) {
+    match node.kind() {
+        "call_expression" => {
+            if let Some(func) = node.child_by_field_name("function")
+                && let Some(raw) = rust_callee_name(src, func)
+            {
+                sites.push((caller_fqn.to_owned(), raw));
+            }
+        }
+        "method_call_expression" => {
+            if let Some(method_node) = node.child_by_field_name("method") {
+                let name = node_text(method_node, src);
+                if !name.is_empty() {
+                    sites.push((caller_fqn.to_owned(), name.to_owned()));
+                }
+            }
+        }
+        _ => {}
+    }
+    for i in 0..node.child_count() {
+        if let Some(child) = node.child(i) {
+            collect_call_exprs(src, child, caller_fqn, sites);
+        }
+    }
+}
+
+/// Extracts the callee name from a function expression in a call_expression node.
+fn rust_callee_name(src: &[u8], func: Node<'_>) -> Option<String> {
+    match func.kind() {
+        "identifier" => {
+            let name = node_text(func, src);
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_owned())
+            }
+        }
+        "scoped_identifier" => {
+            // Returning the full text for container-hint disambiguation (e.g. "Type::method")
+            let text = node_text(func, src);
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_owned())
+            }
+        }
+        "field_expression" => {
+            // Called fn-pointer accessed via field: obj.fn_ptr()
+            func.child_by_field_name("field")
+                .map(|f| node_text(f, src).to_owned())
+                .filter(|s| !s.is_empty())
+        }
+        "generic_function" => {
+            // foo::<T>() -> recurse into the inner function node
+            func.child_by_field_name("function")
+                .and_then(|f| rust_callee_name(src, f))
+        }
+        _ => None,
+    }
+}
+
 /// Builds a FQN by joining `parent` and `name` with "::".
 fn make_fqn(parent: &str, name: &str) -> String {
     format!("{parent}::{name}")
@@ -347,5 +482,52 @@ mod tests {
         let r = parse_rust(src, "src/lib.rs");
         // file node + 3 items
         assert_eq!(r.nodes.len(), 4);
+    }
+
+    use super::extract_call_sites;
+
+    fn has_site(sites: &[(String, String)], caller: &str, callee: &str) -> bool {
+        sites.iter().any(|(c, e)| c == caller && e == callee)
+    }
+
+    #[test]
+    fn call_sites_empty_for_no_calls() {
+        let sites = extract_call_sites("fn foo() {}", "src/lib.rs");
+        assert!(sites.is_empty());
+    }
+
+    #[test]
+    fn simple_function_call_extracted() {
+        let src = "fn a() { b(); }\nfn b() {}";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::a", "b"));
+    }
+
+    #[test]
+    fn method_call_extracted_as_short_name() {
+        let src = "struct S; impl S { fn run(&self) { self.helper(); } fn helper(&self) {} }";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::S::run", "helper"));
+    }
+
+    #[test]
+    fn scoped_call_extracted_with_full_path() {
+        let src = "fn a() { Other::new(); }";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::a", "Other::new"));
+    }
+
+    #[test]
+    fn caller_fqn_includes_impl_type() {
+        let src = "struct T; impl T { fn run(&self) { helper(); } }\nfn helper() {}";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::T::run", "helper"));
+    }
+
+    #[test]
+    fn calls_inside_mod_attributed_correctly() {
+        let src = "mod inner { fn foo() { bar(); } fn bar() {} }";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::inner::foo", "bar"));
     }
 }

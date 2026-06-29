@@ -200,6 +200,126 @@ fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
     }
 }
 
+/// Extracts call sites from a Python source file.
+///
+/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
+/// inside function or method bodies.
+pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
+    let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return vec![];
+    }
+    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+        return vec![];
+    };
+    let mut sites = Vec::new();
+    let src = source.as_bytes();
+    walk_py_for_calls(src, tree.root_node(), rel_path, rel_path, &mut sites);
+    sites
+}
+
+/// Walks declaration-level nodes to locate function/method bodies.
+fn walk_py_for_calls(
+    src: &[u8],
+    parent: Node<'_>,
+    _file: &str,
+    container_fqn: &str,
+    sites: &mut Vec<(String, String)>,
+) {
+    for i in 0..parent.child_count() {
+        let Some(child) = parent.child(i) else {
+            continue;
+        };
+        match child.kind() {
+            "function_definition" => {
+                py_handle_fn(src, child, container_fqn, sites);
+            }
+            "class_definition" => {
+                let name = field_text(child, "name", src);
+                if name.is_empty() {
+                    continue;
+                }
+                let class_fqn = format!("{container_fqn}::{name}");
+                if let Some(body) = child.child_by_field_name("body") {
+                    walk_py_for_calls(src, body, _file, &class_fqn, sites);
+                }
+            }
+            "decorated_definition" => {
+                if let Some(inner) = child.child_by_field_name("definition") {
+                    match inner.kind() {
+                        "function_definition" => py_handle_fn(src, inner, container_fqn, sites),
+                        "class_definition" => {
+                            let name = field_text(inner, "name", src);
+                            if !name.is_empty() {
+                                let class_fqn = format!("{container_fqn}::{name}");
+                                if let Some(body) = inner.child_by_field_name("body") {
+                                    walk_py_for_calls(src, body, _file, &class_fqn, sites);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Handles a function_definition node: builds the caller FQN and collects call sites.
+fn py_handle_fn(
+    src: &[u8],
+    node: Node<'_>,
+    container_fqn: &str,
+    sites: &mut Vec<(String, String)>,
+) {
+    let name = field_text(node, "name", src);
+    if name.is_empty() {
+        return;
+    }
+    let caller_fqn = format!("{container_fqn}::{name}");
+    if let Some(body) = node.child_by_field_name("body") {
+        collect_py_call_exprs(src, body, &caller_fqn, sites);
+    }
+}
+
+/// Recursively collects call nodes in a subtree.
+fn collect_py_call_exprs(
+    src: &[u8],
+    node: Node<'_>,
+    caller_fqn: &str,
+    sites: &mut Vec<(String, String)>,
+) {
+    if node.kind() == "call"
+        && let Some(func) = node.child_by_field_name("function")
+    {
+        match func.kind() {
+            "identifier" => {
+                let name = node_text(func, src);
+                if !name.is_empty() {
+                    sites.push((caller_fqn.to_owned(), name.to_owned()));
+                }
+            }
+            "attribute" => {
+                // obj.method -> take the attribute name
+                if let Some(attr) = func.child_by_field_name("attribute") {
+                    let name = node_text(attr, src);
+                    if !name.is_empty() {
+                        sites.push((caller_fqn.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..node.child_count() {
+        if let Some(child) = node.child(i) {
+            collect_py_call_exprs(src, child, caller_fqn, sites);
+        }
+    }
+}
+
 fn handle_import_from(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     // import_from_statement: "from <module_name> import <names>"
     if let Some(module_node) = node.child_by_field_name("module_name") {
@@ -325,5 +445,32 @@ mod tests {
         let r = parse_python(src, "src/foo.py");
         let node = find_node(&r, "Point").unwrap();
         assert_eq!(node.kind, NodeKind::Class);
+    }
+
+    use super::extract_call_sites;
+
+    fn has_site(sites: &[(String, String)], caller: &str, callee: &str) -> bool {
+        sites.iter().any(|(c, e)| c == caller && e == callee)
+    }
+
+    #[test]
+    fn call_sites_empty_for_no_calls() {
+        let src = "def noop():\n    pass";
+        let sites = extract_call_sites(src, "src/foo.py");
+        assert!(sites.is_empty());
+    }
+
+    #[test]
+    fn simple_python_call_extracted() {
+        let src = "def a():\n    b()\ndef b():\n    pass";
+        let sites = extract_call_sites(src, "src/foo.py");
+        assert!(has_site(&sites, "src/foo.py::a", "b"));
+    }
+
+    #[test]
+    fn method_call_extracted_as_attribute_name() {
+        let src = "class S:\n    def run(self):\n        self.helper()\n    def helper(self):\n        pass";
+        let sites = extract_call_sites(src, "src/foo.py");
+        assert!(has_site(&sites, "src/foo.py::S::run", "helper"));
     }
 }

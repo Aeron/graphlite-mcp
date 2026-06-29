@@ -108,4 +108,9 @@ async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>
             Err(e) => tracing::warn!(file = %rel, error = %e, "re-index failed"),
         }
     }
+
+    // Refreshing call-graph resolution after re-indexing changed files
+    if let Err(e) = indexer::resolve_call_graph(root, store).await {
+        tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
+    }
 }

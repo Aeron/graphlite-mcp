@@ -224,6 +224,93 @@ fn push_import(src: &[u8], spec: Node<'_>, file: &str, result: &mut ParseResult)
     }
 }
 
+/// Extracts call sites from a Go source file.
+///
+/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
+/// inside function or method bodies.
+pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
+    let language: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return vec![];
+    }
+    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+        return vec![];
+    };
+    let mut sites = Vec::new();
+    let src = source.as_bytes();
+    let root = tree.root_node();
+
+    for i in 0..root.child_count() {
+        let Some(child) = root.child(i) else { continue };
+        match child.kind() {
+            "function_declaration" => {
+                let name = field_text(child, "name", src);
+                if name.is_empty() {
+                    continue;
+                }
+                let caller_fqn = format!("{rel_path}::{name}");
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_go_call_exprs(src, body, &caller_fqn, &mut sites);
+                }
+            }
+            "method_declaration" => {
+                let name = field_text(child, "name", src);
+                if name.is_empty() {
+                    continue;
+                }
+                let recv = receiver_type_name(src, child);
+                let caller_fqn = if recv.is_empty() {
+                    format!("{rel_path}::{name}")
+                } else {
+                    format!("{rel_path}::{recv}::{name}")
+                };
+                if let Some(body) = child.child_by_field_name("body") {
+                    collect_go_call_exprs(src, body, &caller_fqn, &mut sites);
+                }
+            }
+            _ => {}
+        }
+    }
+    sites
+}
+
+/// Recursively collects call_expression nodes in a subtree.
+fn collect_go_call_exprs(
+    src: &[u8],
+    node: Node<'_>,
+    caller_fqn: &str,
+    sites: &mut Vec<(String, String)>,
+) {
+    if node.kind() == "call_expression"
+        && let Some(func) = node.child_by_field_name("function")
+    {
+        match func.kind() {
+            "identifier" => {
+                let name = node_text(func, src);
+                if !name.is_empty() {
+                    sites.push((caller_fqn.to_owned(), name.to_owned()));
+                }
+            }
+            "selector_expression" => {
+                // Extracting the method/field name from obj.Name
+                if let Some(field) = func.child_by_field_name("field") {
+                    let name = node_text(field, src);
+                    if !name.is_empty() {
+                        sites.push((caller_fqn.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..node.child_count() {
+        if let Some(child) = node.child(i) {
+            collect_go_call_exprs(src, child, caller_fqn, sites);
+        }
+    }
+}
+
 /// Extracts the bare type name from a method receiver parameter list.
 fn receiver_type_name(src: &[u8], method_node: Node<'_>) -> String {
     // receiver field = parameter_list containing a single parameter_declaration
@@ -347,5 +434,32 @@ mod tests {
         let r = parse_go(src, "pkg/foo.go");
         let node = find_node(&r, "Count").unwrap();
         assert_eq!(node.kind, NodeKind::Var);
+    }
+
+    use super::extract_call_sites;
+
+    fn has_site(sites: &[(String, String)], caller: &str, callee: &str) -> bool {
+        sites.iter().any(|(c, e)| c == caller && e == callee)
+    }
+
+    #[test]
+    fn call_sites_empty_for_no_calls() {
+        let src = "package main\nfunc Noop() {}";
+        let sites = extract_call_sites(src, "cmd/main.go");
+        assert!(sites.is_empty());
+    }
+
+    #[test]
+    fn simple_go_call_extracted() {
+        let src = "package main\nfunc A() { B() }\nfunc B() {}";
+        let sites = extract_call_sites(src, "cmd/main.go");
+        assert!(has_site(&sites, "cmd/main.go::A", "B"));
+    }
+
+    #[test]
+    fn selector_call_extracted_as_method_name() {
+        let src = "package main\ntype S struct{}\nfunc (s *S) Run() { s.Helper() }\nfunc (s *S) Helper() {}";
+        let sites = extract_call_sites(src, "pkg/foo.go");
+        assert!(has_site(&sites, "pkg/foo.go::S::Run", "Helper"));
     }
 }

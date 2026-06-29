@@ -45,6 +45,8 @@ pub enum EdgeKind {
     Imports,
     /// Type declares it implements a trait or interface.
     Implements,
+    /// Function or method directly invokes another.
+    Calls,
 }
 
 /// Source language of a file.
