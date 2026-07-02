@@ -64,6 +64,17 @@ pub struct Config {
     )]
     pub watch: bool,
 
+    /// Removes indexed files that now fall under an ignored directory
+    /// (vendor, target, .git, etc.) on server start. Off by default; enable
+    /// with --prune-on-start when an earlier version indexed such files.
+    #[arg(
+        long = "prune-on-start",
+        env = "GRAPHLITE_PRUNE_ON_START",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub prune_on_start: bool,
+
     /// Write logs to this file instead of stderr.
     #[arg(long = "log-file", env = "GRAPHLITE_LOG_FILE")]
     pub log_file: Option<PathBuf>,
@@ -200,6 +211,7 @@ mod tests {
             allow_home: false,
             scan_on_start: true,
             watch: true,
+            prune_on_start: false,
             log_file: None,
             log_level: LogLevel::Info,
         }
@@ -213,6 +225,7 @@ mod tests {
             allow_home: false,
             scan_on_start: true,
             watch: true,
+            prune_on_start: false,
             log_file: None,
             log_level: LogLevel::Info,
         }

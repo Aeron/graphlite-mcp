@@ -143,6 +143,24 @@ pub fn is_ignored_rel(rel: &str) -> bool {
     }
 }
 
+/// Removes indexed files whose paths now fall under an ignored directory.
+///
+/// Earlier versions (or a watcher without ignore filtering) could index files
+/// under vendor/, target/, etc. This deletes those stale rows. Returns the
+/// number of files removed.
+pub async fn prune_ignored(store: &Arc<GraphStore>) -> Result<usize> {
+    let files = store.all_indexed_files().await?;
+    let mut removed = 0usize;
+    for (rel, _lang) in &files {
+        if is_ignored_rel(rel) {
+            store.delete_file(rel).await?;
+            removed += 1;
+        }
+    }
+    tracing::info!(removed, "pruned indexed files under ignored directories");
+    Ok(removed)
+}
+
 /// Resolves call-graph edges across all indexed files.
 ///
 /// Reads all indexed files from the store, re-parses each for call sites,
@@ -300,7 +318,35 @@ pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_ignored_rel;
+    use std::sync::Arc;
+
+    use super::{is_ignored_rel, prune_ignored};
+    use crate::db::{GraphStore, Language, ParseResult};
+
+    #[tokio::test]
+    async fn prune_ignored_removes_only_ignored_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(GraphStore::open(&dir.path().join("t.db")).await.unwrap());
+        let empty = || ParseResult {
+            nodes: vec![],
+            edges: vec![],
+        };
+        store
+            .index_file("vendor/x/y.go", Language::Go, 1, empty())
+            .await
+            .unwrap();
+        store
+            .index_file("src/main.rs", Language::Rust, 1, empty())
+            .await
+            .unwrap();
+
+        let removed = prune_ignored(&store).await.unwrap();
+        assert_eq!(removed, 1);
+
+        let left = store.all_indexed_files().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, "src/main.rs");
+    }
 
     #[test]
     fn is_ignored_rel_skips_vendored_and_build_dirs() {

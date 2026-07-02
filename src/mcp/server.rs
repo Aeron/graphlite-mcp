@@ -419,17 +419,29 @@ impl ServerHandler for GraphServer {
         };
         let _ = self.store.set(Arc::clone(&store));
 
-        // Starting the background scan if configured
-        if self.config.scan_on_start {
+        // Starting background maintenance if configured: prune stale ignored
+        // rows first, then scan and resolve. Sequential in one task so the
+        // prune's deletes never race the scan's writes.
+        if self.config.prune_on_start || self.config.scan_on_start {
             let root_clone = root.clone();
             let store_clone = Arc::clone(&store);
+            let prune_on_start = self.config.prune_on_start;
+            let scan_on_start = self.config.scan_on_start;
             tokio::spawn(async move {
-                if let Err(e) = indexer::scan_project(&root_clone, &store_clone).await {
-                    tracing::error!("background scan failed: {e}");
-                    return;
+                if prune_on_start {
+                    match indexer::prune_ignored(&store_clone).await {
+                        Ok(n) => tracing::info!(pruned = n, "startup prune complete"),
+                        Err(e) => tracing::error!("startup prune failed: {e}"),
+                    }
                 }
-                if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
-                    tracing::error!("call-graph resolution failed: {e}");
+                if scan_on_start {
+                    if let Err(e) = indexer::scan_project(&root_clone, &store_clone).await {
+                        tracing::error!("background scan failed: {e}");
+                        return;
+                    }
+                    if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
+                        tracing::error!("call-graph resolution failed: {e}");
+                    }
                 }
             });
         }
