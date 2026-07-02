@@ -96,13 +96,13 @@ fn handle_named_item(
         return;
     }
     let fqn = make_fqn(container_fqn, &name);
-    let line = node.start_position().row as u32 + 1;
+    let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind,
         name,
         fqn: fqn.clone(),
-        line,
-        col: 0,
+        line: pos.row as u32 + 1,
+        col: pos.column as u32,
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -125,13 +125,13 @@ fn handle_mod(
         return;
     }
     let fqn = make_fqn(container_fqn, &name);
-    let line = node.start_position().row as u32 + 1;
+    let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Mod,
         name: name.clone(),
         fqn: fqn.clone(),
-        line,
-        col: 0,
+        line: pos.row as u32 + 1,
+        col: pos.column as u32,
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -388,6 +388,14 @@ mod tests {
         let r = parse_rust("\nfn bar() {}", "src/lib.rs");
         let node = r.nodes.iter().find(|n| n.name == "bar").unwrap();
         assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn column_offset_recorded() {
+        let r = parse_rust("mod inner { fn inside() {} }", "src/lib.rs");
+        let node = r.nodes.iter().find(|n| n.name == "inside").unwrap();
+        assert_eq!(node.line, 1);
+        assert_eq!(node.col, 12);
     }
 
     #[test]

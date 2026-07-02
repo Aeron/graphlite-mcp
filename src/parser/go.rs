@@ -65,13 +65,13 @@ fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRes
         return;
     }
     let fqn = format!("{file}::{name}");
-    let line = node.start_position().row as u32 + 1;
+    let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Fn,
         name,
         fqn: fqn.clone(),
-        line,
-        col: 0,
+        line: pos.row as u32 + 1,
+        col: pos.column as u32,
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -95,13 +95,13 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
         (format!("{file}::{receiver_type}"), file.to_owned())
     };
     let fqn = format!("{container_fqn}::{name}");
-    let line = node.start_position().row as u32 + 1;
+    let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Method,
         name,
         fqn: fqn.clone(),
-        line,
-        col: 0,
+        line: pos.row as u32 + 1,
+        col: pos.column as u32,
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -134,13 +134,13 @@ fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRe
             NodeKind::Type
         };
         let fqn = format!("{file}::{name}");
-        let line = spec.start_position().row as u32 + 1;
+        let pos = spec.start_position();
         result.nodes.push(ParsedNode {
             kind,
             name,
             fqn: fqn.clone(),
-            line,
-            col: 0,
+            line: pos.row as u32 + 1,
+            col: pos.column as u32,
             confidence: Confidence::Extracted,
         });
         result.edges.push(ParsedEdge {
@@ -172,13 +172,13 @@ fn handle_value_decl(
                 continue;
             }
             let fqn = format!("{file}::{name}");
-            let line = spec.start_position().row as u32 + 1;
+            let pos = spec.start_position();
             result.nodes.push(ParsedNode {
                 kind,
                 name,
                 fqn: fqn.clone(),
-                line,
-                col: 0,
+                line: pos.row as u32 + 1,
+                col: pos.column as u32,
                 confidence: Confidence::Extracted,
             });
             result.edges.push(ParsedEdge {
@@ -368,6 +368,15 @@ mod tests {
         assert_eq!(node.kind, NodeKind::Fn);
         assert_eq!(node.fqn, "cmd/main.go::Run");
         assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn column_offset_recorded() {
+        let src = "package main\nconst (\n\tFoo = 1\n)";
+        let r = parse_go(src, "cmd/main.go");
+        let node = find_node(&r, "Foo").unwrap();
+        assert_eq!(node.line, 3);
+        assert_eq!(node.col, 1);
     }
 
     #[test]

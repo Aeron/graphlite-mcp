@@ -80,13 +80,13 @@ fn handle_function(
         return;
     }
     let fqn = format!("{container_fqn}::{name}");
-    let line = node.start_position().row as u32 + 1;
+    let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind,
         name,
         fqn: fqn.clone(),
-        line,
-        col: 0,
+        line: pos.row as u32 + 1,
+        col: pos.column as u32,
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -109,13 +109,13 @@ fn handle_class(
         return;
     }
     let fqn = format!("{container_fqn}::{name}");
-    let line = node.start_position().row as u32 + 1;
+    let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Class,
         name: name.clone(),
         fqn: fqn.clone(),
-        line,
-        col: 0,
+        line: pos.row as u32 + 1,
+        col: pos.column as u32,
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -378,6 +378,15 @@ mod tests {
         assert_eq!(node.kind, NodeKind::Fn);
         assert_eq!(node.fqn, "src/foo.py::hello");
         assert_eq!(node.line, 1);
+    }
+
+    #[test]
+    fn column_offset_recorded() {
+        let src = "class C:\n    def m(self):\n        pass";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "m").unwrap();
+        assert_eq!(node.line, 2);
+        assert_eq!(node.col, 4);
     }
 
     #[test]
