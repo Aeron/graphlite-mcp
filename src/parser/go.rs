@@ -61,7 +61,8 @@ pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
 
 fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     let name = field_text(node, "name", src);
-    if name.is_empty() {
+    // Blank identifier is not a real symbol; Go allows repeated `func _()`
+    if name.is_empty() || name == "_" {
         return;
     }
     let fqn = format!("{file}::{name}");
@@ -168,7 +169,9 @@ fn handle_value_decl(
         // Each spec has one or more names in a comma-separated list
         if let Some(name_node) = spec.child_by_field_name("name") {
             let name = node_text(name_node, src).to_owned();
-            if name.is_empty() {
+            // Blank identifier `var _`/`const _` (interface-assertion idiom) is
+            // not a symbol; multiple per file would otherwise collide on fqn
+            if name.is_empty() || name == "_" {
                 continue;
             }
             let fqn = format!("{file}::{name}");
@@ -435,6 +438,14 @@ mod tests {
         let r = parse_go(src, "pkg/foo.go");
         let node = find_node(&r, "Pi").unwrap();
         assert_eq!(node.kind, NodeKind::Const);
+    }
+
+    #[test]
+    fn blank_identifier_vars_not_indexed() {
+        // Interface-assertion idiom: repeated `var _` would collide on fqn
+        let src = "package main\nvar _ Scanner = (*Foo)(nil)\nvar _ Valuer = (*Foo)(nil)";
+        let r = parse_go(src, "pkg/foo.go");
+        assert!(r.nodes.iter().all(|n| n.name != "_"));
     }
 
     #[test]

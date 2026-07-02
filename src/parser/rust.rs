@@ -92,7 +92,8 @@ fn handle_named_item(
     result: &mut ParseResult,
 ) {
     let name = field_text(node, "name", src);
-    if name.is_empty() {
+    // Blank identifier is not a symbol; `const _: () = assert!(..)` repeats
+    if name.is_empty() || name == "_" {
         return;
     }
     let fqn = make_fqn(container_fqn, &name);
@@ -160,6 +161,9 @@ fn handle_impl(
         return;
     }
     // The impl type becomes the container for method FQNs
+    // NOTE: the trait is not part of the FQN, so a method name shared across
+    // impls of one type (e.g. Display::fmt and Debug::fmt on Foo) collides on
+    // file::Foo::fmt; the write path dedups by FQN so only the first survives
     let impl_fqn = make_fqn(file, &type_name);
 
     // Walking the impl body for method declarations
@@ -368,6 +372,13 @@ mod tests {
         assert_eq!(r.nodes[0].kind, NodeKind::File);
         assert_eq!(r.nodes[0].fqn, "src/lib.rs");
         assert!(r.edges.is_empty());
+    }
+
+    #[test]
+    fn blank_const_not_indexed() {
+        // `const _` compile-time assertions repeat and would collide on fqn
+        let r = parse_rust("const _: () = ();\nconst _: () = ();", "src/lib.rs");
+        assert!(r.nodes.iter().all(|n| n.name != "_"));
     }
 
     #[test]

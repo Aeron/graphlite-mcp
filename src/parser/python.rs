@@ -76,7 +76,8 @@ fn handle_function(
     result: &mut ParseResult,
 ) {
     let name = field_text(node, "name", src);
-    if name.is_empty() {
+    // Blank identifier is not a symbol; `def _()` is legal and repeatable
+    if name.is_empty() || name == "_" {
         return;
     }
     let fqn = format!("{container_fqn}::{name}");
@@ -105,7 +106,8 @@ fn handle_class(
     result: &mut ParseResult,
 ) {
     let name = field_text(node, "name", src);
-    if name.is_empty() {
+    // Blank identifier is not a symbol; `class _:` is legal and repeatable
+    if name.is_empty() || name == "_" {
         return;
     }
     let fqn = format!("{container_fqn}::{name}");
@@ -368,6 +370,14 @@ mod tests {
         let r = parse_python("", "src/foo.py");
         assert_eq!(r.nodes.len(), 1);
         assert!(r.edges.is_empty());
+    }
+
+    #[test]
+    fn blank_def_not_indexed() {
+        // `def _()` is legal and repeatable; both would map to file::_
+        let src = "def _():\n    pass\ndef _():\n    pass";
+        let r = parse_python(src, "src/foo.py");
+        assert!(r.nodes.iter().all(|n| n.name != "_"));
     }
 
     #[test]

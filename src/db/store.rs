@@ -132,6 +132,11 @@ impl GraphStore {
         // Inserting nodes; building fqn -> id map for subsequent edge insertion
         let mut fqn_to_id: HashMap<String, i64> = HashMap::new();
         for node in &result.nodes {
+            // Skipping duplicate FQNs within one file; the unique index would
+            // otherwise abort the whole transaction (e.g. Go `var _` idioms)
+            if fqn_to_id.contains_key(&node.fqn) {
+                continue;
+            }
             let mut rows = tx
                 .query(
                     "insert into nodes (kind, name, fqn, file, line, col, language, confidence, indexed_at)
@@ -1148,6 +1153,30 @@ mod tests {
             .unwrap();
         let files = store.all_indexed_files().await.unwrap();
         assert_eq!(files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_fqn_within_file_does_not_abort() {
+        let (store, _dir) = new_store().await;
+        let dup = |fqn: &str| ParsedNode {
+            kind: NodeKind::Var,
+            name: "_".into(),
+            fqn: fqn.into(),
+            line: 1,
+            col: 0,
+            confidence: Confidence::Extracted,
+        };
+        let result = ParseResult {
+            nodes: vec![dup("pkg/foo.go::_"), dup("pkg/foo.go::_")],
+            edges: vec![],
+        };
+        // Second identical fqn must be skipped, not error out the transaction
+        store
+            .index_file("pkg/foo.go", Language::Go, 1, result)
+            .await
+            .unwrap();
+        let map = store.file_fqn_ids("pkg/foo.go").await.unwrap();
+        assert_eq!(map.len(), 1);
     }
 
     #[tokio::test]
