@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Result;
 use libsql::{Builder, Database, Value};
+use tokio::sync::Mutex;
 
 use super::{
     helpers::{
@@ -21,6 +22,9 @@ use super::{
 
 pub struct GraphStore {
     db: Arc<Database>,
+    // Serializing writers in-process so SQLite's single-writer rule is never hit;
+    // reads stay lock-free and run concurrently under WAL.
+    write_lock: Mutex<()>,
 }
 
 impl GraphStore {
@@ -39,7 +43,10 @@ impl GraphStore {
         conn.execute("pragma synchronous = normal", ()).await?;
 
         migrations::run(&conn).await?;
-        Ok(GraphStore { db: Arc::new(db) })
+        Ok(GraphStore {
+            db: Arc::new(db),
+            write_lock: Mutex::new(()),
+        })
     }
 
     /// Opens a connection with a busy-wait timeout.
@@ -64,13 +71,52 @@ impl GraphStore {
         mtime: i64,
         result: ParseResult,
     ) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
         let conn = self.conn()?;
         let now = unix_secs();
-
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
+        Self::write_file_in_tx(&tx, rel_path, language, mtime, &result, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 
+    /// Replaces the indexed data for many files in a single transaction.
+    ///
+    /// The file watcher uses this to collapse a burst of change events into one
+    /// write, rather than one transaction per file.
+    pub async fn index_files(
+        &self,
+        batch: Vec<(String, Language, i64, ParseResult)>,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock().await;
+        let conn = self.conn()?;
+        let now = unix_secs();
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        for (rel_path, language, mtime, result) in &batch {
+            Self::write_file_in_tx(&tx, rel_path, *language, *mtime, result, now).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Rewrites one file's nodes, edges, and index state inside an open transaction.
+    ///
+    /// Callers own the transaction and its commit; this only stages the writes.
+    async fn write_file_in_tx(
+        tx: &libsql::Transaction,
+        rel_path: &str,
+        language: Language,
+        mtime: i64,
+        result: &ParseResult,
+        now: i64,
+    ) -> Result<()> {
         // Removing stale data for this file before reinserting
         tx.execute(
             "delete from nodes where file = ?",
@@ -144,12 +190,12 @@ impl GraphStore {
         )
         .await?;
 
-        tx.commit().await?;
         Ok(())
     }
 
     /// Removes all indexed data for a source file.
     pub async fn delete_file(&self, rel_path: &str) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
         let conn = self.conn()?;
         conn.execute(
             "delete from nodes where file = ?",
@@ -593,6 +639,7 @@ impl GraphStore {
 
     /// Deletes all existing `calls` edges to allow a clean re-resolution.
     pub async fn delete_calls_edges(&self) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
         let conn = self.conn()?;
         conn.execute("delete from edges where kind = 'calls'", ())
             .await?;
@@ -606,6 +653,7 @@ impl GraphStore {
         if edges.is_empty() {
             return Ok(0);
         }
+        let _guard = self.write_lock.lock().await;
         let conn = self.conn()?;
         let now = unix_secs();
         let tx = conn
@@ -1082,6 +1130,24 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "src/lib.rs");
         assert_eq!(files[0].1, Language::Rust);
+    }
+
+    #[tokio::test]
+    async fn index_files_records_all_paths_in_one_batch() {
+        let (store, _dir) = new_store().await;
+        let empty = || ParseResult {
+            nodes: vec![],
+            edges: vec![],
+        };
+        store
+            .index_files(vec![
+                ("src/a.rs".into(), Language::Rust, 1, empty()),
+                ("src/b.rs".into(), Language::Rust, 2, empty()),
+            ])
+            .await
+            .unwrap();
+        let files = store.all_indexed_files().await.unwrap();
+        assert_eq!(files.len(), 2);
     }
 
     #[tokio::test]

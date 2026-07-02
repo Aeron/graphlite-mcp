@@ -9,7 +9,10 @@ use anyhow::Result;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-use crate::{db::GraphStore, indexer, parser};
+use crate::{
+    db::{GraphStore, Language, ParseResult},
+    indexer, parser,
+};
 
 /// Watches a project directory for source file changes and re-indexes them.
 ///
@@ -46,10 +49,16 @@ impl FileWatcher {
 }
 
 /// Runs the debounce loop: collects events, flushes 500 ms after the last one.
+///
+/// Each flush re-indexes changed files in one transaction. Call-graph
+/// re-resolution (a whole-project pass) is deferred until the event burst
+/// fully settles, so a large drop (e.g. `go mod vendor`) resolves once rather
+/// than after every intermediate batch.
 async fn watch_loop(root: PathBuf, store: Arc<GraphStore>, mut rx: mpsc::UnboundedReceiver<Event>) {
     let debounce = Duration::from_millis(500);
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_event = tokio::time::Instant::now();
+    let mut resolve_dirty = false;
 
     loop {
         tokio::select! {
@@ -65,18 +74,35 @@ async fn watch_loop(root: PathBuf, store: Arc<GraphStore>, mut rx: mpsc::Unbound
                     last_event = tokio::time::Instant::now();
                 }
             }
-            _ = tokio::time::sleep_until(last_event + debounce), if !pending.is_empty() => {
-                let batch: Vec<PathBuf> = pending.drain().collect();
-                process_batch(&root, &store, batch).await;
-                last_event = tokio::time::Instant::now();
+            _ = tokio::time::sleep_until(last_event + debounce), if !pending.is_empty() || resolve_dirty => {
+                if !pending.is_empty() {
+                    // Flushing this batch; deferring resolution until events stop
+                    let batch: Vec<PathBuf> = pending.drain().collect();
+                    if process_batch(&root, &store, batch).await {
+                        resolve_dirty = true;
+                    }
+                    last_event = tokio::time::Instant::now();
+                } else if resolve_dirty {
+                    // Burst settled: re-resolving the call graph once
+                    if let Err(e) = indexer::resolve_call_graph(&root, &store).await {
+                        tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
+                    }
+                    resolve_dirty = false;
+                }
             }
         }
     }
     tracing::debug!("watch loop exited");
 }
 
-/// Re-indexes or removes each file in the batch.
-async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>) {
+/// Applies a batch of changed paths: removals, then one indexing transaction.
+///
+/// Returns true when the graph changed, so the caller can schedule call-graph
+/// re-resolution.
+async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>) -> bool {
+    let mut jobs: Vec<(String, Language, i64, ParseResult)> = Vec::new();
+    let mut changed = false;
+
     for path in paths {
         let Some(rel) = indexer::to_rel(&path, root) else {
             continue;
@@ -92,10 +118,12 @@ async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>
 
         if !path.exists() {
             // File removed: deleting its index entry
-            if let Err(e) = store.delete_file(&rel).await {
-                tracing::warn!(file = %rel, error = %e, "delete_file failed");
-            } else {
-                tracing::debug!(file = %rel, "removed from index");
+            match store.delete_file(&rel).await {
+                Ok(()) => {
+                    tracing::debug!(file = %rel, "removed from index");
+                    changed = true;
+                }
+                Err(e) => tracing::warn!(file = %rel, error = %e, "delete_file failed"),
             }
             continue;
         }
@@ -107,15 +135,29 @@ async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>
                 continue;
             }
         };
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(file = %rel, error = %e, "read failed");
+                continue;
+            }
+        };
 
-        match indexer::index_one(&path, &rel, lang, mtime, store).await {
-            Ok((nodes, edges)) => tracing::debug!(file = %rel, nodes, edges, "re-indexed"),
-            Err(e) => tracing::warn!(file = %rel, error = %e, "re-index failed"),
+        // Parsing off the DB path; the write itself happens once below
+        let result = parser::parse_file(&source, &rel, lang);
+        jobs.push((rel, lang, mtime, result));
+    }
+
+    if !jobs.is_empty() {
+        let count = jobs.len();
+        match store.index_files(jobs).await {
+            Ok(()) => {
+                tracing::debug!(files = count, "re-indexed batch");
+                changed = true;
+            }
+            Err(e) => tracing::warn!(error = %e, "batch re-index failed"),
         }
     }
 
-    // Refreshing call-graph resolution after re-indexing changed files
-    if let Err(e) = indexer::resolve_call_graph(root, store).await {
-        tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
-    }
+    changed
 }
