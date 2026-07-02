@@ -104,29 +104,42 @@ pub fn file_mtime(path: &Path) -> Result<i64> {
 
 /// Returns true when a directory entry should be skipped entirely.
 fn is_ignored(entry: &walkdir::DirEntry) -> bool {
-    let name = entry.file_name().to_str().unwrap_or("");
-    if entry.file_type().is_dir() {
-        // Skipping well-known non-code and build artifact directories
-        matches!(
-            name,
-            "target"
-                | "node_modules"
-                | ".git"
-                | "__pycache__"
-                | "vendor"
-                | ".idea"
-                | ".vscode"
-                | "dist"
-                | "build"
-                | ".tox"
-                | "venv"
-                | ".venv"
-                | ".mypy_cache"
-                | ".pytest_cache"
-                | "coverage"
-        ) || name.starts_with('.')
-    } else {
-        false
+    entry.file_type().is_dir() && is_ignored_dir_name(entry.file_name().to_str().unwrap_or(""))
+}
+
+/// Returns true for well-known non-code, dependency, and build artifact
+/// directory names (plus any dotfile directory).
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | "node_modules"
+            | ".git"
+            | "__pycache__"
+            | "vendor"
+            | ".idea"
+            | ".vscode"
+            | "dist"
+            | "build"
+            | ".tox"
+            | "venv"
+            | ".venv"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | "coverage"
+    ) || name.starts_with('.')
+}
+
+/// Returns true when a project-relative path lies inside an ignored directory.
+///
+/// The initial scan prunes ignored directory trees up front via walkdir, but
+/// the file watcher receives raw notify events and must reject paths under
+/// ignored directories (vendor, target, .git, etc.) itself. Only directory
+/// components gate the decision; the trailing filename is not checked.
+pub fn is_ignored_rel(rel: &str) -> bool {
+    match rel.rsplit_once('/') {
+        Some((dirs, _file)) => dirs.split('/').any(is_ignored_dir_name),
+        None => false,
     }
 }
 
@@ -283,4 +296,26 @@ pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
         .strip_prefix(root)
         .ok()
         .map(|r| r.to_string_lossy().replace('\\', "/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ignored_rel;
+
+    #[test]
+    fn is_ignored_rel_skips_vendored_and_build_dirs() {
+        assert!(is_ignored_rel("vendor/github.com/aws/smithy-go/x.go"));
+        assert!(is_ignored_rel("target/debug/build/x.rs"));
+        assert!(is_ignored_rel("a/b/.git/hooks/x.go"));
+        assert!(is_ignored_rel("pkg/node_modules/lib/x.js"));
+    }
+
+    #[test]
+    fn is_ignored_rel_allows_normal_sources() {
+        assert!(!is_ignored_rel(
+            "internal/controllers/applicants/controller.go"
+        ));
+        assert!(!is_ignored_rel("src/db/store.rs"));
+        assert!(!is_ignored_rel("main.go"));
+    }
 }

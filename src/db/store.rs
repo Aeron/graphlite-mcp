@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -30,8 +31,26 @@ impl GraphStore {
         }
         let db = Builder::new_local(path).build().await?;
         let conn = db.connect()?;
+
+        // Enabling WAL so reads (queries) proceed concurrently with an indexing
+        // write; synchronous=normal shortens each write's lock window under WAL.
+        // journal_mode returns a row (the resulting mode), so query rather than execute.
+        conn.query("pragma journal_mode = wal", ()).await?;
+        conn.execute("pragma synchronous = normal", ()).await?;
+
         migrations::run(&conn).await?;
         Ok(GraphStore { db: Arc::new(db) })
+    }
+
+    /// Opens a connection with a busy-wait timeout.
+    ///
+    /// Concurrent writers (startup scan, file watcher, on-demand index) share
+    /// one database file; the timeout makes a blocked writer retry for up to
+    /// five seconds instead of failing immediately with "database is locked".
+    fn conn(&self) -> Result<libsql::Connection> {
+        let conn = self.db.connect()?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
     }
 
     /// Replaces all nodes and edges for `rel_path` with the newly parsed result.
@@ -45,7 +64,7 @@ impl GraphStore {
         mtime: i64,
         result: ParseResult,
     ) -> Result<()> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let now = unix_secs();
 
         let tx = conn
@@ -131,7 +150,7 @@ impl GraphStore {
 
     /// Removes all indexed data for a source file.
     pub async fn delete_file(&self, rel_path: &str) -> Result<()> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         conn.execute(
             "delete from nodes where file = ?",
             libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
@@ -147,7 +166,7 @@ impl GraphStore {
 
     /// Returns the stored mtime for `rel_path`, or None when the file is not indexed.
     pub async fn file_mtime(&self, rel_path: &str) -> Result<Option<i64>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query(
                 "select mtime from files where path = ? limit 1",
@@ -171,7 +190,7 @@ impl GraphStore {
         kind: Option<NodeKind>,
         limit: i64,
     ) -> Result<Vec<Node>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut clauses: Vec<String> = vec!["name like ?".to_owned()];
         let mut params: Vec<Value> = vec![Value::Text(format!("{prefix}%"))];
 
@@ -206,7 +225,7 @@ impl GraphStore {
 
     /// Returns all nodes in a given source file, ordered by line.
     pub async fn file_symbols(&self, file: &str) -> Result<Vec<Node>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query(
                 "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
@@ -223,7 +242,7 @@ impl GraphStore {
 
     /// Returns nodes that have an edge pointing to `fqn` (callers and importers).
     pub async fn callers(&self, fqn: &str) -> Result<Vec<EdgeWithNode>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query(
                 "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
@@ -258,7 +277,7 @@ impl GraphStore {
 
     /// Returns all outgoing edges from the node with the given FQN.
     pub async fn callees(&self, fqn: &str) -> Result<Vec<(String, EdgeKind, Confidence)>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query(
                 "select e.to_fqn, e.kind, e.confidence
@@ -285,7 +304,7 @@ impl GraphStore {
 
     /// Returns immediate in/out neighbors of the node identified by `fqn`.
     pub async fn neighbors(&self, fqn: &str, kind_filter: Option<EdgeKind>) -> Result<Neighbors> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
 
         // Collecting outgoing edges (to_fqn may be unresolved/external)
         let out_sql = if let Some(kf) = kind_filter {
@@ -359,7 +378,7 @@ impl GraphStore {
         direction: TraverseDir,
         max_depth: u32,
     ) -> Result<TraverseResult> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let max_depth = max_depth.min(5);
 
         let Some(start) = get_node_by_fqn(&conn, start_fqn).await? else {
@@ -428,7 +447,7 @@ impl GraphStore {
 
     /// Returns the top `top_n` nodes ordered by total edge degree (in + out).
     pub async fn hubs(&self, top_n: i64) -> Result<Vec<NodeWithDegree>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query(
                 "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
@@ -459,7 +478,7 @@ impl GraphStore {
 
     /// Returns aggregate statistics for the code graph.
     pub async fn stats(&self) -> Result<GraphStats> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
 
         let mut rows = conn.query("select count(*) from nodes", ()).await?;
         let total_nodes: i64 = rows
@@ -522,7 +541,7 @@ impl GraphStore {
     /// Used by the call-graph resolution pass to iterate over files that
     /// need their call sites re-parsed.
     pub async fn all_indexed_files(&self) -> Result<Vec<(String, Language)>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn.query("select path, language from files", ()).await?;
         let mut files = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -539,7 +558,7 @@ impl GraphStore {
     ///
     /// Used by the call-graph resolution pass to resolve raw callee names.
     pub async fn name_index(&self) -> Result<HashMap<String, Vec<String>>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query("select name, fqn from nodes where kind != 'file'", ())
             .await?;
@@ -556,7 +575,7 @@ impl GraphStore {
     ///
     /// Used to look up `from_id` when inserting calls edges.
     pub async fn file_fqn_ids(&self, file: &str) -> Result<HashMap<String, i64>> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let mut rows = conn
             .query(
                 "select fqn, id from nodes where file = ?",
@@ -574,7 +593,7 @@ impl GraphStore {
 
     /// Deletes all existing `calls` edges to allow a clean re-resolution.
     pub async fn delete_calls_edges(&self) -> Result<()> {
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         conn.execute("delete from edges where kind = 'calls'", ())
             .await?;
         Ok(())
@@ -587,7 +606,7 @@ impl GraphStore {
         if edges.is_empty() {
             return Ok(0);
         }
-        let conn = self.db.connect()?;
+        let conn = self.conn()?;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)

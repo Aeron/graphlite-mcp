@@ -81,6 +81,11 @@ async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>
         let Some(rel) = indexer::to_rel(&path, root) else {
             continue;
         };
+        // Skipping events under ignored dirs (vendor, target, .git, etc.);
+        // walkdir prunes these during the scan, but notify events do not.
+        if indexer::is_ignored_rel(&rel) {
+            continue;
+        }
         let Some(lang) = parser::language_from_path(&path) else {
             continue;
         };
