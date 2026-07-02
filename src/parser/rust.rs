@@ -160,19 +160,45 @@ fn handle_impl(
     if type_name.is_empty() {
         return;
     }
-    // The impl type becomes the container for method FQNs
-    // NOTE: the trait is not part of the FQN, so a method name shared across
-    // impls of one type (e.g. Display::fmt and Debug::fmt on Foo) collides on
-    // file::Foo::fmt; the write path dedups by FQN so only the first survives
-    let impl_fqn = make_fqn(file, &type_name);
+    let type_fqn = make_fqn(file, &type_name);
+    // Trait impls qualify method FQNs by trait so methods sharing a name across
+    // impls of one type (e.g. Display::fmt vs Debug::fmt on Foo) stay distinct;
+    // inherent impls keep the plain file::Type::method form
+    let trait_name = field_text(node, "trait", src);
+    let method_prefix = if trait_name.is_empty() {
+        type_fqn.clone()
+    } else {
+        make_fqn(&type_fqn, &trait_name)
+    };
 
     // Walking the impl body for method declarations
     if let Some(body) = node.child_by_field_name("body") {
         for i in 0..body.child_count() {
             let Some(child) = body.child(i) else { continue };
-            if child.kind() == "function_item" {
-                handle_named_item(src, child, file, &impl_fqn, NodeKind::Method, result);
+            if child.kind() != "function_item" {
+                continue;
             }
+            let name = field_text(child, "name", src);
+            if name.is_empty() || name == "_" {
+                continue;
+            }
+            let fqn = make_fqn(&method_prefix, &name);
+            let pos = child.start_position();
+            result.nodes.push(ParsedNode {
+                kind: NodeKind::Method,
+                name,
+                fqn: fqn.clone(),
+                line: pos.row as u32 + 1,
+                col: pos.column as u32,
+                confidence: Confidence::Extracted,
+            });
+            // Containment points to the type node, not the trait-qualified prefix
+            result.edges.push(ParsedEdge {
+                from_fqn: type_fqn.clone(),
+                to_fqn: fqn,
+                kind: EdgeKind::Contains,
+                confidence: Confidence::Extracted,
+            });
         }
     }
 }
@@ -251,7 +277,14 @@ fn walk_for_calls(
                 if type_name.is_empty() {
                     continue;
                 }
-                let impl_fqn = format!("{file}::{type_name}");
+                // Mirroring handle_impl's trait-qualified prefix so a caller
+                // inside a trait method matches its node FQN
+                let trait_name = field_text(child, "trait", src);
+                let impl_fqn = if trait_name.is_empty() {
+                    format!("{file}::{type_name}")
+                } else {
+                    format!("{file}::{type_name}::{trait_name}")
+                };
                 if let Some(body) = child.child_by_field_name("body") {
                     walk_for_calls(src, body, file, &impl_fqn, sites);
                 }
@@ -462,6 +495,34 @@ mod tests {
     }
 
     #[test]
+    fn trait_impl_methods_get_distinct_fqns() {
+        // Display::fmt and Debug::fmt on the same type must not collide
+        let src = "struct Foo {} impl Display for Foo { fn fmt(&self) {} } impl Debug for Foo { fn fmt(&self) {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        let fmts: Vec<&str> = r
+            .nodes
+            .iter()
+            .filter(|n| n.name == "fmt" && n.kind == NodeKind::Method)
+            .map(|n| n.fqn.as_str())
+            .collect();
+        assert!(fmts.contains(&"src/lib.rs::Foo::Display::fmt"));
+        assert!(fmts.contains(&"src/lib.rs::Foo::Debug::fmt"));
+        // Both stay contained by the type node, not the trait-qualified prefix
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::Foo",
+            "src/lib.rs::Foo::Display::fmt",
+            EdgeKind::Contains
+        ));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::Foo",
+            "src/lib.rs::Foo::Debug::fmt",
+            EdgeKind::Contains
+        ));
+    }
+
+    #[test]
     fn use_declaration_produces_import_edge() {
         let r = parse_rust("use std::collections::HashMap;", "src/lib.rs");
         let import = r
@@ -527,6 +588,14 @@ mod tests {
         let src = "struct S; impl S { fn run(&self) { self.helper(); } fn helper(&self) {} }";
         let sites = extract_call_sites(src, "src/lib.rs");
         assert!(has_site(&sites, "src/lib.rs::S::run", "helper"));
+    }
+
+    #[test]
+    fn trait_method_caller_fqn_is_trait_qualified() {
+        // Caller FQN must match the trait-qualified node FQN from parse_rust
+        let src = "struct Foo {} impl Display for Foo { fn fmt(&self) { helper(); } }";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::Foo::Display::fmt", "helper"));
     }
 
     #[test]

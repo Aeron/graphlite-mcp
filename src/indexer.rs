@@ -320,8 +320,33 @@ pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
 mod tests {
     use std::sync::Arc;
 
-    use super::{is_ignored_rel, prune_ignored};
+    use std::collections::HashMap;
+
+    use super::{is_ignored_rel, prune_ignored, resolve_raw_callee};
     use crate::db::{GraphStore, Language, ParseResult};
+
+    #[test]
+    fn ufcs_call_disambiguates_trait_qualified_methods() {
+        // Two same-named methods on one type, distinguished only by trait
+        let mut name_idx: HashMap<String, Vec<String>> = HashMap::new();
+        name_idx.insert(
+            "fmt".to_owned(),
+            vec![
+                "src/lib.rs::Foo::Display::fmt".to_owned(),
+                "src/lib.rs::Foo::Debug::fmt".to_owned(),
+            ],
+        );
+        // Bare `foo.fmt()` (raw "fmt") stays ambiguous -> None, not a wrong guess
+        assert_eq!(
+            resolve_raw_callee("fmt", "src/lib.rs::bar", &name_idx),
+            None
+        );
+        // UFCS `Display::fmt` narrows via the container hint
+        assert_eq!(
+            resolve_raw_callee("Display::fmt", "src/lib.rs::bar", &name_idx),
+            Some("src/lib.rs::Foo::Display::fmt".to_owned())
+        );
+    }
 
     #[tokio::test]
     async fn prune_ignored_removes_only_ignored_paths() {
