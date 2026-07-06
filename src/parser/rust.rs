@@ -155,8 +155,7 @@ fn handle_impl(
     _container_fqn: &str,
     result: &mut ParseResult,
 ) {
-    // Extracting the type name being implemented
-    let type_name = field_text(node, "type", src);
+    let type_name = strip_generics(&field_text(node, "type", src));
     if type_name.is_empty() {
         return;
     }
@@ -164,7 +163,7 @@ fn handle_impl(
     // Trait impls qualify method FQNs by trait so methods sharing a name across
     // impls of one type (e.g. Display::fmt vs Debug::fmt on Foo) stay distinct;
     // inherent impls keep the plain file::Type::method form
-    let trait_name = field_text(node, "trait", src);
+    let trait_name = strip_generics(&field_text(node, "trait", src));
     let method_prefix = if trait_name.is_empty() {
         type_fqn.clone()
     } else {
@@ -273,13 +272,13 @@ fn walk_for_calls(
                 }
             }
             "impl_item" => {
-                let type_name = field_text(child, "type", src);
+                let type_name = strip_generics(&field_text(child, "type", src));
                 if type_name.is_empty() {
                     continue;
                 }
                 // Mirroring handle_impl's trait-qualified prefix so a caller
                 // inside a trait method matches its node FQN
-                let trait_name = field_text(child, "trait", src);
+                let trait_name = strip_generics(&field_text(child, "trait", src));
                 let impl_fqn = if trait_name.is_empty() {
                     format!("{file}::{type_name}")
                 } else {
@@ -369,6 +368,20 @@ fn rust_callee_name(src: &[u8], func: Node<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn strip_generics(text: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Builds a FQN by joining `parent` and `name` with "::".
@@ -523,6 +536,19 @@ mod tests {
     }
 
     #[test]
+    fn generic_impl_methods_stay_contained_by_base_type() {
+        let src = "struct Foo<T>(T); trait Tr<T> {} impl<T> Tr<T> for Foo<T> { fn run(&self) {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert_eq!(find_fqn(&r, "run"), Some("src/lib.rs::Foo::Tr::run"));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::Foo",
+            "src/lib.rs::Foo::Tr::run",
+            EdgeKind::Contains
+        ));
+    }
+
+    #[test]
     fn use_declaration_produces_import_edge() {
         let r = parse_rust("use std::collections::HashMap;", "src/lib.rs");
         let import = r
@@ -596,6 +622,13 @@ mod tests {
         let src = "struct Foo {} impl Display for Foo { fn fmt(&self) { helper(); } }";
         let sites = extract_call_sites(src, "src/lib.rs");
         assert!(has_site(&sites, "src/lib.rs::Foo::Display::fmt", "helper"));
+    }
+
+    #[test]
+    fn generic_trait_method_caller_fqn_uses_base_names() {
+        let src = "struct Foo<T>(T); trait Tr<T> {} impl<T> Tr<T> for Foo<T> { fn run(&self) { helper(); } }";
+        let sites = extract_call_sites(src, "src/lib.rs");
+        assert!(has_site(&sites, "src/lib.rs::Foo::Tr::run", "helper"));
     }
 
     #[test]

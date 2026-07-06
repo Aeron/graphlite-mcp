@@ -28,6 +28,11 @@ pub(super) fn parse_node_row(row: &libsql::Row) -> Result<Node> {
     let conf_str: String = row.get(8)?;
     let indexed_at: i64 = row.get(9)?;
 
+    let language = lang_str.parse::<Language>().unwrap_or_else(|_| {
+        tracing::warn!(language = %lang_str, "unknown language stored in node row; defaulting to rust");
+        Language::Rust
+    });
+
     Ok(Node {
         id,
         kind: kind_str.parse::<NodeKind>().unwrap_or(NodeKind::Unknown),
@@ -36,12 +41,18 @@ pub(super) fn parse_node_row(row: &libsql::Row) -> Result<Node> {
         file,
         line,
         col,
-        language: lang_str.parse::<Language>().unwrap_or(Language::Rust),
-        confidence: conf_str
-            .parse::<Confidence>()
-            .unwrap_or(Confidence::Extracted),
+        language,
+        confidence: parse_confidence(conf_str),
         indexed_at,
     })
+}
+
+pub(super) fn parse_edge_kind(value: String) -> EdgeKind {
+    value.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains)
+}
+
+pub(super) fn parse_confidence(value: String) -> Confidence {
+    value.parse::<Confidence>().unwrap_or(Confidence::Extracted)
 }
 
 /// Fetches a single node by FQN, returning None when not found.
@@ -91,8 +102,7 @@ pub(super) async fn get_edges_from(
     while let Some(row) = rows.next().await? {
         let to_fqn: String = row.get(0)?;
         let kind_str: String = row.get(1)?;
-        let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
-        out.push((to_fqn, kind));
+        out.push((to_fqn, parse_edge_kind(kind_str)));
     }
     Ok(out)
 }
@@ -117,8 +127,7 @@ pub(super) async fn get_edges_to(
         let from_id: i64 = row.get(0)?;
         let from_fqn: String = row.get(1)?;
         let kind_str: String = row.get(2)?;
-        let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
-        out.push((from_id, from_fqn, kind));
+        out.push((from_id, from_fqn, parse_edge_kind(kind_str)));
     }
     Ok(out)
 }

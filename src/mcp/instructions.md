@@ -6,7 +6,7 @@ Local agent code graph store. Indexes Rust/Go/Python via AST. Builds structural 
 - `graph_index`: re-scans project or specific path; skips unchanged files; re-resolves call graph. No args = full re-index; with `path` = single file or directory
 - `graph_find`: prefix search by symbol name; returns FQN, file, line. Optional: `language` ("rust"|"go"|"python"), `kind` ("fn"|"struct"|"class"|...), `limit` (default 20)
 - `graph_file_symbols`: all symbols in file ordered by line. Use project-relative path (e.g. "src/db/store.rs")
-- `graph_callers`: nodes with edges pointing to FQN; finds all callers (`calls` edges) or importers (`imports` edges)
+- `graph_callers`: nodes with edges pointing to FQN; finds callers (`calls`), importers (`imports`), or parent containers (`contains`)
 - `graph_callees`: outgoing edges from FQN; what it contains, imports, calls, or implements
 - `graph_neighbors`: direct in/out edges of node; one-hop; lighter than traverse. Optional: `kind` filter ("contains"/"imports"/"implements"/"calls")
 - `graph_traverse`: BFS from start FQN. `direction`: "out" (default)/"in"/"both"; `depth`: 1-5 (default 2). "out" = what node depends on; "in" = what depends on node; "both" = local neighborhood
@@ -21,7 +21,7 @@ Local agent code graph store. Indexes Rust/Go/Python via AST. Builds structural 
 | `implements` | Type implements trait or interface |
 | `calls` | Function or method directly invokes another (inferred; confidence = inferred) |
 
-`calls` edges: resolved by name uniqueness. External/stdlib calls and ambiguous dispatch are dropped. Confidence is `inferred`; may miss polymorphic dispatch.
+`calls` edges: resolved by same-language name uniqueness. External/stdlib calls and ambiguous dispatch are dropped. Confidence is `inferred`; may miss polymorphic dispatch.
 
 ## Workflow
 
@@ -75,8 +75,9 @@ Examples:
 - `src/db/store.rs` (file node)
 - `src/db/store.rs::GraphStore` (struct)
 - `src/db/store.rs::GraphStore::open` (method)
+- `src/models.rs::User::Display::fmt` (Rust trait-impl method)
 - `cmd/main.go::main` (Go function)
 
 ## Index freshness
 
-Graph updates on file change (`--watch`) and server start (`--scan-on-start`). Call-graph resolution runs automatically after every scan and after every file-watcher batch. Call `graph_index` to force fresh scan and re-resolution.
+Graph updates on file change (`--watch`) and server start (`--scan-on-start`). Call-graph resolution runs automatically after every scan and after every file-watcher batch. Call `graph_index` to force fresh scan and re-resolution. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after the final write.

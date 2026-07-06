@@ -11,7 +11,8 @@ use tokio::sync::Mutex;
 
 use super::{
     helpers::{
-        get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_node_row, unix_secs,
+        get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_confidence,
+        parse_edge_kind, parse_node_row, unix_secs,
     },
     migrations,
     types::{
@@ -36,6 +37,7 @@ impl GraphStore {
         let db = Builder::new_local(path).build().await?;
         let conn = db.connect()?;
 
+        conn.execute("pragma foreign_keys = on", ()).await?;
         // Enabling WAL so reads (queries) proceed concurrently with an indexing
         // write; synchronous=normal shortens each write's lock window under WAL.
         // journal_mode returns a row (the resulting mode), so query rather than execute.
@@ -54,9 +56,10 @@ impl GraphStore {
     /// Concurrent writers (startup scan, file watcher, on-demand index) share
     /// one database file; the timeout makes a blocked writer retry for up to
     /// five seconds instead of failing immediately with "database is locked".
-    fn conn(&self) -> Result<libsql::Connection> {
+    async fn conn(&self) -> Result<libsql::Connection> {
         let conn = self.db.connect()?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute("pragma foreign_keys = on", ()).await?;
         Ok(conn)
     }
 
@@ -72,7 +75,7 @@ impl GraphStore {
         result: ParseResult,
     ) -> Result<()> {
         let _guard = self.write_lock.lock().await;
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -94,7 +97,7 @@ impl GraphStore {
             return Ok(());
         }
         let _guard = self.write_lock.lock().await;
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -201,7 +204,7 @@ impl GraphStore {
     /// Removes all indexed data for a source file.
     pub async fn delete_file(&self, rel_path: &str) -> Result<()> {
         let _guard = self.write_lock.lock().await;
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         conn.execute(
             "delete from nodes where file = ?",
             libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
@@ -217,7 +220,7 @@ impl GraphStore {
 
     /// Returns the stored mtime for `rel_path`, or None when the file is not indexed.
     pub async fn file_mtime(&self, rel_path: &str) -> Result<Option<i64>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn
             .query(
                 "select mtime from files where path = ? limit 1",
@@ -241,7 +244,7 @@ impl GraphStore {
         kind: Option<NodeKind>,
         limit: i64,
     ) -> Result<Vec<Node>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut clauses: Vec<String> = vec!["name like ?".to_owned()];
         let mut params: Vec<Value> = vec![Value::Text(format!("{prefix}%"))];
 
@@ -276,7 +279,7 @@ impl GraphStore {
 
     /// Returns all nodes in a given source file, ordered by line.
     pub async fn file_symbols(&self, file: &str) -> Result<Vec<Node>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn
             .query(
                 "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
@@ -293,7 +296,7 @@ impl GraphStore {
 
     /// Returns nodes that have an edge pointing to `fqn` (callers and importers).
     pub async fn callers(&self, fqn: &str) -> Result<Vec<EdgeWithNode>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn
             .query(
                 "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
@@ -311,11 +314,9 @@ impl GraphStore {
             let from_node = parse_node_row(&row)?;
             let to_fqn: String = row.get(10)?;
             let kind_str: String = row.get(11)?;
-            let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
+            let kind = parse_edge_kind(kind_str);
             let conf_str: String = row.get(12)?;
-            let confidence = conf_str
-                .parse::<Confidence>()
-                .unwrap_or(Confidence::Extracted);
+            let confidence = parse_confidence(conf_str);
             out.push(EdgeWithNode {
                 from_node,
                 to_fqn,
@@ -328,7 +329,7 @@ impl GraphStore {
 
     /// Returns all outgoing edges from the node with the given FQN.
     pub async fn callees(&self, fqn: &str) -> Result<Vec<(String, EdgeKind, Confidence)>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn
             .query(
                 "select e.to_fqn, e.kind, e.confidence
@@ -343,11 +344,9 @@ impl GraphStore {
         while let Some(row) = rows.next().await? {
             let to_fqn: String = row.get(0)?;
             let kind_str: String = row.get(1)?;
-            let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
+            let kind = parse_edge_kind(kind_str);
             let conf_str: String = row.get(2)?;
-            let confidence = conf_str
-                .parse::<Confidence>()
-                .unwrap_or(Confidence::Extracted);
+            let confidence = parse_confidence(conf_str);
             out.push((to_fqn, kind, confidence));
         }
         Ok(out)
@@ -355,66 +354,54 @@ impl GraphStore {
 
     /// Returns immediate in/out neighbors of the node identified by `fqn`.
     pub async fn neighbors(&self, fqn: &str, kind_filter: Option<EdgeKind>) -> Result<Neighbors> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
 
         // Collecting outgoing edges (to_fqn may be unresolved/external)
+        let mut out_params = vec![Value::Text(fqn.to_owned())];
         let out_sql = if let Some(kf) = kind_filter {
-            format!(
-                "select e.to_fqn, e.kind from edges e
-                 join nodes n on n.id = e.from_id
-                 where n.fqn = ? and e.kind = '{}' order by e.kind",
-                kf
-            )
+            out_params.push(Value::Text(kf.to_string()));
+            "select e.to_fqn, e.kind from edges e
+             join nodes n on n.id = e.from_id
+             where n.fqn = ? and e.kind = ? order by e.kind"
         } else {
             "select e.to_fqn, e.kind from edges e
              join nodes n on n.id = e.from_id
              where n.fqn = ? order by e.kind"
-                .to_owned()
         };
         let mut rows = conn
-            .query(
-                &out_sql,
-                libsql::params_from_iter([Value::Text(fqn.to_owned())]),
-            )
+            .query(out_sql, libsql::params_from_iter(out_params))
             .await?;
         let mut outgoing: Vec<(String, EdgeKind)> = Vec::new();
         while let Some(row) = rows.next().await? {
             let to_fqn: String = row.get(0)?;
             let kind_str: String = row.get(1)?;
-            let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
-            outgoing.push((to_fqn, kind));
+            outgoing.push((to_fqn, parse_edge_kind(kind_str)));
         }
 
         // Collecting incoming edges (only from nodes in our graph)
+        let mut in_params = vec![Value::Text(fqn.to_owned())];
         let in_sql = if let Some(kf) = kind_filter {
-            format!(
-                "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                        n.language, n.confidence, n.indexed_at, e.kind
-                 from edges e
-                 join nodes n on n.id = e.from_id
-                 where e.to_fqn = ? and e.kind = '{}' order by n.file, n.line",
-                kf
-            )
+            in_params.push(Value::Text(kf.to_string()));
+            "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
+                    n.language, n.confidence, n.indexed_at, e.kind
+             from edges e
+             join nodes n on n.id = e.from_id
+             where e.to_fqn = ? and e.kind = ? order by n.file, n.line"
         } else {
             "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
                     n.language, n.confidence, n.indexed_at, e.kind
              from edges e
              join nodes n on n.id = e.from_id
              where e.to_fqn = ? order by n.file, n.line"
-                .to_owned()
         };
         let mut rows = conn
-            .query(
-                &in_sql,
-                libsql::params_from_iter([Value::Text(fqn.to_owned())]),
-            )
+            .query(in_sql, libsql::params_from_iter(in_params))
             .await?;
         let mut incoming: Vec<(Node, EdgeKind)> = Vec::new();
         while let Some(row) = rows.next().await? {
             let node = parse_node_row(&row)?;
             let kind_str: String = row.get(10)?;
-            let kind = kind_str.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains);
-            incoming.push((node, kind));
+            incoming.push((node, parse_edge_kind(kind_str)));
         }
 
         Ok(Neighbors { outgoing, incoming })
@@ -429,7 +416,7 @@ impl GraphStore {
         direction: TraverseDir,
         max_depth: u32,
     ) -> Result<TraverseResult> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let max_depth = max_depth.min(5);
 
         let Some(start) = get_node_by_fqn(&conn, start_fqn).await? else {
@@ -498,7 +485,7 @@ impl GraphStore {
 
     /// Returns the top `top_n` nodes ordered by total edge degree (in + out).
     pub async fn hubs(&self, top_n: i64) -> Result<Vec<NodeWithDegree>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn
             .query(
                 "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
@@ -529,28 +516,11 @@ impl GraphStore {
 
     /// Returns aggregate statistics for the code graph.
     pub async fn stats(&self) -> Result<GraphStats> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
 
-        let mut rows = conn.query("select count(*) from nodes", ()).await?;
-        let total_nodes: i64 = rows
-            .next()
-            .await?
-            .map(|r| r.get(0).unwrap_or(0))
-            .unwrap_or(0);
-
-        let mut rows = conn.query("select count(*) from edges", ()).await?;
-        let total_edges: i64 = rows
-            .next()
-            .await?
-            .map(|r| r.get(0).unwrap_or(0))
-            .unwrap_or(0);
-
-        let mut rows = conn.query("select count(*) from files", ()).await?;
-        let total_files: i64 = rows
-            .next()
-            .await?
-            .map(|r| r.get(0).unwrap_or(0))
-            .unwrap_or(0);
+        let total_nodes = count(&conn, "select count(*) from nodes").await?;
+        let total_edges = count(&conn, "select count(*) from edges").await?;
+        let total_files = count(&conn, "select count(*) from files").await?;
 
         let mut rows = conn
             .query(
@@ -592,7 +562,7 @@ impl GraphStore {
     /// Used by the call-graph resolution pass to iterate over files that
     /// need their call sites re-parsed.
     pub async fn all_indexed_files(&self) -> Result<Vec<(String, Language)>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn.query("select path, language from files", ()).await?;
         let mut files = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -605,19 +575,31 @@ impl GraphStore {
         Ok(files)
     }
 
-    /// Builds a map of short symbol name to all FQNs with that name.
+    /// Builds a language-scoped map of short symbol name to all FQNs with that name.
     ///
     /// Used by the call-graph resolution pass to resolve raw callee names.
-    pub async fn name_index(&self) -> Result<HashMap<String, Vec<String>>> {
-        let conn = self.conn()?;
+    pub async fn name_index(&self) -> Result<HashMap<Language, HashMap<String, Vec<String>>>> {
+        let conn = self.conn().await?;
         let mut rows = conn
-            .query("select name, fqn from nodes where kind != 'file'", ())
+            .query(
+                "select language, name, fqn from nodes where kind != 'file'",
+                (),
+            )
             .await?;
-        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut map: HashMap<Language, HashMap<String, Vec<String>>> = HashMap::new();
         while let Some(row) = rows.next().await? {
-            let name: String = row.get(0)?;
-            let fqn: String = row.get(1)?;
-            map.entry(name).or_default().push(fqn);
+            let lang_str: String = row.get(0)?;
+            let Ok(language) = lang_str.parse::<Language>() else {
+                tracing::warn!(language = %lang_str, "unknown language stored in name index; skipping");
+                continue;
+            };
+            let name: String = row.get(1)?;
+            let fqn: String = row.get(2)?;
+            map.entry(language)
+                .or_default()
+                .entry(name)
+                .or_default()
+                .push(fqn);
         }
         Ok(map)
     }
@@ -626,7 +608,7 @@ impl GraphStore {
     ///
     /// Used to look up `from_id` when inserting calls edges.
     pub async fn file_fqn_ids(&self, file: &str) -> Result<HashMap<String, i64>> {
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let mut rows = conn
             .query(
                 "select fqn, id from nodes where file = ?",
@@ -645,7 +627,7 @@ impl GraphStore {
     /// Deletes all existing `calls` edges to allow a clean re-resolution.
     pub async fn delete_calls_edges(&self) -> Result<()> {
         let _guard = self.write_lock.lock().await;
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         conn.execute("delete from edges where kind = 'calls'", ())
             .await?;
         Ok(())
@@ -659,7 +641,7 @@ impl GraphStore {
             return Ok(0);
         }
         let _guard = self.write_lock.lock().await;
-        let conn = self.conn()?;
+        let conn = self.conn().await?;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -679,6 +661,15 @@ impl GraphStore {
         tx.commit().await?;
         Ok(edges.len())
     }
+}
+
+async fn count(conn: &libsql::Connection, sql: &str) -> Result<i64> {
+    let mut rows = conn.query(sql, ()).await?;
+    Ok(rows
+        .next()
+        .await?
+        .map(|r| r.get(0).unwrap_or(0))
+        .unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -1104,11 +1095,12 @@ mod tests {
             .await
             .unwrap();
         let idx = store.name_index().await.unwrap();
+        let rust = idx.get(&Language::Rust).unwrap();
         // sample_result has nodes named "lib" (File), "Foo" (Struct), "new" (Fn)
         // file nodes excluded from name_index
-        assert!(idx.contains_key("Foo"));
-        assert!(idx.contains_key("new"));
-        assert!(!idx.contains_key("lib"));
+        assert!(rust.contains_key("Foo"));
+        assert!(rust.contains_key("new"));
+        assert!(!rust.contains_key("lib"));
     }
 
     #[tokio::test]
@@ -1177,6 +1169,18 @@ mod tests {
             .unwrap();
         let map = store.file_fqn_ids("pkg/foo.go").await.unwrap();
         assert_eq!(map.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_file_cascades_source_edges() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        store.delete_file("src/lib.rs").await.unwrap();
+        let stats = store.stats().await.unwrap();
+        assert_eq!(stats.total_edges, 0);
     }
 
     #[tokio::test]

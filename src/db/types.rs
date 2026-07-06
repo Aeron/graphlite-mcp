@@ -50,7 +50,7 @@ pub enum EdgeKind {
 }
 
 /// Source language of a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Language {
@@ -181,12 +181,15 @@ pub enum TraverseDir {
     Both,
 }
 
-impl From<Option<&str>> for TraverseDir {
-    fn from(s: Option<&str>) -> Self {
+impl TraverseDir {
+    pub fn parse(s: Option<&str>) -> Result<Self, String> {
         match s {
-            Some("in") => TraverseDir::In,
-            Some("both") => TraverseDir::Both,
-            _ => TraverseDir::Out,
+            None | Some("out") => Ok(TraverseDir::Out),
+            Some("in") => Ok(TraverseDir::In),
+            Some("both") => Ok(TraverseDir::Both),
+            Some(other) => Err(format!(
+                "invalid direction '{other}'; expected 'out', 'in', or 'both'"
+            )),
         }
     }
 }

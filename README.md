@@ -27,7 +27,7 @@ Agents can:
 - **File watching**: automatically re-indexes changed files (opt-out with `--no-watch`)
 - **Scan on start**: indexes the project on server startup (opt-out with `--no-scan-on-start`)
 - **On-demand indexing**: `graph_index` tool triggers a scan at any time
-- **Call-graph resolution**: after every scan and file-watcher batch, infers `calls` edges across files using name-uniqueness resolution (no LSP required)
+- **Call-graph resolution**: after every scan and file-watcher batch, infers `calls` edges across same-language files using name-uniqueness resolution (no LSP required)
 - **Graph traversal**: BFS, callers, callees, neighbors, hub detection
 - **FQN-based addressing**: every symbol has a stable `file::container::name` key
 
@@ -44,6 +44,7 @@ cargo build --release
 | `--project-path` | `GRAPHLITE_PROJECT_PATH` | first MCP workspace root, or CWD | Project root to index |
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
 | `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
+| `--prune-on-start` | `GRAPHLITE_PRUNE_ON_START` | `false` | Remove indexed files now covered by ignore rules on server start |
 | `--watch` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
 | `--allow-root` | `GRAPHLITE_ALLOW_ROOT` | `false` | Allow `/` as project path |
 | `--allow-home` | `GRAPHLITE_ALLOW_HOME` | `false` | Allow home directory as project path |
@@ -58,7 +59,7 @@ cargo build --release
 | `graph_stats` | Node/edge/file counts by language and kind. Call first to check if graph is populated. |
 | `graph_find` | Finds symbols by name prefix. Optional language and kind filters. |
 | `graph_file_symbols` | All symbols in a file, ordered by line. |
-| `graph_callers` | Nodes with an edge pointing to a given FQN; finds callers (`calls`) and importers (`imports`). |
+| `graph_callers` | Nodes with an edge pointing to a given FQN; finds callers (`calls`), importers (`imports`), and parent containers (`contains`). |
 | `graph_callees` | All outgoing edges from a given FQN: what it contains, imports, calls, or implements. |
 | `graph_neighbors` | Direct in/out neighbors. Optional `kind` filter: contains/imports/implements/calls. |
 | `graph_traverse` | BFS traversal from a start FQN. direction: out/in/both. depth: 1-5. |
@@ -72,6 +73,7 @@ Examples:
 - `src/db/store.rs` — file node
 - `src/db/store.rs::GraphStore` — struct
 - `src/db/store.rs::GraphStore::open` — method
+- `src/models.rs::User::Display::fmt` — trait-impl method
 - `cmd/main.go::main` — Go function
 - `mymodule/utils.py::MyClass::process` — Python method
 
@@ -115,9 +117,15 @@ The graph schema:
 
 After every scan (startup, `graph_index`, file watcher batch), a resolution pass:
 1. Reads all indexed files from the store and re-parses each for call sites
-2. Resolves raw callee names against a project-wide name index using name-uniqueness heuristics
+2. Resolves raw callee names against a same-language name index using name-uniqueness heuristics
 3. Stores resolved edges as `calls` with `inferred` confidence
 
 External/stdlib calls and ambiguous dispatch (multiple candidates, no type info) are dropped. No LSP required.
+
+## Index freshness
+
+Incremental scans compare mtimes at Unix-second granularity. Two writes to the same file within one second may need explicit `graph_index` after the final write.
+
+## Roadmap
 
 Phase 2b (planned): semantic search over code chunks using fastembed embeddings, brute-force cosine over SQLite BLOBs.

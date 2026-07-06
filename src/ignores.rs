@@ -9,6 +9,7 @@ use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
 };
 
+/// Matches project ignore rules with process-lifetime `.gitignore` cache.
 pub struct IgnoreMatcher {
     root: PathBuf,
     cache: RwLock<HashMap<PathBuf, Gitignore>>,

@@ -90,10 +90,10 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
     }
     // Extracting the receiver type name for method containment
     let receiver_type = receiver_type_name(src, node);
-    let (container_fqn, _) = if receiver_type.is_empty() {
-        (file.to_owned(), file.to_owned())
+    let container_fqn = if receiver_type.is_empty() {
+        file.to_owned()
     } else {
-        (format!("{file}::{receiver_type}"), file.to_owned())
+        format!("{file}::{receiver_type}")
     };
     let fqn = format!("{container_fqn}::{name}");
     let pos = node.start_position();

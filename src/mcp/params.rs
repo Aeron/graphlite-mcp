@@ -29,7 +29,7 @@ pub struct FileSymbolsParams {
     pub file: String,
 }
 
-/// Parameters for the graph_callers tool.
+/// Parameters for FQN-based graph tools.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FqnParams {
     /// Fully-qualified name of the target node (e.g. "src/db/store.rs::GraphStore::open").

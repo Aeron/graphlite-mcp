@@ -16,26 +16,31 @@ use crate::{
     parser,
 };
 
-/// Scans all supported source files under `root` and (re-)indexes those whose
-/// mtime differs from the stored value.
+/// Scans all supported source files under `walk_root` and stores paths relative
+/// to `project_root`.
 ///
 /// Files ignored by nested `.gitignore` rules or dot directories are skipped.
 /// Index failures for individual files are logged as warnings rather than
 /// aborting the scan.
-pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
-    tracing::info!(root = %root.display(), "starting project scan");
+pub async fn scan_project(
+    walk_root: &Path,
+    project_root: &Path,
+    store: &Arc<GraphStore>,
+) -> Result<()> {
+    tracing::info!(walk_root = %walk_root.display(), project_root = %project_root.display(), "starting project scan");
     let mut indexed = 0usize;
     let mut skipped = 0usize;
     let mut tasks = JoinSet::new();
+    let mut seen = HashSet::new();
     let max_in_flight = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
 
-    let filter_root = root.to_path_buf();
-    let mut walk = WalkBuilder::new(root);
+    let filter_root = project_root.to_path_buf();
+    let mut walk = WalkBuilder::new(walk_root);
     walk.follow_links(false)
         .hidden(false)
-        .parents(false)
+        .parents(true)
         .ignore(false)
         .git_ignore(true)
         .git_global(false)
@@ -67,9 +72,10 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
         let Some(lang) = parser::language_from_path(path) else {
             continue;
         };
-        let Some(rel) = to_rel(path, root) else {
+        let Some(rel) = to_rel(path, project_root) else {
             continue;
         };
+        seen.insert(rel.clone());
         let mtime = match entry_mtime(&entry) {
             Ok(m) => m,
             Err(e) => {
@@ -95,8 +101,40 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
         collect_scan_task(&mut tasks, &mut indexed, &mut skipped).await;
     }
 
-    tracing::info!(indexed, skipped, "project scan complete");
+    let removed = reconcile_missing(project_root, walk_root, &seen, store).await?;
+    tracing::info!(indexed, skipped, removed, "project scan complete");
     Ok(())
+}
+
+async fn reconcile_missing(
+    project_root: &Path,
+    walk_root: &Path,
+    seen: &HashSet<String>,
+    store: &Arc<GraphStore>,
+) -> Result<usize> {
+    let scope_rel = to_rel(walk_root, project_root);
+    let files = store.all_indexed_files().await?;
+    let mut removed = 0usize;
+    for (rel, _) in files {
+        if rel_in_scan_scope(&rel, scope_rel.as_deref()) && !seen.contains(&rel) {
+            store.delete_file(&rel).await?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn rel_in_scan_scope(rel: &str, scope_rel: Option<&str>) -> bool {
+    match scope_rel {
+        Some("") => true,
+        Some(scope) => {
+            rel == scope
+                || rel
+                    .strip_prefix(scope)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+        None => false,
+    }
 }
 
 /// Parses and indexes a single source file.
@@ -261,6 +299,9 @@ pub async fn resolve_call_graph(root: &Path, store: &Arc<GraphStore>) -> Result<
             continue;
         }
 
+        let Some(lang_name_idx) = name_idx.get(lang) else {
+            continue;
+        };
         let fqn_ids = store.file_fqn_ids(rel_path).await?;
         let mut edges: HashSet<(i64, String)> = HashSet::new();
 
@@ -269,7 +310,7 @@ pub async fn resolve_call_graph(root: &Path, store: &Arc<GraphStore>) -> Result<
                 total_skipped += 1;
                 continue;
             };
-            match resolve_raw_callee(raw_callee, caller_fqn, &name_idx) {
+            match resolve_raw_callee(raw_callee, caller_fqn, lang_name_idx) {
                 Some(target_fqn) => {
                     edges.insert((from_id, target_fqn));
                 }
@@ -429,7 +470,7 @@ mod tests {
         std::fs::write(nested_generated_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
 
         let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
-        scan_project(&project, &store).await.unwrap();
+        scan_project(&project, &project, &store).await.unwrap();
 
         let files: HashSet<_> = store
             .all_indexed_files()
@@ -443,6 +484,48 @@ mod tests {
             store.file_mtime("src/main.rs").await.unwrap(),
             Some(file_mtime(&main_path).unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn scan_project_subdir_uses_project_relative_paths_and_parent_gitignore() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let src_dir = project.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(project.join(".gitignore"), "src/ignored.rs\n").unwrap();
+        std::fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(src_dir.join("ignored.rs"), "fn ignored() {}\n").unwrap();
+
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
+        scan_project(&src_dir, &project, &store).await.unwrap();
+
+        let files: HashSet<_> = store
+            .all_indexed_files()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(path, _lang)| path)
+            .collect();
+        assert_eq!(files, HashSet::from(["src/main.rs".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn scan_project_removes_deleted_files_in_scope() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let src_dir = project.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let main_path = src_dir.join("main.rs");
+        std::fs::write(&main_path, "fn main() {}\n").unwrap();
+
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
+        scan_project(&project, &project, &store).await.unwrap();
+        std::fs::remove_file(main_path).unwrap();
+        scan_project(&project, &project, &store).await.unwrap();
+
+        assert!(store.all_indexed_files().await.unwrap().is_empty());
     }
 
     #[tokio::test]

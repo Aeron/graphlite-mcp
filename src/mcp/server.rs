@@ -116,14 +116,11 @@ impl GraphServer {
             root.clone()
         };
 
-        let root_clone = root.clone();
-        let store_clone = Arc::clone(store);
-        let result = tokio::spawn(async move {
-            indexer::scan_project(&target, &store_clone).await?;
-            indexer::resolve_call_graph(&root_clone, &store_clone).await
-        })
-        .await
-        .map_err(|e| tool_err_mcp(format!("scan task panicked: {e}")))?;
+        let result = async {
+            indexer::scan_project(&target, root, store).await?;
+            indexer::resolve_call_graph(root, store).await
+        }
+        .await;
 
         match result {
             Ok(()) => {
@@ -213,7 +210,7 @@ impl GraphServer {
 
     /// Returns nodes that have an edge pointing to the given FQN.
     #[tool(
-        description = "Returns nodes that import or contain-edge-point-to the given FQN. Useful for finding all callers or all files that import a module."
+        description = "Returns nodes that call, import, or contain-edge-point-to the given FQN. Useful for finding callers, parent containers, or files that import a module."
     )]
     async fn graph_callers(
         &self,
@@ -229,9 +226,9 @@ impl GraphServer {
         )]))
     }
 
-    /// Returns all outgoing edges (imports, contains) from the given FQN.
+    /// Returns all outgoing edges from the given FQN.
     #[tool(
-        description = "Returns all outgoing edges from the node with the given FQN: what it contains, imports, or implements."
+        description = "Returns all outgoing edges from the node with the given FQN: what it contains, imports, calls, or implements."
     )]
     async fn graph_callees(
         &self,
@@ -255,7 +252,7 @@ impl GraphServer {
 
     /// Returns direct in/out neighbors of the node with the given FQN.
     #[tool(
-        description = "Returns immediate in/out neighbors of a node. Lighter than graph_traverse for single-hop lookups. Optional kind filter: 'contains', 'imports', or 'implements'."
+        description = "Returns immediate in/out neighbors of a node. Lighter than graph_traverse for single-hop lookups. Optional kind filter: 'contains', 'imports', 'implements', or 'calls'."
     )]
     async fn graph_neighbors(
         &self,
@@ -300,7 +297,10 @@ impl GraphServer {
         &self,
         Parameters(p): Parameters<TraverseParams>,
     ) -> Result<CallToolResult, McpError> {
-        let direction = TraverseDir::from(p.direction.as_deref());
+        let direction = match TraverseDir::parse(p.direction.as_deref()) {
+            Ok(direction) => direction,
+            Err(e) => return tool_err(e),
+        };
         let depth = p.depth.unwrap_or(2).clamp(1, 5) as u32;
 
         let store = self.store().await?;
@@ -435,7 +435,9 @@ impl ServerHandler for GraphServer {
                     }
                 }
                 if scan_on_start {
-                    if let Err(e) = indexer::scan_project(&root_clone, &store_clone).await {
+                    if let Err(e) =
+                        indexer::scan_project(&root_clone, &root_clone, &store_clone).await
+                    {
                         tracing::error!("background scan failed: {e}");
                         return;
                     }
