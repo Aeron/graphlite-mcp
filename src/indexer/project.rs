@@ -10,9 +10,9 @@ use anyhow::Result;
 use ignore::{DirEntry, WalkBuilder};
 use tokio::task::JoinSet;
 
+use super::ignore::{IgnoreMatcher, has_dot_dir_component};
 use crate::{
     db::{GraphStore, Language},
-    ignores::{IgnoreMatcher, has_dot_dir_component},
     parser,
 };
 

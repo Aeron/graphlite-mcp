@@ -9,10 +9,10 @@ use anyhow::Result;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
+use super::{ignore::IgnoreMatcher, project};
 use crate::{
     db::{GraphStore, Language, ParseResult},
-    ignores::IgnoreMatcher,
-    indexer, parser,
+    parser,
 };
 
 /// Watches a project directory for source file changes and re-indexes them.
@@ -91,7 +91,7 @@ async fn watch_loop(
                     last_event = tokio::time::Instant::now();
                 } else if resolve_dirty {
                     // Burst settled: re-resolving the call graph once
-                    if let Err(e) = indexer::resolve_call_graph(&root, &store).await {
+                    if let Err(e) = project::resolve_call_graph(&root, &store).await {
                         tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
                     }
                     resolve_dirty = false;
@@ -116,7 +116,7 @@ async fn process_batch(
     let mut changed = false;
 
     for path in paths {
-        let Some(rel) = indexer::to_rel(&path, root) else {
+        let Some(rel) = project::to_rel(&path, root) else {
             continue;
         };
         // Skipping events under ignore rules; the initial scan prunes these,
@@ -140,7 +140,7 @@ async fn process_batch(
             continue;
         }
 
-        let mtime = match indexer::file_mtime(&path) {
+        let mtime = match project::file_mtime(&path) {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(file = %rel, error = %e, "mtime read failed");

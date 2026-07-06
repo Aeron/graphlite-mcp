@@ -21,8 +21,7 @@ use super::params::{
 use crate::{
     config::Config,
     db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
-    indexer,
-    watcher::FileWatcher,
+    indexer::{self, watcher::FileWatcher},
 };
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");

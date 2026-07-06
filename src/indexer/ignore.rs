@@ -101,7 +101,7 @@ fn load_gitignore(dir: &Path) -> Gitignore {
     }
 }
 
-pub(crate) fn has_dot_dir_component(root: &Path, path: &Path, is_dir: bool) -> bool {
+pub(super) fn has_dot_dir_component(root: &Path, path: &Path, is_dir: bool) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
