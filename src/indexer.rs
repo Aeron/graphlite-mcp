@@ -1,9 +1,19 @@
-use std::{collections::HashSet, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashSet,
+    fs::Metadata,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use anyhow::Result;
+use tokio::task::JoinSet;
 use walkdir::WalkDir;
 
-use crate::{db::GraphStore, parser};
+use crate::{
+    db::{GraphStore, Language},
+    parser,
+};
 
 /// Scans all supported source files under `root` and (re-)indexes those whose
 /// mtime differs from the stored value.
@@ -15,6 +25,10 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
     tracing::info!(root = %root.display(), "starting project scan");
     let mut indexed = 0usize;
     let mut skipped = 0usize;
+    let mut tasks = JoinSet::new();
+    let max_in_flight = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
 
     for entry in WalkDir::new(root)
         .follow_links(false)
@@ -38,7 +52,7 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
         let Some(rel) = to_rel(path, root) else {
             continue;
         };
-        let mtime = match file_mtime(path) {
+        let mtime = match entry_mtime(&entry) {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(file = %rel, error = %e, "mtime read failed; skipping");
@@ -46,27 +60,21 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
             }
         };
 
-        // Checking if the stored mtime matches; skip if unchanged
-        match store.file_mtime(&rel).await {
-            Ok(Some(stored)) if stored == mtime => {
-                skipped += 1;
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(file = %rel, error = %e, "mtime query failed; re-indexing");
-            }
-            _ => {}
+        spawn_index_task(
+            &mut tasks,
+            path.to_path_buf(),
+            rel,
+            lang,
+            mtime,
+            Arc::clone(store),
+        );
+        if tasks.len() >= max_in_flight {
+            collect_scan_task(&mut tasks, &mut indexed, &mut skipped).await;
         }
+    }
 
-        match index_one(path, &rel, lang, mtime, store).await {
-            Ok((nodes, edges)) => {
-                tracing::debug!(file = %rel, nodes, edges, "indexed");
-                indexed += 1;
-            }
-            Err(e) => {
-                tracing::warn!(file = %rel, error = %e, "index failed");
-            }
-        }
+    while !tasks.is_empty() {
+        collect_scan_task(&mut tasks, &mut indexed, &mut skipped).await;
     }
 
     tracing::info!(indexed, skipped, "project scan complete");
@@ -79,27 +87,102 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
 pub async fn index_one(
     path: &Path,
     rel: &str,
-    lang: crate::db::Language,
+    lang: Language,
     mtime: i64,
     store: &Arc<GraphStore>,
 ) -> Result<(usize, usize)> {
-    let source = std::fs::read_to_string(path)?;
-    let result = parser::parse_file(&source, rel, lang);
-    let node_count = result.nodes.len();
-    let edge_count = result.edges.len();
+    let path = path.to_path_buf();
+    let rel_owned = rel.to_owned();
+    let (result, node_count, edge_count) = tokio::task::spawn_blocking(move || {
+        let source = std::fs::read_to_string(path)?;
+        let result = parser::parse_file(&source, &rel_owned, lang);
+        let node_count = result.nodes.len();
+        let edge_count = result.edges.len();
+        Ok::<_, anyhow::Error>((result, node_count, edge_count))
+    })
+    .await??;
     store.index_file(rel, lang, mtime, result).await?;
     Ok((node_count, edge_count))
 }
 
 /// Returns the file's mtime as Unix seconds.
 pub fn file_mtime(path: &Path) -> Result<i64> {
-    let meta = std::fs::metadata(path)?;
+    metadata_mtime(std::fs::metadata(path)?)
+}
+
+fn entry_mtime(entry: &walkdir::DirEntry) -> Result<i64> {
+    metadata_mtime(entry.metadata()?)
+}
+
+fn metadata_mtime(meta: Metadata) -> Result<i64> {
     let mtime = meta
         .modified()?
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
     Ok(mtime)
+}
+
+enum ScanOutcome {
+    Indexed {
+        rel: String,
+        nodes: usize,
+        edges: usize,
+    },
+    Skipped,
+    Failed {
+        rel: String,
+        error: anyhow::Error,
+    },
+}
+
+fn spawn_index_task(
+    tasks: &mut JoinSet<ScanOutcome>,
+    path: PathBuf,
+    rel: String,
+    lang: Language,
+    mtime: i64,
+    store: Arc<GraphStore>,
+) {
+    tasks.spawn(async move {
+        match store.file_mtime(&rel).await {
+            Ok(Some(stored)) if stored == mtime => return ScanOutcome::Skipped,
+            Err(e) => {
+                tracing::warn!(file = %rel, error = %e, "mtime query failed; re-indexing");
+            }
+            _ => {}
+        }
+
+        match index_one(&path, &rel, lang, mtime, &store).await {
+            Ok((nodes, edges)) => ScanOutcome::Indexed { rel, nodes, edges },
+            Err(error) => ScanOutcome::Failed { rel, error },
+        }
+    });
+}
+
+async fn collect_scan_task(
+    tasks: &mut JoinSet<ScanOutcome>,
+    indexed: &mut usize,
+    skipped: &mut usize,
+) {
+    let Some(joined) = tasks.join_next().await else {
+        return;
+    };
+    match joined {
+        Ok(ScanOutcome::Indexed { rel, nodes, edges }) => {
+            tracing::debug!(file = %rel, nodes, edges, "indexed");
+            *indexed += 1;
+        }
+        Ok(ScanOutcome::Skipped) => {
+            *skipped += 1;
+        }
+        Ok(ScanOutcome::Failed { rel, error }) => {
+            tracing::warn!(file = %rel, error = %error, "index failed");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "index task failed");
+        }
+    }
 }
 
 /// Returns true when a directory entry should be skipped entirely.
@@ -318,11 +401,12 @@ pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::Arc,
+    };
 
-    use std::collections::HashMap;
-
-    use super::{is_ignored_rel, prune_ignored, resolve_raw_callee};
+    use super::{file_mtime, is_ignored_rel, prune_ignored, resolve_raw_callee, scan_project};
     use crate::db::{GraphStore, Language, ParseResult};
 
     #[test]
@@ -345,6 +429,36 @@ mod tests {
         assert_eq!(
             resolve_raw_callee("Display::fmt", "src/lib.rs::bar", &name_idx),
             Some("src/lib.rs::Foo::Display::fmt".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_project_indexes_supported_files() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let src_dir = project.join("src");
+        let target_dir = project.join("target");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let main_path = src_dir.join("main.rs");
+        std::fs::write(&main_path, "fn main() {}\n").unwrap();
+        std::fs::write(target_dir.join("generated.rs"), "fn generated() {}\n").unwrap();
+
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
+        scan_project(&project, &store).await.unwrap();
+
+        let files: HashSet<_> = store
+            .all_indexed_files()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(path, _lang)| path)
+            .collect();
+        assert_eq!(files, HashSet::from(["src/main.rs".to_owned()]));
+        assert_eq!(
+            store.file_mtime("src/main.rs").await.unwrap(),
+            Some(file_mtime(&main_path).unwrap())
         );
     }
 
