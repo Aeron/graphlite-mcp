@@ -50,8 +50,8 @@ tree-sitter-rust = "0.24"
 tree-sitter-go = "0.25"
 tree-sitter-python = "0.25"
 
-# File system walking for initial project scan
-walkdir = "2"
+# File system walking and .gitignore matching for initial project scan
+ignore = "0.4"
 
 # File watching for incremental re-index
 notify = "6"

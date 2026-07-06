@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     db::{GraphStore, Language, ParseResult},
+    ignores::IgnoreMatcher,
     indexer, parser,
 };
 
@@ -39,7 +40,8 @@ impl FileWatcher {
         )?;
         watcher.watch(&root, RecursiveMode::Recursive)?;
 
-        let task = tokio::spawn(watch_loop(root, store, rx));
+        let ignores = Arc::new(IgnoreMatcher::new(&root));
+        let task = tokio::spawn(watch_loop(root, store, ignores, rx));
 
         Ok(FileWatcher {
             _watcher: watcher,
@@ -54,7 +56,12 @@ impl FileWatcher {
 /// re-resolution (a whole-project pass) is deferred until the event burst
 /// fully settles, so a large drop (e.g. `go mod vendor`) resolves once rather
 /// than after every intermediate batch.
-async fn watch_loop(root: PathBuf, store: Arc<GraphStore>, mut rx: mpsc::UnboundedReceiver<Event>) {
+async fn watch_loop(
+    root: PathBuf,
+    store: Arc<GraphStore>,
+    ignores: Arc<IgnoreMatcher>,
+    mut rx: mpsc::UnboundedReceiver<Event>,
+) {
     let debounce = Duration::from_millis(500);
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_event = tokio::time::Instant::now();
@@ -78,7 +85,7 @@ async fn watch_loop(root: PathBuf, store: Arc<GraphStore>, mut rx: mpsc::Unbound
                 if !pending.is_empty() {
                     // Flushing this batch; deferring resolution until events stop
                     let batch: Vec<PathBuf> = pending.drain().collect();
-                    if process_batch(&root, &store, batch).await {
+                    if process_batch(&root, &store, &ignores, batch).await {
                         resolve_dirty = true;
                     }
                     last_event = tokio::time::Instant::now();
@@ -99,7 +106,12 @@ async fn watch_loop(root: PathBuf, store: Arc<GraphStore>, mut rx: mpsc::Unbound
 ///
 /// Returns true when the graph changed, so the caller can schedule call-graph
 /// re-resolution.
-async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>) -> bool {
+async fn process_batch(
+    root: &Path,
+    store: &Arc<GraphStore>,
+    ignores: &IgnoreMatcher,
+    paths: Vec<PathBuf>,
+) -> bool {
     let mut jobs: Vec<(String, Language, i64, ParseResult)> = Vec::new();
     let mut changed = false;
 
@@ -107,9 +119,9 @@ async fn process_batch(root: &Path, store: &Arc<GraphStore>, paths: Vec<PathBuf>
         let Some(rel) = indexer::to_rel(&path, root) else {
             continue;
         };
-        // Skipping events under ignored dirs (vendor, target, .git, etc.);
-        // walkdir prunes these during the scan, but notify events do not.
-        if indexer::is_ignored_rel(&rel) {
+        // Skipping events under ignore rules; the initial scan prunes these,
+        // but notify events do not.
+        if ignores.is_ignored(&path, false) {
             continue;
         }
         let Some(lang) = parser::language_from_path(&path) else {

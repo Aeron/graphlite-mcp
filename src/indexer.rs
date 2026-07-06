@@ -7,18 +7,19 @@ use std::{
 };
 
 use anyhow::Result;
+use ignore::{DirEntry, WalkBuilder};
 use tokio::task::JoinSet;
-use walkdir::WalkDir;
 
 use crate::{
     db::{GraphStore, Language},
+    ignores::{IgnoreMatcher, has_dot_dir_component},
     parser,
 };
 
 /// Scans all supported source files under `root` and (re-)indexes those whose
 /// mtime differs from the stored value.
 ///
-/// Files inside ignored directories (target, node_modules, etc.) are skipped.
+/// Files ignored by nested `.gitignore` rules or dot directories are skipped.
 /// Index failures for individual files are logged as warnings rather than
 /// aborting the scan.
 pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
@@ -30,19 +31,36 @@ pub async fn scan_project(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
         .map(|n| n.get())
         .unwrap_or(4);
 
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| !is_ignored(e))
-    {
+    let filter_root = root.to_path_buf();
+    let mut walk = WalkBuilder::new(root);
+    walk.follow_links(false)
+        .hidden(false)
+        .parents(false)
+        .ignore(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(false)
+        .require_git(false)
+        .filter_entry(move |e| {
+            !has_dot_dir_component(
+                &filter_root,
+                e.path(),
+                e.file_type().is_some_and(|file_type| file_type.is_dir()),
+            )
+        });
+
+    for entry in walk.build() {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!(error = %e, "walkdir error; skipping entry");
+                tracing::warn!(error = %e, "walk error; skipping entry");
                 continue;
             }
         };
-        if !entry.file_type().is_file() {
+        if !entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_file())
+        {
             continue;
         }
         let path = entry.path();
@@ -110,7 +128,7 @@ pub fn file_mtime(path: &Path) -> Result<i64> {
     metadata_mtime(std::fs::metadata(path)?)
 }
 
-fn entry_mtime(entry: &walkdir::DirEntry) -> Result<i64> {
+fn entry_mtime(entry: &DirEntry) -> Result<i64> {
     metadata_mtime(entry.metadata()?)
 }
 
@@ -185,62 +203,22 @@ async fn collect_scan_task(
     }
 }
 
-/// Returns true when a directory entry should be skipped entirely.
-fn is_ignored(entry: &walkdir::DirEntry) -> bool {
-    entry.file_type().is_dir() && is_ignored_dir_name(entry.file_name().to_str().unwrap_or(""))
-}
-
-/// Returns true for well-known non-code, dependency, and build artifact
-/// directory names (plus any dotfile directory).
-fn is_ignored_dir_name(name: &str) -> bool {
-    matches!(
-        name,
-        "target"
-            | "node_modules"
-            | ".git"
-            | "__pycache__"
-            | "vendor"
-            | ".idea"
-            | ".vscode"
-            | "dist"
-            | "build"
-            | ".tox"
-            | "venv"
-            | ".venv"
-            | ".mypy_cache"
-            | ".pytest_cache"
-            | "coverage"
-    ) || name.starts_with('.')
-}
-
-/// Returns true when a project-relative path lies inside an ignored directory.
-///
-/// The initial scan prunes ignored directory trees up front via walkdir, but
-/// the file watcher receives raw notify events and must reject paths under
-/// ignored directories (vendor, target, .git, etc.) itself. Only directory
-/// components gate the decision; the trailing filename is not checked.
-pub fn is_ignored_rel(rel: &str) -> bool {
-    match rel.rsplit_once('/') {
-        Some((dirs, _file)) => dirs.split('/').any(is_ignored_dir_name),
-        None => false,
-    }
-}
-
-/// Removes indexed files whose paths now fall under an ignored directory.
+/// Removes indexed files whose paths now match ignore rules.
 ///
 /// Earlier versions (or a watcher without ignore filtering) could index files
-/// under vendor/, target/, etc. This deletes those stale rows. Returns the
-/// number of files removed.
-pub async fn prune_ignored(store: &Arc<GraphStore>) -> Result<usize> {
+/// under ignored directories. This deletes those stale rows. Returns the number
+/// of files removed.
+pub async fn prune_ignored(root: &Path, store: &Arc<GraphStore>) -> Result<usize> {
+    let matcher = IgnoreMatcher::new(root);
     let files = store.all_indexed_files().await?;
     let mut removed = 0usize;
     for (rel, _lang) in &files {
-        if is_ignored_rel(rel) {
+        if matcher.is_ignored(&root.join(rel), false) {
             store.delete_file(rel).await?;
             removed += 1;
         }
     }
-    tracing::info!(removed, "pruned indexed files under ignored directories");
+    tracing::info!(removed, "pruned indexed files matching ignore rules");
     Ok(removed)
 }
 
@@ -406,7 +384,7 @@ mod tests {
         sync::Arc,
     };
 
-    use super::{file_mtime, is_ignored_rel, prune_ignored, resolve_raw_callee, scan_project};
+    use super::{file_mtime, prune_ignored, resolve_raw_callee, scan_project};
     use crate::db::{GraphStore, Language, ParseResult};
 
     #[test]
@@ -438,12 +416,17 @@ mod tests {
         let project = workspace.path().join("project");
         let db_dir = tempfile::TempDir::new().unwrap();
         let src_dir = project.join("src");
-        let target_dir = project.join("target");
+        let generated_dir = project.join("generated");
+        let nested_generated_dir = src_dir.join("gen");
         std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&generated_dir).unwrap();
+        std::fs::create_dir_all(&nested_generated_dir).unwrap();
         let main_path = src_dir.join("main.rs");
+        std::fs::write(project.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(src_dir.join(".gitignore"), "gen/\n").unwrap();
         std::fs::write(&main_path, "fn main() {}\n").unwrap();
-        std::fs::write(target_dir.join("generated.rs"), "fn generated() {}\n").unwrap();
+        std::fs::write(generated_dir.join("generated.rs"), "fn generated() {}\n").unwrap();
+        std::fs::write(nested_generated_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
 
         let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         scan_project(&project, &store).await.unwrap();
@@ -479,28 +462,13 @@ mod tests {
             .await
             .unwrap();
 
-        let removed = prune_ignored(&store).await.unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "vendor/\n").unwrap();
+
+        let removed = prune_ignored(dir.path(), &store).await.unwrap();
         assert_eq!(removed, 1);
 
         let left = store.all_indexed_files().await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].0, "src/main.rs");
-    }
-
-    #[test]
-    fn is_ignored_rel_skips_vendored_and_build_dirs() {
-        assert!(is_ignored_rel("vendor/github.com/aws/smithy-go/x.go"));
-        assert!(is_ignored_rel("target/debug/build/x.rs"));
-        assert!(is_ignored_rel("a/b/.git/hooks/x.go"));
-        assert!(is_ignored_rel("pkg/node_modules/lib/x.js"));
-    }
-
-    #[test]
-    fn is_ignored_rel_allows_normal_sources() {
-        assert!(!is_ignored_rel(
-            "internal/controllers/applicants/controller.go"
-        ));
-        assert!(!is_ignored_rel("src/db/store.rs"));
-        assert!(!is_ignored_rel("main.go"));
     }
 }

@@ -429,7 +429,7 @@ impl ServerHandler for GraphServer {
             let scan_on_start = self.config.scan_on_start;
             tokio::spawn(async move {
                 if prune_on_start {
-                    match indexer::prune_ignored(&store_clone).await {
+                    match indexer::prune_ignored(&root_clone, &store_clone).await {
                         Ok(n) => tracing::info!(pruned = n, "startup prune complete"),
                         Err(e) => tracing::error!("startup prune failed: {e}"),
                     }
