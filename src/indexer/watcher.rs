@@ -64,6 +64,7 @@ async fn watch_loop(
 ) {
     let debounce = Duration::from_millis(500);
     let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut pending_removed_dirs: HashSet<PathBuf> = HashSet::new();
     let mut last_event = tokio::time::Instant::now();
     let mut resolve_dirty = false;
 
@@ -73,19 +74,28 @@ async fn watch_loop(
                 let Some(event) = event else { break };
                 // Filtering to only create/modify events for supported extensions
                 if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
+                    let is_remove = matches!(event.kind, EventKind::Remove(_));
                     for path in event.paths {
                         if parser::language_from_path(&path).is_some() {
                             pending.insert(path);
+                        } else if is_remove {
+                            // notify reports a removed directory as one event on
+                            // the directory itself, not per contained file, so
+                            // this can't be matched by the extension check above
+                            pending_removed_dirs.insert(path);
                         }
                     }
                     last_event = tokio::time::Instant::now();
                 }
             }
-            _ = tokio::time::sleep_until(last_event + debounce), if !pending.is_empty() || resolve_dirty => {
-                if !pending.is_empty() {
+            _ = tokio::time::sleep_until(last_event + debounce), if !pending.is_empty() || !pending_removed_dirs.is_empty() || resolve_dirty => {
+                if !pending.is_empty() || !pending_removed_dirs.is_empty() {
                     // Flushing this batch; deferring resolution until events stop
                     let batch: Vec<PathBuf> = pending.drain().collect();
-                    if process_batch(&root, &store, &ignores, batch).await {
+                    let removed_dirs: Vec<PathBuf> = pending_removed_dirs.drain().collect();
+                    let mut changed = process_batch(&root, &store, &ignores, batch).await;
+                    changed |= process_removed_dirs(&root, &store, &ignores, removed_dirs).await;
+                    if changed {
                         resolve_dirty = true;
                     }
                     last_event = tokio::time::Instant::now();
@@ -171,5 +181,37 @@ async fn process_batch(
         }
     }
 
+    changed
+}
+
+/// Sweeps stale rows for directories removed on disk.
+///
+/// notify collapses a directory removal into one event on the directory
+/// path, so `process_batch`'s per-file removal check (which only matches
+/// paths with a recognized source extension) never sees the contained
+/// files. This deletes by path prefix instead.
+async fn process_removed_dirs(
+    root: &Path,
+    store: &Arc<GraphStore>,
+    ignores: &IgnoreMatcher,
+    paths: Vec<PathBuf>,
+) -> bool {
+    let mut changed = false;
+    for path in paths {
+        if path.exists() || ignores.is_ignored(&path, true) {
+            continue;
+        }
+        let Some(rel) = project::to_rel(&path, root) else {
+            continue;
+        };
+        match store.delete_files_under_prefix(&rel).await {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::debug!(dir = %rel, removed, "removed stale index entries for deleted directory");
+                changed = true;
+            }
+            Err(e) => tracing::warn!(dir = %rel, error = %e, "delete_files_under_prefix failed"),
+        }
+    }
     changed
 }

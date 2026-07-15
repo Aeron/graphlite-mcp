@@ -288,6 +288,16 @@ pub async fn resolve_call_graph(root: &Path, store: &Arc<GraphStore>) -> Result<
         let abs_path = root.join(rel_path);
         let source = match std::fs::read_to_string(&abs_path) {
             Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The watcher can miss a whole-directory removal (it only
+                // matches file paths with a known extension), leaving stale
+                // rows behind; self-heal here since every file gets read anyway.
+                tracing::info!(file = %rel_path, "indexed file no longer exists; removing stale entry");
+                if let Err(e) = store.delete_file(rel_path).await {
+                    tracing::warn!(file = %rel_path, error = %e, "failed to remove stale index entry");
+                }
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(file = %rel_path, error = %e, "read failed; skipping call resolution");
                 continue;

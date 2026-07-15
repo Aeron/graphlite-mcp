@@ -21,6 +21,11 @@ use super::{
     },
 };
 
+// Retry window for a connection blocked by another writer, shared by every
+// connection this store opens (including two separate graphlite-mcp
+// processes pointed at the same project database).
+const BUSY_TIMEOUT_SECS: u64 = 30;
+
 pub struct GraphStore {
     db: Arc<Database>,
     // Serializing writers in-process so SQLite's single-writer rule is never hit;
@@ -36,6 +41,10 @@ impl GraphStore {
         }
         let db = Builder::new_local(path).build().await?;
         let conn = db.connect()?;
+        // A second graphlite-mcp process opening this same file (e.g. another
+        // Zed window on the same project) can hold the write lock while this
+        // connection runs migrations; retry instead of failing immediately.
+        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
 
         conn.execute("pragma foreign_keys = on", ()).await?;
         // Enabling WAL so reads (queries) proceed concurrently with an indexing
@@ -53,12 +62,13 @@ impl GraphStore {
 
     /// Opens a connection with a busy-wait timeout.
     ///
-    /// Concurrent writers (startup scan, file watcher, on-demand index) share
-    /// one database file; the timeout makes a blocked writer retry for up to
-    /// five seconds instead of failing immediately with "database is locked".
+    /// Concurrent writers (startup scan, file watcher, on-demand index, and
+    /// a second graphlite-mcp process on the same project) share one database
+    /// file; the timeout makes a blocked writer retry for up to
+    /// `BUSY_TIMEOUT_SECS` instead of failing immediately with "database is locked".
     async fn conn(&self) -> Result<libsql::Connection> {
         let conn = self.db.connect()?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
         conn.execute("pragma foreign_keys = on", ()).await?;
         Ok(conn)
     }
@@ -216,6 +226,45 @@ impl GraphStore {
         )
         .await?;
         Ok(())
+    }
+
+    /// Removes all indexed data for files at or under a directory prefix.
+    ///
+    /// notify reports a directory removal as one event on the directory path,
+    /// not one event per contained file, so per-file cleanup never fires for
+    /// them; the watcher uses this to sweep the stale rows directly. Returns
+    /// the number of file rows removed.
+    pub async fn delete_files_under_prefix(&self, rel_prefix: &str) -> Result<usize> {
+        let _guard = self.write_lock.lock().await;
+        let conn = self.conn().await?;
+        let nested = format!("{rel_prefix}/%");
+        let mut rows = conn
+            .query(
+                "select path from files where path = ? or path like ?",
+                libsql::params_from_iter([
+                    Value::Text(rel_prefix.to_owned()),
+                    Value::Text(nested.clone()),
+                ]),
+            )
+            .await?;
+        let mut removed = 0usize;
+        while rows.next().await?.is_some() {
+            removed += 1;
+        }
+        conn.execute(
+            "delete from nodes where file = ? or file like ?",
+            libsql::params_from_iter([
+                Value::Text(rel_prefix.to_owned()),
+                Value::Text(nested.clone()),
+            ]),
+        )
+        .await?;
+        conn.execute(
+            "delete from files where path = ? or path like ?",
+            libsql::params_from_iter([Value::Text(rel_prefix.to_owned()), Value::Text(nested)]),
+        )
+        .await?;
+        Ok(removed)
     }
 
     /// Returns the stored mtime for `rel_path`, or None when the file is not indexed.
@@ -999,6 +1048,33 @@ mod tests {
         store.delete_file("src/lib.rs").await.unwrap();
         assert!(store.file_symbols("src/lib.rs").await.unwrap().is_empty());
         assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn delete_files_under_prefix_removes_nested_and_exact_matches() {
+        let (store, _dir) = new_store().await;
+        let empty = || ParseResult {
+            nodes: vec![],
+            edges: vec![],
+        };
+        store
+            .index_file("cmd/root.go", Language::Go, 1, empty())
+            .await
+            .unwrap();
+        store
+            .index_file("cmd/deploy.go", Language::Go, 1, empty())
+            .await
+            .unwrap();
+        store
+            .index_file("other/keep.go", Language::Go, 1, empty())
+            .await
+            .unwrap();
+
+        let removed = store.delete_files_under_prefix("cmd").await.unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(store.file_mtime("cmd/root.go").await.unwrap(), None);
+        assert_eq!(store.file_mtime("cmd/deploy.go").await.unwrap(), None);
+        assert_eq!(store.file_mtime("other/keep.go").await.unwrap(), Some(1));
     }
 
     #[tokio::test]
