@@ -1,10 +1,4 @@
-use std::{
-    collections::HashSet,
-    fs::Metadata,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{collections::HashSet, fs::Metadata, path::Path, sync::Arc, time::SystemTime};
 
 use anyhow::Result;
 use ignore::{DirEntry, WalkBuilder};
@@ -28,6 +22,7 @@ pub async fn scan_project(
     store: &Arc<GraphStore>,
 ) -> Result<()> {
     tracing::info!(walk_root = %walk_root.display(), project_root = %project_root.display(), "starting project scan");
+    let indexed_mtimes = store.indexed_file_mtimes().await?;
     let mut indexed = 0usize;
     let mut skipped = 0usize;
     let mut tasks = JoinSet::new();
@@ -84,44 +79,38 @@ pub async fn scan_project(
             }
         };
 
-        spawn_index_task(
-            &mut tasks,
-            path.to_path_buf(),
-            rel,
-            lang,
-            mtime,
-            Arc::clone(store),
-        );
+        if indexed_mtimes.get(&rel) == Some(&mtime) {
+            skipped += 1;
+            continue;
+        }
+
+        let path = path.to_path_buf();
+        let store = Arc::clone(store);
+        tasks.spawn(async move {
+            let result = index_one(&path, &rel, lang, mtime, &store).await;
+            (rel, result)
+        });
         if tasks.len() >= max_in_flight {
-            collect_scan_task(&mut tasks, &mut indexed, &mut skipped).await;
+            collect_scan_task(&mut tasks, &mut indexed).await;
         }
     }
 
     while !tasks.is_empty() {
-        collect_scan_task(&mut tasks, &mut indexed, &mut skipped).await;
+        collect_scan_task(&mut tasks, &mut indexed).await;
     }
 
-    let removed = reconcile_missing(project_root, walk_root, &seen, store).await?;
-    tracing::info!(indexed, skipped, removed, "project scan complete");
-    Ok(())
-}
-
-async fn reconcile_missing(
-    project_root: &Path,
-    walk_root: &Path,
-    seen: &HashSet<String>,
-    store: &Arc<GraphStore>,
-) -> Result<usize> {
+    // Removing indexed files no longer present in scan scope
     let scope_rel = to_rel(walk_root, project_root);
-    let files = store.all_indexed_files().await?;
     let mut removed = 0usize;
-    for (rel, _) in files {
-        if rel_in_scan_scope(&rel, scope_rel.as_deref()) && !seen.contains(&rel) {
-            store.delete_file(&rel).await?;
+    for rel in indexed_mtimes.keys() {
+        if rel_in_scan_scope(rel, scope_rel.as_deref()) && !seen.contains(rel) {
+            store.delete_file(rel).await?;
             removed += 1;
         }
     }
-    Ok(removed)
+
+    tracing::info!(indexed, skipped, removed, "project scan complete");
+    Ok(())
 }
 
 fn rel_in_scan_scope(rel: &str, scope_rel: Option<&str>) -> bool {
@@ -179,60 +168,19 @@ fn metadata_mtime(meta: Metadata) -> Result<i64> {
     Ok(mtime)
 }
 
-enum ScanOutcome {
-    Indexed {
-        rel: String,
-        nodes: usize,
-        edges: usize,
-    },
-    Skipped,
-    Failed {
-        rel: String,
-        error: anyhow::Error,
-    },
-}
-
-fn spawn_index_task(
-    tasks: &mut JoinSet<ScanOutcome>,
-    path: PathBuf,
-    rel: String,
-    lang: Language,
-    mtime: i64,
-    store: Arc<GraphStore>,
-) {
-    tasks.spawn(async move {
-        match store.file_mtime(&rel).await {
-            Ok(Some(stored)) if stored == mtime => return ScanOutcome::Skipped,
-            Err(e) => {
-                tracing::warn!(file = %rel, error = %e, "mtime query failed; re-indexing");
-            }
-            _ => {}
-        }
-
-        match index_one(&path, &rel, lang, mtime, &store).await {
-            Ok((nodes, edges)) => ScanOutcome::Indexed { rel, nodes, edges },
-            Err(error) => ScanOutcome::Failed { rel, error },
-        }
-    });
-}
-
 async fn collect_scan_task(
-    tasks: &mut JoinSet<ScanOutcome>,
+    tasks: &mut JoinSet<(String, Result<(usize, usize)>)>,
     indexed: &mut usize,
-    skipped: &mut usize,
 ) {
     let Some(joined) = tasks.join_next().await else {
         return;
     };
     match joined {
-        Ok(ScanOutcome::Indexed { rel, nodes, edges }) => {
+        Ok((rel, Ok((nodes, edges)))) => {
             tracing::debug!(file = %rel, nodes, edges, "indexed");
             *indexed += 1;
         }
-        Ok(ScanOutcome::Skipped) => {
-            *skipped += 1;
-        }
-        Ok(ScanOutcome::Failed { rel, error }) => {
+        Ok((rel, Err(error))) => {
             tracing::warn!(file = %rel, error = %error, "index failed");
         }
         Err(e) => {
@@ -490,9 +438,10 @@ mod tests {
             .map(|(path, _lang)| path)
             .collect();
         assert_eq!(files, HashSet::from(["src/main.rs".to_owned()]));
+        let mtimes = store.indexed_file_mtimes().await.unwrap();
         assert_eq!(
-            store.file_mtime("src/main.rs").await.unwrap(),
-            Some(file_mtime(&main_path).unwrap())
+            mtimes.get("src/main.rs"),
+            Some(&file_mtime(&main_path).unwrap())
         );
     }
 

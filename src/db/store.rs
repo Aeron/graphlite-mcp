@@ -1,12 +1,11 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
-    sync::Arc,
     time::Duration,
 };
 
 use anyhow::Result;
-use libsql::{Builder, Database, Value};
+use libsql::{Builder, Connection, Value};
 use tokio::sync::Mutex;
 
 use super::{
@@ -27,10 +26,8 @@ use super::{
 const BUSY_TIMEOUT_SECS: u64 = 30;
 
 pub struct GraphStore {
-    db: Arc<Database>,
-    // Serializing writers in-process so SQLite's single-writer rule is never hit;
-    // reads stay lock-free and run concurrently under WAL.
-    write_lock: Mutex<()>,
+    read_conn: Connection,
+    write_conn: Mutex<Connection>,
 }
 
 impl GraphStore {
@@ -40,37 +37,32 @@ impl GraphStore {
             tokio::fs::create_dir_all(parent).await?;
         }
         let db = Builder::new_local(path).build().await?;
-        let conn = db.connect()?;
-        // A second graphlite-mcp process opening this same file (e.g. another
-        // Zed window on the same project) can hold the write lock while this
-        // connection runs migrations; retry instead of failing immediately.
-        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        let write_conn = db.connect()?;
+        Self::configure_conn(&write_conn).await?;
 
-        conn.execute("pragma foreign_keys = on", ()).await?;
         // Enabling WAL so reads (queries) proceed concurrently with an indexing
         // write; synchronous=normal shortens each write's lock window under WAL.
         // journal_mode returns a row (the resulting mode), so query rather than execute.
-        conn.query("pragma journal_mode = wal", ()).await?;
-        conn.execute("pragma synchronous = normal", ()).await?;
+        write_conn.query("pragma journal_mode = wal", ()).await?;
+        write_conn
+            .execute("pragma synchronous = normal", ())
+            .await?;
+        migrations::run(&write_conn).await?;
 
-        migrations::run(&conn).await?;
-        Ok(GraphStore {
-            db: Arc::new(db),
-            write_lock: Mutex::new(()),
+        let read_conn = db.connect()?;
+        Self::configure_conn(&read_conn).await?;
+
+        Ok(Self {
+            read_conn,
+            write_conn: Mutex::new(write_conn),
         })
     }
 
-    /// Opens a connection with a busy-wait timeout.
-    ///
-    /// Concurrent writers (startup scan, file watcher, on-demand index, and
-    /// a second graphlite-mcp process on the same project) share one database
-    /// file; the timeout makes a blocked writer retry for up to
-    /// `BUSY_TIMEOUT_SECS` instead of failing immediately with "database is locked".
-    async fn conn(&self) -> Result<libsql::Connection> {
-        let conn = self.db.connect()?;
+    async fn configure_conn(conn: &Connection) -> Result<()> {
+        // Waiting while another process holds the write lock to avoid a transient failure
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
         conn.execute("pragma foreign_keys = on", ()).await?;
-        Ok(conn)
+        Ok(())
     }
 
     /// Replaces all nodes and edges for `rel_path` with the newly parsed result.
@@ -84,8 +76,7 @@ impl GraphStore {
         mtime: i64,
         result: ParseResult,
     ) -> Result<()> {
-        let _guard = self.write_lock.lock().await;
-        let conn = self.conn().await?;
+        let conn = self.write_conn.lock().await;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -106,8 +97,7 @@ impl GraphStore {
         if batch.is_empty() {
             return Ok(());
         }
-        let _guard = self.write_lock.lock().await;
-        let conn = self.conn().await?;
+        let conn = self.write_conn.lock().await;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -213,8 +203,7 @@ impl GraphStore {
 
     /// Removes all indexed data for a source file.
     pub async fn delete_file(&self, rel_path: &str) -> Result<()> {
-        let _guard = self.write_lock.lock().await;
-        let conn = self.conn().await?;
+        let conn = self.write_conn.lock().await;
         conn.execute(
             "delete from nodes where file = ?",
             libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
@@ -235,8 +224,7 @@ impl GraphStore {
     /// them; the watcher uses this to sweep the stale rows directly. Returns
     /// the number of file rows removed.
     pub async fn delete_files_under_prefix(&self, rel_prefix: &str) -> Result<usize> {
-        let _guard = self.write_lock.lock().await;
-        let conn = self.conn().await?;
+        let conn = self.write_conn.lock().await;
         let nested = format!("{rel_prefix}/%");
         let mut rows = conn
             .query(
@@ -267,21 +255,6 @@ impl GraphStore {
         Ok(removed)
     }
 
-    /// Returns the stored mtime for `rel_path`, or None when the file is not indexed.
-    pub async fn file_mtime(&self, rel_path: &str) -> Result<Option<i64>> {
-        let conn = self.conn().await?;
-        let mut rows = conn
-            .query(
-                "select mtime from files where path = ? limit 1",
-                libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
-            )
-            .await?;
-        match rows.next().await? {
-            Some(row) => Ok(Some(row.get(0)?)),
-            None => Ok(None),
-        }
-    }
-
     /// Finds nodes whose name starts with `prefix`.
     ///
     /// Optional `language` and `kind` filters narrow the result. File nodes (kind=file) are
@@ -293,7 +266,7 @@ impl GraphStore {
         kind: Option<NodeKind>,
         limit: i64,
     ) -> Result<Vec<Node>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut clauses: Vec<String> = vec!["name like ?".to_owned()];
         let mut params: Vec<Value> = vec![Value::Text(format!("{prefix}%"))];
 
@@ -328,7 +301,7 @@ impl GraphStore {
 
     /// Returns all nodes in a given source file, ordered by line.
     pub async fn file_symbols(&self, file: &str) -> Result<Vec<Node>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn
             .query(
                 "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
@@ -345,7 +318,7 @@ impl GraphStore {
 
     /// Returns nodes that have an edge pointing to `fqn` (callers and importers).
     pub async fn callers(&self, fqn: &str) -> Result<Vec<EdgeWithNode>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn
             .query(
                 "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
@@ -378,7 +351,7 @@ impl GraphStore {
 
     /// Returns all outgoing edges from the node with the given FQN.
     pub async fn callees(&self, fqn: &str) -> Result<Vec<(String, EdgeKind, Confidence)>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn
             .query(
                 "select e.to_fqn, e.kind, e.confidence
@@ -403,7 +376,7 @@ impl GraphStore {
 
     /// Returns immediate in/out neighbors of the node identified by `fqn`.
     pub async fn neighbors(&self, fqn: &str, kind_filter: Option<EdgeKind>) -> Result<Neighbors> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
 
         // Collecting outgoing edges (to_fqn may be unresolved/external)
         let mut out_params = vec![Value::Text(fqn.to_owned())];
@@ -465,10 +438,10 @@ impl GraphStore {
         direction: TraverseDir,
         max_depth: u32,
     ) -> Result<TraverseResult> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let max_depth = max_depth.min(5);
 
-        let Some(start) = get_node_by_fqn(&conn, start_fqn).await? else {
+        let Some(start) = get_node_by_fqn(conn, start_fqn).await? else {
             return Ok(TraverseResult {
                 start_fqn: start_fqn.to_owned(),
                 nodes: vec![],
@@ -493,10 +466,10 @@ impl GraphStore {
             }
 
             if matches!(direction, TraverseDir::Out | TraverseDir::Both) {
-                let out_edges = get_edges_from(&conn, id).await?;
+                let out_edges = get_edges_from(conn, id).await?;
                 for (to_fqn, kind) in out_edges {
                     result_edges.push((fqn.clone(), to_fqn.clone(), kind));
-                    if let Some(target) = get_node_by_fqn(&conn, &to_fqn).await?
+                    if let Some(target) = get_node_by_fqn(conn, &to_fqn).await?
                         && visited.insert(target.id)
                     {
                         result_nodes.push(TraverseNode {
@@ -509,10 +482,10 @@ impl GraphStore {
             }
 
             if matches!(direction, TraverseDir::In | TraverseDir::Both) {
-                let in_edges = get_edges_to(&conn, &fqn).await?;
+                let in_edges = get_edges_to(conn, &fqn).await?;
                 for (caller_id, caller_fqn, kind) in in_edges {
                     result_edges.push((caller_fqn.clone(), fqn.clone(), kind));
-                    if let Some(caller) = get_node_by_id(&conn, caller_id).await?
+                    if let Some(caller) = get_node_by_id(conn, caller_id).await?
                         && visited.insert(caller.id)
                     {
                         result_nodes.push(TraverseNode {
@@ -534,7 +507,7 @@ impl GraphStore {
 
     /// Returns the top `top_n` nodes ordered by total edge degree (in + out).
     pub async fn hubs(&self, top_n: i64) -> Result<Vec<NodeWithDegree>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn
             .query(
                 "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
@@ -565,11 +538,11 @@ impl GraphStore {
 
     /// Returns aggregate statistics for the code graph.
     pub async fn stats(&self) -> Result<GraphStats> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
 
-        let total_nodes = count(&conn, "select count(*) from nodes").await?;
-        let total_edges = count(&conn, "select count(*) from edges").await?;
-        let total_files = count(&conn, "select count(*) from files").await?;
+        let total_nodes = count(conn, "select count(*) from nodes").await?;
+        let total_edges = count(conn, "select count(*) from edges").await?;
+        let total_files = count(conn, "select count(*) from files").await?;
 
         let mut rows = conn
             .query(
@@ -611,7 +584,7 @@ impl GraphStore {
     /// Used by the call-graph resolution pass to iterate over files that
     /// need their call sites re-parsed.
     pub async fn all_indexed_files(&self) -> Result<Vec<(String, Language)>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn.query("select path, language from files", ()).await?;
         let mut files = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -624,11 +597,22 @@ impl GraphStore {
         Ok(files)
     }
 
+    /// Returns one startup snapshot of indexed paths and mtimes.
+    pub async fn indexed_file_mtimes(&self) -> Result<HashMap<String, i64>> {
+        let conn = &self.read_conn;
+        let mut rows = conn.query("select path, mtime from files", ()).await?;
+        let mut mtimes = HashMap::new();
+        while let Some(row) = rows.next().await? {
+            mtimes.insert(row.get(0)?, row.get(1)?);
+        }
+        Ok(mtimes)
+    }
+
     /// Builds a language-scoped map of short symbol name to all FQNs with that name.
     ///
     /// Used by the call-graph resolution pass to resolve raw callee names.
     pub async fn name_index(&self) -> Result<HashMap<Language, HashMap<String, Vec<String>>>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn
             .query(
                 "select language, name, fqn from nodes where kind != 'file'",
@@ -657,7 +641,7 @@ impl GraphStore {
     ///
     /// Used to look up `from_id` when inserting calls edges.
     pub async fn file_fqn_ids(&self, file: &str) -> Result<HashMap<String, i64>> {
-        let conn = self.conn().await?;
+        let conn = &self.read_conn;
         let mut rows = conn
             .query(
                 "select fqn, id from nodes where file = ?",
@@ -675,8 +659,7 @@ impl GraphStore {
 
     /// Deletes all existing `calls` edges to allow a clean re-resolution.
     pub async fn delete_calls_edges(&self) -> Result<()> {
-        let _guard = self.write_lock.lock().await;
-        let conn = self.conn().await?;
+        let conn = self.write_conn.lock().await;
         conn.execute("delete from edges where kind = 'calls'", ())
             .await?;
         Ok(())
@@ -689,8 +672,7 @@ impl GraphStore {
         if edges.is_empty() {
             return Ok(0);
         }
-        let _guard = self.write_lock.lock().await;
-        let conn = self.conn().await?;
+        let conn = self.write_conn.lock().await;
         let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -779,22 +761,6 @@ mod tests {
                 },
             ],
         }
-    }
-
-    #[tokio::test]
-    async fn file_mtime_none_for_unknown() {
-        let (store, _dir) = new_store().await;
-        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn file_mtime_returns_stored_value() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 12345, sample_result())
-            .await
-            .unwrap();
-        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), Some(12345));
     }
 
     #[tokio::test]
@@ -1047,7 +1013,7 @@ mod tests {
             .unwrap();
         store.delete_file("src/lib.rs").await.unwrap();
         assert!(store.file_symbols("src/lib.rs").await.unwrap().is_empty());
-        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), None);
+        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1072,9 +1038,10 @@ mod tests {
 
         let removed = store.delete_files_under_prefix("cmd").await.unwrap();
         assert_eq!(removed, 2);
-        assert_eq!(store.file_mtime("cmd/root.go").await.unwrap(), None);
-        assert_eq!(store.file_mtime("cmd/deploy.go").await.unwrap(), None);
-        assert_eq!(store.file_mtime("other/keep.go").await.unwrap(), Some(1));
+        let mtimes = store.indexed_file_mtimes().await.unwrap();
+        assert!(!mtimes.contains_key("cmd/root.go"));
+        assert!(!mtimes.contains_key("cmd/deploy.go"));
+        assert_eq!(mtimes.get("other/keep.go"), Some(&1));
     }
 
     #[tokio::test]
@@ -1119,7 +1086,8 @@ mod tests {
         let nodes = store.file_symbols("src/lib.rs").await.unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "bar");
-        assert_eq!(store.file_mtime("src/lib.rs").await.unwrap(), Some(2));
+        let mtimes = store.indexed_file_mtimes().await.unwrap();
+        assert_eq!(mtimes.get("src/lib.rs"), Some(&2));
     }
 
     #[tokio::test]
@@ -1203,6 +1171,25 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "src/lib.rs");
         assert_eq!(files[0].1, Language::Rust);
+    }
+
+    #[tokio::test]
+    async fn read_connection_excludes_uncommitted_writes() {
+        let (store, _dir) = new_store().await;
+        let conn = store.write_conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        tx.execute(
+            "insert into files (path, language, mtime, indexed_at) values (?, ?, ?, ?)",
+            libsql::params!["src/lib.rs", "rust", 1, 1],
+        )
+        .await
+        .unwrap();
+
+        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+        tx.rollback().await.unwrap();
     }
 
     #[tokio::test]
