@@ -20,11 +20,26 @@ use super::params::{
 };
 use crate::{
     config::Config,
-    db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
+    db::{Confidence, EdgeKind, GraphStore, Language, NodeKind, TraverseDir, types::Node},
     indexer::{self, watcher::FileWatcher},
 };
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
+
+fn tool_node(node: &Node) -> serde_json::Value {
+    serde_json::json!({
+        "fqn": node.fqn,
+        "kind": node.kind,
+        "line": node.line,
+    })
+}
+
+fn with_confidence(mut value: serde_json::Value, confidence: Confidence) -> serde_json::Value {
+    if confidence != Confidence::Extracted {
+        value["confidence"] = serde_json::json!(confidence);
+    }
+    value
+}
 
 pub struct GraphServer {
     /// Resolved absolute path to the project root directory.
@@ -155,7 +170,7 @@ impl GraphServer {
 
     /// Finds nodes by name prefix.
     #[tool(
-        description = "Finds code symbols whose name starts with the given prefix. Optional language and kind filters narrow the result. Returns fqn, file, and line for each match."
+        description = "Finds code symbols whose name starts with the given prefix. Optional language and kind filters narrow the result. Returns fqn, kind, and line for each match."
     )]
     async fn graph_find(
         &self,
@@ -184,8 +199,9 @@ impl GraphServer {
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
+        let body: Vec<_> = nodes.iter().map(tool_node).collect();
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&nodes).unwrap_or_default(),
+            serde_json::to_string(&body).unwrap_or_default(),
         )]))
     }
 
@@ -202,8 +218,9 @@ impl GraphServer {
             .file_symbols(&p.file)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let body: Vec<_> = nodes.iter().map(tool_node).collect();
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&nodes).unwrap_or_default(),
+            serde_json::to_string(&body).unwrap_or_default(),
         )]))
     }
 
@@ -220,8 +237,20 @@ impl GraphServer {
             .callers(&p.fqn)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let body: Vec<_> = callers
+            .iter()
+            .map(|edge| {
+                with_confidence(
+                    serde_json::json!({
+                        "from_node": tool_node(&edge.from_node),
+                        "kind": edge.kind,
+                    }),
+                    edge.confidence,
+                )
+            })
+            .collect();
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&callers).unwrap_or_default(),
+            serde_json::to_string(&body).unwrap_or_default(),
         )]))
     }
 
@@ -240,8 +269,11 @@ impl GraphServer {
             .map_err(|e| tool_err_mcp(e.to_string()))?;
         let body: Vec<_> = callees
             .iter()
-            .map(|(fqn, kind, conf)| {
-                serde_json::json!({ "to_fqn": fqn, "kind": kind.to_string(), "confidence": conf.to_string() })
+            .map(|(fqn, kind, confidence)| {
+                with_confidence(
+                    serde_json::json!({ "to_fqn": fqn, "kind": kind }),
+                    *confidence,
+                )
             })
             .collect();
         Ok(CallToolResult::success(vec![Content::text(
@@ -272,12 +304,12 @@ impl GraphServer {
         let outgoing: Vec<_> = neighbors
             .outgoing
             .iter()
-            .map(|(fqn, kind)| serde_json::json!({ "to_fqn": fqn, "kind": kind.to_string() }))
+            .map(|(fqn, kind)| serde_json::json!({ "to_fqn": fqn, "kind": kind }))
             .collect();
         let incoming: Vec<_> = neighbors
             .incoming
             .iter()
-            .map(|(node, kind)| serde_json::json!({ "from_node": node, "kind": kind.to_string() }))
+            .map(|(node, kind)| serde_json::json!({ "from_node": tool_node(node), "kind": kind }))
             .collect();
 
         Ok(CallToolResult::success(vec![Content::text(
@@ -308,18 +340,23 @@ impl GraphServer {
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
+        let nodes: Vec<_> = result
+            .nodes
+            .iter()
+            .map(|item| {
+                let mut node = tool_node(&item.node);
+                node["depth"] = serde_json::json!(item.depth);
+                node
+            })
+            .collect();
         let edges: Vec<_> = result
             .edges
             .iter()
             .map(|(from, to, kind)| {
-                serde_json::json!({ "from_fqn": from, "to_fqn": to, "kind": kind.to_string() })
+                serde_json::json!({ "from_fqn": from, "to_fqn": to, "kind": kind })
             })
             .collect();
-        let body = serde_json::json!({
-            "start_fqn": result.start_fqn,
-            "nodes": result.nodes,
-            "edges": edges,
-        });
+        let body = serde_json::json!({ "nodes": nodes, "edges": edges });
 
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&body).unwrap_or_default(),
@@ -340,8 +377,17 @@ impl GraphServer {
             .hubs(top_n)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let body: Vec<_> = hubs
+            .iter()
+            .map(|hub| {
+                let mut node = tool_node(&hub.node);
+                node["out_degree"] = serde_json::json!(hub.out_degree);
+                node["in_degree"] = serde_json::json!(hub.in_degree);
+                node
+            })
+            .collect();
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&hubs).unwrap_or_default(),
+            serde_json::to_string(&body).unwrap_or_default(),
         )]))
     }
 }
@@ -477,4 +523,46 @@ fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
         msg.to_string(),
         None,
     )
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    fn node() -> Node {
+        Node {
+            id: 42,
+            kind: NodeKind::Method,
+            name: "run".into(),
+            fqn: "src/main.rs::Server::run".into(),
+            file: "src/main.rs".into(),
+            line: 12,
+            col: 4,
+            language: Language::Rust,
+            confidence: Confidence::Extracted,
+            indexed_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn tool_node_keeps_only_navigation_fields() {
+        assert_eq!(
+            tool_node(&node()),
+            serde_json::json!({
+                "fqn": "src/main.rs::Server::run",
+                "kind": "method",
+                "line": 12,
+            })
+        );
+    }
+
+    #[test]
+    fn default_edge_confidence_is_omitted() {
+        let edge = serde_json::json!({ "kind": "contains" });
+        assert_eq!(with_confidence(edge.clone(), Confidence::Extracted), edge);
+        assert_eq!(
+            with_confidence(edge, Confidence::Inferred),
+            serde_json::json!({ "kind": "contains", "confidence": "inferred" })
+        );
+    }
 }

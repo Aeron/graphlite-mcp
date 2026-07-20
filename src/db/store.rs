@@ -443,7 +443,6 @@ impl GraphStore {
 
         let Some(start) = get_node_by_fqn(conn, start_fqn).await? else {
             return Ok(TraverseResult {
-                start_fqn: start_fqn.to_owned(),
                 nodes: vec![],
                 edges: vec![],
             });
@@ -499,7 +498,6 @@ impl GraphStore {
         }
 
         Ok(TraverseResult {
-            start_fqn: start_fqn.to_owned(),
             nodes: result_nodes,
             edges: result_edges,
         })

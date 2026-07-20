@@ -207,8 +207,6 @@ pub struct TraverseNode {
 /// Result of a BFS traversal from a starting node.
 #[derive(Debug)]
 pub struct TraverseResult {
-    /// FQN of the start node.
-    pub start_fqn: String,
     /// All discovered nodes, ordered by depth.
     pub nodes: Vec<TraverseNode>,
     /// All traversed edges as (from_fqn, to_fqn, kind).
