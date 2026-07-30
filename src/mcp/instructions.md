@@ -14,7 +14,16 @@ Local agent code graph store. Indexes Rust/Go/Python via AST. Builds structural 
 
 ## Output
 
-Symbol objects contain `fqn`, `kind`, and `line`. Caller/callee `confidence` is omitted when `extracted`. Callers omit the queried target, traversals omit the queried start, and hubs omit derivable total degree.
+JSON-RPC envelope stays JSON. Row-oriented tool text = TOON tables; field names not repeated per row. `graph_stats`/`graph_index` keep compact JSON; small aggregate objects, no TOON win.
+
+- Symbol rows: `fqn`, `kind`, `line`
+- Caller rows: `fqn`, node `kind`, `line`, edge kind as `via`, `confidence`
+- Callee rows: `to_fqn`, edge `kind`, `confidence`
+- Neighbor rows: outgoing = `fqn`, `via`; incoming = `fqn`, node `kind`, `line`, `via`
+- Traversal rows: `nodes` = `depth`, `fqn`, `kind`, `line`; `edges` = `from_fqn`, `kind`, `to_fqn`
+- Hub rows: `fqn`, `kind`, `line`, `in_degree`, `out_degree`
+
+`confidence` always present; keeps rows uniform, TOON-encodable as tables. `extracted` = parser-derived; `inferred` = call-resolution-derived. Callers omit queried target; hubs omit derivable total degree.
 
 ## Edge kinds
 

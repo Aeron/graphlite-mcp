@@ -29,6 +29,7 @@ Agents can:
 - **On-demand indexing**: `graph_index` tool triggers a scan at any time
 - **Call-graph resolution**: after every scan and file-watcher batch, infers `calls` edges across same-language files using name-uniqueness resolution (no LSP required)
 - **Graph traversal**: BFS, callers, callees, neighbors, hub detection
+- **Compact graph output**: row-oriented tool results use TOON tables; small aggregate results stay JSON
 - **FQN-based addressing**: every symbol has a stable `file::container::name` key
 
 ## Build
@@ -64,6 +65,12 @@ cargo build --release
 | `graph_neighbors` | Direct in/out neighbors. Optional `kind` filter: contains/imports/implements/calls. |
 | `graph_traverse` | BFS traversal from a start FQN. direction: out/in/both. depth: 1-5. |
 | `graph_hubs` | Top-N nodes by total edge degree (architectural hotspots). |
+
+## Output format
+
+The MCP and JSON-RPC envelopes remain JSON. Graph query and navigation tools encode their structured text payloads as [TOON](https://toonformat.dev/) tables, which avoid repeating keys across uniform rows. `graph_stats` and `graph_index` remain compact JSON because their small aggregate objects are shorter that way.
+
+Caller and neighbor rows are intentionally flat. Caller rows contain `fqn`, node `kind`, `line`, edge kind as `via`, and `confidence`. Neighbor output separates uniform `outgoing` and `incoming` tables. Edge confidence is always present as `extracted` or `inferred` so TOON retains tabular encoding.
 
 ## FQN format
 

@@ -35,9 +35,7 @@ fn tool_node(node: &Node) -> serde_json::Value {
 }
 
 fn with_confidence(mut value: serde_json::Value, confidence: Confidence) -> serde_json::Value {
-    if confidence != Confidence::Extracted {
-        value["confidence"] = serde_json::json!(confidence);
-    }
+    value["confidence"] = serde_json::json!(confidence);
     value
 }
 
@@ -200,9 +198,7 @@ impl GraphServer {
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
         let body: Vec<_> = nodes.iter().map(tool_node).collect();
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&body).unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!(body))
     }
 
     /// Returns all symbols in a source file, ordered by line.
@@ -219,14 +215,12 @@ impl GraphServer {
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
         let body: Vec<_> = nodes.iter().map(tool_node).collect();
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&body).unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!(body))
     }
 
     /// Returns nodes that have an edge pointing to the given FQN.
     #[tool(
-        description = "Returns nodes that call, import, or contain-edge-point-to the given FQN. Useful for finding callers, parent containers, or files that import a module."
+        description = "Returns nodes with edges pointing to the given FQN as flat TOON rows: fqn, node kind, line, edge kind (`via`), and confidence. Useful for finding callers, parent containers, or files that import a module."
     )]
     async fn graph_callers(
         &self,
@@ -242,21 +236,21 @@ impl GraphServer {
             .map(|edge| {
                 with_confidence(
                     serde_json::json!({
-                        "from_node": tool_node(&edge.from_node),
-                        "kind": edge.kind,
+                        "fqn": edge.from_node.fqn,
+                        "kind": edge.from_node.kind,
+                        "line": edge.from_node.line,
+                        "via": edge.kind,
                     }),
                     edge.confidence,
                 )
             })
             .collect();
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&body).unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!(body))
     }
 
     /// Returns all outgoing edges from the given FQN.
     #[tool(
-        description = "Returns all outgoing edges from the node with the given FQN: what it contains, imports, calls, or implements."
+        description = "Returns all outgoing edges from the given FQN as flat TOON rows: to_fqn, edge kind, and confidence."
     )]
     async fn graph_callees(
         &self,
@@ -276,14 +270,12 @@ impl GraphServer {
                 )
             })
             .collect();
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&body).unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!(body))
     }
 
     /// Returns direct in/out neighbors of the node with the given FQN.
     #[tool(
-        description = "Returns immediate in/out neighbors of a node. Lighter than graph_traverse for single-hop lookups. Optional kind filter: 'contains', 'imports', 'implements', or 'calls'."
+        description = "Returns immediate neighbors as flat TOON tables. Outgoing rows contain fqn and edge kind (`via`); incoming rows also contain node kind and line. Optional kind filter: 'contains', 'imports', 'implements', or 'calls'."
     )]
     async fn graph_neighbors(
         &self,
@@ -304,20 +296,25 @@ impl GraphServer {
         let outgoing: Vec<_> = neighbors
             .outgoing
             .iter()
-            .map(|(fqn, kind)| serde_json::json!({ "to_fqn": fqn, "kind": kind }))
+            .map(|(fqn, kind)| serde_json::json!({ "fqn": fqn, "via": kind }))
             .collect();
         let incoming: Vec<_> = neighbors
             .incoming
             .iter()
-            .map(|(node, kind)| serde_json::json!({ "from_node": tool_node(node), "kind": kind }))
+            .map(|(node, kind)| {
+                serde_json::json!({
+                    "fqn": node.fqn,
+                    "kind": node.kind,
+                    "line": node.line,
+                    "via": kind,
+                })
+            })
             .collect();
 
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(
-                &serde_json::json!({ "outgoing": outgoing, "incoming": incoming }),
-            )
-            .unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!({
+            "outgoing": outgoing,
+            "incoming": incoming,
+        }))
     }
 
     /// Runs BFS traversal from the given FQN.
@@ -358,9 +355,7 @@ impl GraphServer {
             .collect();
         let body = serde_json::json!({ "nodes": nodes, "edges": edges });
 
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&body).unwrap_or_default(),
-        )]))
+        tool_ok(body)
     }
 
     /// Returns the top-N nodes by total edge degree.
@@ -386,9 +381,7 @@ impl GraphServer {
                 node
             })
             .collect();
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&body).unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!(body))
     }
 }
 
@@ -511,6 +504,13 @@ impl ServerHandler for GraphServer {
     }
 }
 
+/// Encodes uniform structured output as TOON text.
+fn tool_ok(value: serde_json::Value) -> Result<CallToolResult, McpError> {
+    let body = serde_toon::to_string(&value)
+        .map_err(|e| tool_err_mcp(format!("failed to encode TOON output: {e}")))?;
+    Ok(CallToolResult::success(vec![Content::text(body)]))
+}
+
 fn tool_err(msg: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
     let mut result = CallToolResult::success(vec![Content::text(msg.to_string())]);
     result.is_error = Some(true);
@@ -557,12 +557,44 @@ mod output_tests {
     }
 
     #[test]
-    fn default_edge_confidence_is_omitted() {
+    fn edge_confidence_is_always_emitted() {
         let edge = serde_json::json!({ "kind": "contains" });
-        assert_eq!(with_confidence(edge.clone(), Confidence::Extracted), edge);
+        assert_eq!(
+            with_confidence(edge.clone(), Confidence::Extracted),
+            serde_json::json!({ "kind": "contains", "confidence": "extracted" })
+        );
         assert_eq!(
             with_confidence(edge, Confidence::Inferred),
             serde_json::json!({ "kind": "contains", "confidence": "inferred" })
         );
+    }
+
+    #[test]
+    fn uniform_graph_rows_round_trip_as_toon() {
+        let expected = serde_json::json!([
+            {
+                "fqn": "src/main.rs::Server::run",
+                "kind": "method",
+                "line": 12,
+                "via": "calls",
+                "confidence": "inferred",
+            },
+            {
+                "fqn": "src/main.rs::main",
+                "kind": "fn",
+                "line": 30,
+                "via": "contains",
+                "confidence": "extracted",
+            },
+        ]);
+
+        let result = tool_ok(expected.clone()).unwrap();
+        let RawContent::Text(content) = &result.content[0].raw else {
+            panic!("expected text tool content")
+        };
+        let actual: serde_json::Value = serde_toon::from_str(&content.text).unwrap();
+
+        assert_eq!(actual, expected);
+        assert!(content.text.starts_with("[2]{"));
     }
 }
