@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     time::Duration,
 };
@@ -543,29 +543,26 @@ impl GraphStore {
         let total_files = count(conn, "select count(*) from files").await?;
 
         let mut rows = conn
-            .query(
-                "select language, count(*) from nodes group by language order by count(*) desc",
-                (),
-            )
+            .query("select language, count(*) from nodes group by language", ())
             .await?;
-        let mut nodes_by_language = Vec::new();
+        let mut nodes_by_language = BTreeMap::new();
         while let Some(row) = rows.next().await? {
             let lang: String = row.get(0)?;
             let cnt: i64 = row.get(1)?;
-            nodes_by_language.push((lang, cnt));
+            nodes_by_language.insert(lang, cnt);
         }
 
         let mut rows = conn
             .query(
-                "select kind, count(*) from nodes where kind != 'file' group by kind order by count(*) desc",
+                "select kind, count(*) from nodes where kind != 'file' group by kind",
                 (),
             )
             .await?;
-        let mut nodes_by_kind = Vec::new();
+        let mut nodes_by_kind = BTreeMap::new();
         while let Some(row) = rows.next().await? {
             let kind: String = row.get(0)?;
             let cnt: i64 = row.get(1)?;
-            nodes_by_kind.push((kind, cnt));
+            nodes_by_kind.insert(kind, cnt);
         }
 
         Ok(GraphStats {
@@ -1114,10 +1111,9 @@ mod tests {
         assert_eq!(stats.total_files, 1);
         assert_eq!(stats.total_nodes, 3); // file node + Foo + new
         assert_eq!(stats.total_edges, 2);
-        assert_eq!(
-            stats.nodes_by_language.first().map(|(l, _)| l.as_str()),
-            Some("rust")
-        );
+        assert_eq!(stats.nodes_by_language.get("rust"), Some(&3));
+        assert_eq!(stats.nodes_by_kind.get("struct"), Some(&1));
+        assert_eq!(stats.nodes_by_kind.get("method"), Some(&1));
     }
 
     #[tokio::test]
@@ -1127,6 +1123,8 @@ mod tests {
         assert_eq!(stats.total_files, 0);
         assert_eq!(stats.total_nodes, 0);
         assert_eq!(stats.total_edges, 0);
+        assert!(stats.nodes_by_language.is_empty());
+        assert!(stats.nodes_by_kind.is_empty());
     }
 
     #[tokio::test]

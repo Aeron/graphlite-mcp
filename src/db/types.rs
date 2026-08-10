@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 
@@ -223,7 +225,7 @@ pub struct GraphStats {
     /// Number of indexed source files.
     pub total_files: i64,
     /// Node count grouped by language.
-    pub nodes_by_language: Vec<(String, i64)>,
+    pub nodes_by_language: BTreeMap<String, i64>,
     /// Node count grouped by kind.
-    pub nodes_by_kind: Vec<(String, i64)>,
+    pub nodes_by_kind: BTreeMap<String, i64>,
 }

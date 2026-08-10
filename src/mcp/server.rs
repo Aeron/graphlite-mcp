@@ -110,7 +110,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a project-relative source path, then re-resolves the call graph. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime."
+        description = "Forces a fresh scan of the project or a project-relative source path, then re-resolves the call graph. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
@@ -140,9 +140,7 @@ impl GraphServer {
                     .stats()
                     .await
                     .map_err(|e| tool_err_mcp(e.to_string()))?;
-                Ok(CallToolResult::success(vec![Content::text(
-                    serde_json::to_string(&stats).unwrap_or_default(),
-                )]))
+                tool_ok(serde_json::json!(stats))
             }
             Err(e) => tool_err(e),
         }
@@ -150,7 +148,7 @@ impl GraphServer {
 
     /// Returns aggregate statistics for the code graph.
     #[tool(
-        description = "Returns node, edge, and file counts for the code graph, broken down by language and kind, as compact JSON. Call this before other graph tools; if total_nodes is 0, run graph_index first."
+        description = "Returns node, edge, and file counts for the code graph, broken down by language and kind, as a compact TOON object. Call this before other graph tools; if total_nodes is 0, run graph_index first."
     )]
     async fn graph_stats(
         &self,
@@ -161,9 +159,7 @@ impl GraphServer {
             .stats()
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&stats).unwrap_or_default(),
-        )]))
+        tool_ok(serde_json::json!(stats))
     }
 
     /// Finds nodes by name prefix.
@@ -596,5 +592,36 @@ mod output_tests {
 
         assert_eq!(actual, expected);
         assert!(content.text.starts_with("[2]{"));
+    }
+
+    #[test]
+    fn aggregate_graph_stats_round_trip_as_toon_maps() {
+        let stats = crate::db::types::GraphStats {
+            total_nodes: 3,
+            total_edges: 2,
+            total_files: 1,
+            nodes_by_language: std::collections::BTreeMap::from([("rust".into(), 3)]),
+            nodes_by_kind: std::collections::BTreeMap::from([
+                ("method".into(), 1),
+                ("struct".into(), 1),
+            ]),
+        };
+        let expected = serde_json::json!({
+            "total_nodes": 3,
+            "total_edges": 2,
+            "total_files": 1,
+            "nodes_by_language": { "rust": 3 },
+            "nodes_by_kind": { "method": 1, "struct": 1 },
+        });
+
+        let result = tool_ok(serde_json::json!(stats)).unwrap();
+        let RawContent::Text(content) = &result.content[0].raw else {
+            panic!("expected text tool content")
+        };
+        let actual: serde_json::Value = serde_toon::from_str(&content.text).unwrap();
+
+        assert_eq!(actual, expected);
+        assert!(content.text.contains("nodes_by_language:\n  rust: 3"));
+        assert!(!content.text.contains("[["));
     }
 }

@@ -14,7 +14,7 @@ Local agent code graph store. Indexes Rust/Go/Python via AST. Builds structural 
 
 ## Output
 
-JSON-RPC envelope stays JSON. Row-oriented tool text = TOON tables; field names not repeated per row. `graph_stats`/`graph_index` keep compact JSON; small aggregate objects, no TOON win.
+JSON-RPC envelope stays JSON. Structured tool text uses TOON. Row-oriented results use tables; `graph_stats` and `graph_index` use nested objects for grouped counts.
 
 - Symbol rows: `fqn`, `kind`, `line`
 - Caller rows: `fqn`, node `kind`, `line`, edge kind as `via`, `confidence`
