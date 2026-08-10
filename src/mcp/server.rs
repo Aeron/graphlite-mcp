@@ -110,7 +110,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Triggers a re-scan of the project (or a specific path). Runs incrementally: skips files unchanged since the last index. Call without arguments to scan everything."
+        description = "Forces a fresh scan of the project or a project-relative source path, then re-resolves the call graph. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime."
     )]
     async fn graph_index(
         &self,
@@ -150,7 +150,7 @@ impl GraphServer {
 
     /// Returns aggregate statistics for the code graph.
     #[tool(
-        description = "Returns node/edge/file counts for the code graph, broken down by language and kind. Call this first to check if the graph is populated."
+        description = "Returns node, edge, and file counts for the code graph, broken down by language and kind, as compact JSON. Call this before other graph tools; if total_nodes is 0, run graph_index first."
     )]
     async fn graph_stats(
         &self,
@@ -168,7 +168,7 @@ impl GraphServer {
 
     /// Finds nodes by name prefix.
     #[tool(
-        description = "Finds code symbols whose name starts with the given prefix. Optional language and kind filters narrow the result. Returns fqn, kind, and line for each match."
+        description = "Locates code symbols by case-sensitive unqualified name prefix, not full text. Use grep for text search. Optional language and kind filters narrow results; file nodes are excluded unless kind is 'file'. Returns flat TOON rows with fqn, kind, and line."
     )]
     async fn graph_find(
         &self,
@@ -203,7 +203,7 @@ impl GraphServer {
 
     /// Returns all symbols in a source file, ordered by line.
     #[tool(
-        description = "Returns all code symbols in the given source file, ordered by line. Use the project-relative path (e.g. 'src/db/store.rs')."
+        description = "Lists all code symbols in a known source file, ordered by line. Pass the exact project-relative path (e.g. 'src/db/store.rs'). Returns flat TOON rows with fqn, kind, and line."
     )]
     async fn graph_file_symbols(
         &self,
@@ -220,7 +220,7 @@ impl GraphServer {
 
     /// Returns nodes that have an edge pointing to the given FQN.
     #[tool(
-        description = "Returns nodes with edges pointing to the given FQN as flat TOON rows: fqn, node kind, line, edge kind (`via`), and confidence. Useful for finding callers, parent containers, or files that import a module."
+        description = "Finds nodes with edges pointing to an exact FQN: callers ('calls'), importers ('imports'), parent containers ('contains'), or implementing types ('implements'). Returns flat TOON rows with fqn, node kind, line, edge kind as via, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
     )]
     async fn graph_callers(
         &self,
@@ -250,7 +250,7 @@ impl GraphServer {
 
     /// Returns all outgoing edges from the given FQN.
     #[tool(
-        description = "Returns all outgoing edges from the given FQN as flat TOON rows: to_fqn, edge kind, and confidence."
+        description = "Finds all outgoing edges from an exact FQN: what the node contains, imports, implements, or calls. Returns flat TOON rows with to_fqn, edge kind, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
     )]
     async fn graph_callees(
         &self,
@@ -275,7 +275,7 @@ impl GraphServer {
 
     /// Returns direct in/out neighbors of the node with the given FQN.
     #[tool(
-        description = "Returns immediate neighbors as flat TOON tables. Outgoing rows contain fqn and edge kind (`via`); incoming rows also contain node kind and line. Optional kind filter: 'contains', 'imports', 'implements', or 'calls'."
+        description = "Returns immediate incoming and outgoing neighbors of an exact FQN; use for one-hop navigation around a known symbol, lighter than graph_traverse. Optional kind filter: 'contains', 'imports', 'implements', or 'calls'. Flat TOON output has outgoing rows with fqn and edge kind as via; incoming rows also include node kind and line."
     )]
     async fn graph_neighbors(
         &self,
@@ -319,7 +319,7 @@ impl GraphServer {
 
     /// Runs BFS traversal from the given FQN.
     #[tool(
-        description = "BFS traversal from a start FQN. direction: 'out' (default), 'in', or 'both'. depth: 1-5 (default 2). Returns all reachable nodes and traversed edges."
+        description = "Traverses deeper dependency chains from an exact start FQN; use after locating a symbol, not for discovery from scratch. direction 'out' (default) follows dependencies, 'in' follows dependents, and 'both' follows the local neighborhood. depth is 1-5 (default 2). Returns TOON node rows with depth, fqn, kind, and line plus edge rows with from_fqn, kind, and to_fqn."
     )]
     async fn graph_traverse(
         &self,
@@ -360,7 +360,7 @@ impl GraphServer {
 
     /// Returns the top-N nodes by total edge degree.
     #[tool(
-        description = "Returns the top-N nodes by total edge degree (in + out). These are the architectural hotspots. High out_degree = depends on many things. High in_degree = depended on by many things."
+        description = "Returns the top nodes by total edge degree as flat TOON rows with fqn, kind, line, in_degree, and out_degree. Use early to orient in an unfamiliar project and find architectural hotspots. High out_degree means the node depends on many things; high in_degree means many things depend on it."
     )]
     async fn graph_hubs(
         &self,

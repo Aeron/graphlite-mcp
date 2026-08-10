@@ -4,7 +4,7 @@ use serde::Deserialize;
 /// Parameters for the graph_index tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IndexParams {
-    /// Project-relative path to re-index (file or directory).
+    /// Project-relative source file or directory to re-index.
     /// When omitted, the entire project is scanned.
     pub path: Option<String>,
 }
@@ -12,47 +12,58 @@ pub struct IndexParams {
 /// Parameters for the graph_find tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindParams {
-    /// Name prefix to search for (case-sensitive).
+    /// Case-sensitive prefix of an unqualified symbol name, not an FQN or
+    /// full-text query.
+    #[schemars(length(min = 1))]
     pub name: String,
-    /// Filter by language: "rust", "go", or "python".
+    /// Exact source-language filter: "rust", "go", or "python".
     pub language: Option<String>,
-    /// Filter by node kind: "fn", "method", "struct", "enum", "class", etc.
+    /// Exact node-kind filter: "file", "fn", "method", "struct", "enum",
+    /// "trait", "interface", "class", "mod", "const", "var", "type", or
+    /// "unknown". File nodes are excluded unless kind is "file".
     pub kind: Option<String>,
     /// Maximum number of results to return (default 20, max 100).
+    #[schemars(range(min = 1, max = 100))]
     pub limit: Option<i64>,
 }
 
 /// Parameters for the graph_file_symbols tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileSymbolsParams {
-    /// Project-relative path to the source file (e.g. "src/db/store.rs").
+    /// Exact project-relative source file path (e.g. "src/db/store.rs").
     pub file: String,
 }
 
 /// Parameters for FQN-based graph tools.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FqnParams {
-    /// Fully-qualified name of the target node (e.g. "src/db/store.rs::GraphStore::open").
+    /// Exact FQN returned by another graph tool. Format:
+    /// "{relative_file_path}::{container}::{name}" or
+    /// "{relative_file_path}::{name}" for a top-level symbol.
     pub fqn: String,
 }
 
 /// Parameters for the graph_neighbors tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NeighborsParams {
-    /// Fully-qualified name of the node.
+    /// Exact FQN returned by another graph tool.
     pub fqn: String,
-    /// Restrict to edges of this kind: "contains", "imports", "implements", or "calls".
+    /// Exact edge-kind filter: "contains" (parent scope to child), "imports"
+    /// (file to module or path), "implements" (type to trait or interface), or
+    /// "calls" (caller to callee).
     pub kind: Option<String>,
 }
 
 /// Parameters for the graph_traverse tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TraverseParams {
-    /// Fully-qualified name of the start node.
+    /// Exact FQN returned by another graph tool.
     pub fqn: String,
-    /// Edge direction: "out" (default), "in", or "both".
+    /// Edge direction: "out" (default) follows dependencies, "in" follows
+    /// dependents, and "both" follows the local neighborhood.
     pub direction: Option<String>,
     /// Maximum BFS depth (default 2, max 5).
+    #[schemars(range(min = 1, max = 5))]
     pub depth: Option<i64>,
 }
 
@@ -60,6 +71,7 @@ pub struct TraverseParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct HubsParams {
     /// Number of top hub nodes to return (default 10, max 50).
+    #[schemars(range(min = 1, max = 50))]
     pub top_n: Option<i64>,
 }
 
