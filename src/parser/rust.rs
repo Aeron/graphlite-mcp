@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::{field_text, file_stem, node_text};
+use super::{field_text, file_stem, node_text, node_text_with_leading_comments};
 use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Rust source file and extracts code symbols and structural edges.
@@ -105,7 +105,7 @@ fn handle_named_item(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(node, src).to_owned(),
+        content: node_text_with_leading_comments(node, &[node], src),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -135,7 +135,7 @@ fn handle_mod(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(node, src).to_owned(),
+        content: node_text_with_leading_comments(node, &[node], src),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -192,7 +192,7 @@ fn handle_impl(
                 fqn: fqn.clone(),
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
-                content: node_text(child, src).to_owned(),
+                content: node_text_with_leading_comments(child, &[child], src),
                 confidence: Confidence::Extracted,
             });
             // Containment points to the type node, not the trait-qualified prefix
@@ -449,6 +449,40 @@ mod tests {
         let r = parse_rust("\nfn bar() {}", "src/lib.rs");
         let node = r.nodes.iter().find(|n| n.name == "bar").unwrap();
         assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn leading_comments_extend_function_content() {
+        let src = "// Handles retries\n/// Runs one task\nfn run() {}";
+        let r = parse_rust(src, "src/lib.rs");
+        let node = r.nodes.iter().find(|n| n.name == "run").unwrap();
+        assert_eq!(node.content, src);
+        assert_eq!(node.line, 3);
+    }
+
+    #[test]
+    fn blank_line_excludes_unrelated_comment() {
+        let src = "// License header\n\n/// Runs one task\nfn run() {}";
+        let r = parse_rust(src, "src/lib.rs");
+        let node = r.nodes.iter().find(|n| n.name == "run").unwrap();
+        assert_eq!(node.content, "/// Runs one task\nfn run() {}");
+    }
+
+    #[test]
+    fn leading_comment_context_is_bounded() {
+        let src = format!("// {}\nfn run() {{}}", "x".repeat(600));
+        let r = parse_rust(&src, "src/lib.rs");
+        let node = r.nodes.iter().find(|n| n.name == "run").unwrap();
+        assert_eq!(node.content.find("\nfn run() {}"), Some(500));
+    }
+
+    #[test]
+    fn impl_method_content_includes_leading_comments() {
+        let src = "struct Task;\nimpl Task {\n    /// Runs one task\n    fn run(&self) {}\n}";
+        let r = parse_rust(src, "src/lib.rs");
+        let node = r.nodes.iter().find(|n| n.name == "run").unwrap();
+        assert!(node.content.starts_with("/// Runs one task\nfn run"));
+        assert_eq!(node.line, 4);
     }
 
     #[test]

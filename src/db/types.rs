@@ -112,7 +112,7 @@ pub struct ParsedNode {
     pub line: u32,
     /// 0-based column offset.
     pub col: u32,
-    /// Exact AST node source used for semantic embedding.
+    /// Symbol source plus contiguous leading comments for semantic embedding.
     pub content: String,
     /// Extraction confidence.
     pub confidence: Confidence,

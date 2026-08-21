@@ -399,6 +399,14 @@ mod tests {
     }
 
     #[test]
+    fn function_content_includes_docstring() {
+        let src = "def hello():\n    \"\"\"Greets one user.\"\"\"\n    pass";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "hello").unwrap();
+        assert_eq!(node.content, src);
+    }
+
+    #[test]
     fn column_offset_recorded() {
         let src = "class C:\n    def m(self):\n        pass";
         let r = parse_python(src, "src/foo.py");

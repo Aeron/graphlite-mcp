@@ -63,6 +63,8 @@ const MIGRATIONS: &[&[&str]] = &[
         )",
         "update files set mtime = -1",
     ],
+    // v2 -> v3: comment-enriched semantic chunks
+    &["update files set mtime = -1"],
 ];
 
 /// Applies pending migrations and model metadata in one immediate transaction.
@@ -182,6 +184,30 @@ mod tests {
         run(&conn, "test-model", 2).await.unwrap();
         run(&conn, "test-model", 2).await.unwrap();
         assert_eq!(user_version(&conn).await.unwrap(), MIGRATIONS.len());
+    }
+
+    #[tokio::test]
+    async fn comment_context_migration_invalidates_indexed_mtimes() {
+        let conn = mem_conn().await;
+        run(&conn, "test-model", 2).await.unwrap();
+        conn.execute(
+            "insert into files (path, language, mtime, indexed_at) values ('src/lib.rs', 'rust', 123, 123)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute("pragma user_version = 2", ()).await.unwrap();
+
+        run(&conn, "test-model", 2).await.unwrap();
+
+        let mut rows = conn
+            .query("select mtime from files where path = 'src/lib.rs'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            -1
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::{field_text, file_stem, node_text};
+use super::{field_text, file_stem, node_text, node_text_with_leading_comments};
 use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Go source file and extracts code symbols and structural edges.
@@ -74,7 +74,7 @@ fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRes
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(node, src).to_owned(),
+        content: node_text_with_leading_comments(node, &[node], src),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -105,7 +105,7 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(node, src).to_owned(),
+        content: node_text_with_leading_comments(node, &[node], src),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -145,7 +145,7 @@ fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRe
             fqn: fqn.clone(),
             line: pos.row as u32 + 1,
             col: pos.column as u32,
-            content: node_text(spec, src).to_owned(),
+            content: node_text_with_leading_comments(spec, &[spec, node], src),
             confidence: Confidence::Extracted,
         });
         result.edges.push(ParsedEdge {
@@ -186,7 +186,7 @@ fn handle_value_decl(
                 fqn: fqn.clone(),
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
-                content: node_text(spec, src).to_owned(),
+                content: node_text_with_leading_comments(spec, &[spec, node], src),
                 confidence: Confidence::Extracted,
             });
             result.edges.push(ParsedEdge {
@@ -376,6 +376,38 @@ mod tests {
         assert_eq!(node.kind, NodeKind::Fn);
         assert_eq!(node.fqn, "cmd/main.go::Run");
         assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn function_content_includes_leading_comments() {
+        let src = "package main\n// Run executes one task.\nfunc Run() {}";
+        let r = parse_go(src, "cmd/main.go");
+        let node = find_node(&r, "Run").unwrap();
+        assert_eq!(node.content, "// Run executes one task.\nfunc Run() {}");
+        assert_eq!(node.line, 3);
+    }
+
+    #[test]
+    fn grouped_type_content_includes_specific_and_declaration_comments() {
+        let src = "package main\n// Types used by workers.\ntype (\n\t// Reader reads tasks.\n\tReader interface { Read() error }\n)";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "Reader").unwrap();
+        assert_eq!(
+            node.content,
+            "// Reader reads tasks.\n// Types used by workers.\nReader interface { Read() error }"
+        );
+        assert_eq!(node.line, 5);
+    }
+
+    #[test]
+    fn grouped_const_content_includes_leading_comment() {
+        let src = "package main\nconst (\n\t// RetryLimit bounds retries.\n\tRetryLimit = 3\n)";
+        let r = parse_go(src, "pkg/foo.go");
+        let node = find_node(&r, "RetryLimit").unwrap();
+        assert_eq!(
+            node.content,
+            "// RetryLimit bounds retries.\nRetryLimit = 3"
+        );
     }
 
     #[test]

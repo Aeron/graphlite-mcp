@@ -8,6 +8,8 @@ use tree_sitter::Node;
 
 use crate::db::{Language, ParseResult};
 
+const MAX_LEADING_COMMENT_CHARS: usize = 500;
+
 pub use go::parse_go;
 pub use python::parse_python;
 pub use rust::parse_rust;
@@ -39,6 +41,46 @@ pub(super) fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> String {
 /// Returns the UTF-8 text slice for a node.
 pub(super) fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
+}
+
+/// Prepends contiguous leading comments to symbol source for semantic embedding.
+pub(super) fn node_text_with_leading_comments(
+    node: Node<'_>,
+    comment_anchors: &[Node<'_>],
+    src: &[u8],
+) -> String {
+    let mut comments = Vec::new();
+
+    // Collecting adjacent comment nodes while stopping at blank lines or code
+    for anchor in comment_anchors {
+        let mut anchor_comments = Vec::new();
+        let mut next_start_row = anchor.start_position().row;
+        let mut previous = anchor.prev_named_sibling();
+        while let Some(sibling) = previous {
+            if !matches!(sibling.kind(), "comment" | "line_comment" | "block_comment")
+                || next_start_row.saturating_sub(sibling.end_position().row) > 1
+            {
+                break;
+            }
+            anchor_comments.push(node_text(sibling, src).trim_end_matches(['\r', '\n']));
+            next_start_row = sibling.start_position().row;
+            previous = sibling.prev_named_sibling();
+        }
+        anchor_comments.reverse();
+        comments.extend(anchor_comments);
+    }
+
+    if comments.is_empty() {
+        return node_text(node, src).to_owned();
+    }
+
+    // Keeping opening prose because documentation summaries usually lead
+    let leading: String = comments
+        .join("\n")
+        .chars()
+        .take(MAX_LEADING_COMMENT_CHARS)
+        .collect();
+    format!("{leading}\n{}", node_text(node, src))
 }
 
 /// Returns the file stem (base name without extension) from a relative path.
