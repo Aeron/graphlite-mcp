@@ -19,7 +19,7 @@ rmcp = { version = "1.6.0", features = ["server", "transport-io", "macros", "sch
 libsql = { version = "0.9", default-features = false, features = ["core"] }
 
 # Embeddings: local ONNX inference
-fastembed = "5.13.4"
+fastembed = "6.0.0"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

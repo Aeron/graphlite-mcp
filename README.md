@@ -71,7 +71,7 @@ Direct tool names match the MCP tools without the `graph_` prefix. Global config
 |---|---|---|---|
 | `--project-path` | `GRAPHLITE_PROJECT_PATH` | first MCP workspace root, or CWD | Project root to index |
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
-| `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; BGE Small, Base, and Large remain available |
+| `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; BGE Small, Base, Large, and multilingual M3 remain available |
 | `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
 | `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
 | `--prune-on-start` | `GRAPHLITE_PRUNE_ON_START` | `false` | Remove indexed files now covered by ignore rules on server start |
@@ -80,6 +80,10 @@ Direct tool names match the MCP tools without the `graph_` prefix. Global config
 | `--allow-home` | `GRAPHLITE_ALLOW_HOME` | `false` | Allow home directory as project path |
 | `--log-file` | `GRAPHLITE_LOG_FILE` | - | Write logs to file instead of stderr |
 | `--log-level` | `GRAPHLITE_LOG_LEVEL` | `info` | Minimum log level |
+
+`bge-m3` provides 1024-dimensional embeddings, 100+ language support, and an
+8192-token context. Its roughly 2.3 GB download and higher runtime cost make it
+an opt-in alternative to the default code-specific Jina model.
 
 ## Tools
 

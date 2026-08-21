@@ -33,7 +33,7 @@ Code symbol = semantic chunk. Embedded text: language + kind + FQN + first 2,000
 
 No language/kind filter: `libsql_vector_idx` DiskANN, unfiltered ANN retrieval. Language or kind filter present: exact cosine scan.
 
-Default model: code-specific `jina-embeddings-v2-base-code` (768 dimensions). BGE Small, Base, and Large remain available. Model downloads once on first embedding use into OS cache / `graphlite-mcp`; cache configurable by `--embedding-cache-dir` or `GRAPHLITE_EMBEDDING_CACHE_DIR`. Model selection: `--embedding-model` or `GRAPHLITE_EMBEDDING_MODEL`. Existing DB requires original model or rebuild; databases using the previous BGE Small default must select it explicitly. Source and queries stay local. No API key.
+Default model: code-specific `jina-embeddings-v2-base-code` (768 dimensions). BGE Small, Base, Large, and multilingual M3 remain available. M3 uses 1024 dimensions and an 8192-token context, but downloads roughly 2.3 GB. Model downloads once on first embedding use into OS cache / `graphlite-mcp`; cache configurable by `--embedding-cache-dir` or `GRAPHLITE_EMBEDDING_CACHE_DIR`. Model selection: `--embedding-model` or `GRAPHLITE_EMBEDDING_MODEL`. Existing DB requires original model or rebuild; databases using the previous BGE Small default must select it explicitly. Source and queries stay local. No API key.
 
 CLI: `graphlite-mcp tool semantic-search 'intent query' [--language ...] [--kind ...] [--limit ...]`.
 
