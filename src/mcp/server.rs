@@ -20,24 +20,12 @@ use super::params::{
 };
 use crate::{
     config::Config,
-    db::{Confidence, EdgeKind, GraphStore, Language, NodeKind, TraverseDir, types::Node},
+    db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
     indexer::{self, watcher::FileWatcher},
+    output::{callees_json, callers_json, hubs_json, neighbors_json, nodes_json, traverse_json},
 };
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
-
-fn tool_node(node: &Node) -> serde_json::Value {
-    serde_json::json!({
-        "fqn": node.fqn,
-        "kind": node.kind,
-        "line": node.line,
-    })
-}
-
-fn with_confidence(mut value: serde_json::Value, confidence: Confidence) -> serde_json::Value {
-    value["confidence"] = serde_json::json!(confidence);
-    value
-}
 
 pub struct GraphServer {
     /// Resolved absolute path to the project root directory.
@@ -193,8 +181,7 @@ impl GraphServer {
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
-        let body: Vec<_> = nodes.iter().map(tool_node).collect();
-        tool_ok(serde_json::json!(body))
+        tool_ok(nodes_json(&nodes))
     }
 
     /// Returns all symbols in a source file, ordered by line.
@@ -210,8 +197,7 @@ impl GraphServer {
             .file_symbols(&p.file)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
-        let body: Vec<_> = nodes.iter().map(tool_node).collect();
-        tool_ok(serde_json::json!(body))
+        tool_ok(nodes_json(&nodes))
     }
 
     /// Returns nodes that have an edge pointing to the given FQN.
@@ -227,21 +213,7 @@ impl GraphServer {
             .callers(&p.fqn)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
-        let body: Vec<_> = callers
-            .iter()
-            .map(|edge| {
-                with_confidence(
-                    serde_json::json!({
-                        "fqn": edge.from_node.fqn,
-                        "kind": edge.from_node.kind,
-                        "line": edge.from_node.line,
-                        "via": edge.kind,
-                    }),
-                    edge.confidence,
-                )
-            })
-            .collect();
-        tool_ok(serde_json::json!(body))
+        tool_ok(callers_json(&callers))
     }
 
     /// Returns all outgoing edges from the given FQN.
@@ -257,16 +229,7 @@ impl GraphServer {
             .callees(&p.fqn)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
-        let body: Vec<_> = callees
-            .iter()
-            .map(|(fqn, kind, confidence)| {
-                with_confidence(
-                    serde_json::json!({ "to_fqn": fqn, "kind": kind }),
-                    *confidence,
-                )
-            })
-            .collect();
-        tool_ok(serde_json::json!(body))
+        tool_ok(callees_json(&callees))
     }
 
     /// Returns direct in/out neighbors of the node with the given FQN.
@@ -289,28 +252,7 @@ impl GraphServer {
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
-        let outgoing: Vec<_> = neighbors
-            .outgoing
-            .iter()
-            .map(|(fqn, kind)| serde_json::json!({ "fqn": fqn, "via": kind }))
-            .collect();
-        let incoming: Vec<_> = neighbors
-            .incoming
-            .iter()
-            .map(|(node, kind)| {
-                serde_json::json!({
-                    "fqn": node.fqn,
-                    "kind": node.kind,
-                    "line": node.line,
-                    "via": kind,
-                })
-            })
-            .collect();
-
-        tool_ok(serde_json::json!({
-            "outgoing": outgoing,
-            "incoming": incoming,
-        }))
+        tool_ok(neighbors_json(&neighbors))
     }
 
     /// Runs BFS traversal from the given FQN.
@@ -333,25 +275,7 @@ impl GraphServer {
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
-        let nodes: Vec<_> = result
-            .nodes
-            .iter()
-            .map(|item| {
-                let mut node = tool_node(&item.node);
-                node["depth"] = serde_json::json!(item.depth);
-                node
-            })
-            .collect();
-        let edges: Vec<_> = result
-            .edges
-            .iter()
-            .map(|(from, to, kind)| {
-                serde_json::json!({ "from_fqn": from, "to_fqn": to, "kind": kind })
-            })
-            .collect();
-        let body = serde_json::json!({ "nodes": nodes, "edges": edges });
-
-        tool_ok(body)
+        tool_ok(traverse_json(&result))
     }
 
     /// Returns the top-N nodes by total edge degree.
@@ -368,16 +292,7 @@ impl GraphServer {
             .hubs(top_n)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
-        let body: Vec<_> = hubs
-            .iter()
-            .map(|hub| {
-                let mut node = tool_node(&hub.node);
-                node["out_degree"] = serde_json::json!(hub.out_degree);
-                node["in_degree"] = serde_json::json!(hub.in_degree);
-                node
-            })
-            .collect();
-        tool_ok(serde_json::json!(body))
+        tool_ok(hubs_json(&hubs))
     }
 }
 
@@ -525,6 +440,11 @@ fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
 mod output_tests {
     use super::*;
 
+    use crate::{
+        db::{Confidence, types::Node},
+        output::{node_json, with_confidence},
+    };
+
     fn node() -> Node {
         Node {
             id: 42,
@@ -541,9 +461,9 @@ mod output_tests {
     }
 
     #[test]
-    fn tool_node_keeps_only_navigation_fields() {
+    fn node_json_keeps_only_navigation_fields() {
         assert_eq!(
-            tool_node(&node()),
+            node_json(&node()),
             serde_json::json!({
                 "fqn": "src/main.rs::Server::run",
                 "kind": "method",

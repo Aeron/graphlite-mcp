@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use clap::Parser;
+use clap::Args;
 use sha2::{Digest, Sha256};
 use strum::Display;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -14,16 +14,15 @@ use tracing_subscriber::{EnvFilter, fmt};
 use crate::errors::ResolveError;
 
 /// Local-only MCP server for code graph indexing and traversal.
-#[derive(Parser)]
-#[command(name = "graphlite-mcp", version)]
+#[derive(Args)]
 pub struct Config {
     /// Project root directory to index. Defaults to the first workspace root
     /// reported by the MCP client, or the current working directory.
-    #[arg(long = "project-path", env = "GRAPHLITE_PROJECT_PATH")]
+    #[arg(long = "project-path", env = "GRAPHLITE_PROJECT_PATH", global = true)]
     project_path: Option<String>,
 
     /// Directory for per-project DB files. Defaults to the XDG data home.
-    #[arg(long = "db-dir", env = "GRAPHLITE_DB_DIR")]
+    #[arg(long = "db-dir", env = "GRAPHLITE_DB_DIR", global = true)]
     db_dir: Option<PathBuf>,
 
     /// Allows the filesystem root ("/") as the project path.
@@ -31,7 +30,8 @@ pub struct Config {
         long = "allow-root",
         env = "GRAPHLITE_ALLOW_ROOT",
         default_value_t = false,
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
     )]
     allow_root: bool,
 
@@ -40,7 +40,8 @@ pub struct Config {
         long = "allow-home",
         env = "GRAPHLITE_ALLOW_HOME",
         default_value_t = false,
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
     )]
     allow_home: bool,
 
@@ -50,7 +51,8 @@ pub struct Config {
         long = "scan-on-start",
         env = "GRAPHLITE_SCAN_ON_START",
         default_value_t = true,
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
     )]
     pub scan_on_start: bool,
 
@@ -60,7 +62,8 @@ pub struct Config {
         long = "watch",
         env = "GRAPHLITE_WATCH",
         default_value_t = true,
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
     )]
     pub watch: bool,
 
@@ -71,19 +74,21 @@ pub struct Config {
         long = "prune-on-start",
         env = "GRAPHLITE_PRUNE_ON_START",
         default_value_t = false,
-        value_parser = clap::builder::BoolishValueParser::new()
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
     )]
     pub prune_on_start: bool,
 
     /// Write logs to this file instead of stderr.
-    #[arg(long = "log-file", env = "GRAPHLITE_LOG_FILE")]
+    #[arg(long = "log-file", env = "GRAPHLITE_LOG_FILE", global = true)]
     pub log_file: Option<PathBuf>,
 
     /// Minimum log level when `RUST_LOG` is not set.
     #[arg(
         long = "log-level",
         env = "GRAPHLITE_LOG_LEVEL",
-        default_value_t = LogLevel::Info
+        default_value_t = LogLevel::Info,
+        global = true
     )]
     log_level: LogLevel,
 }
@@ -154,11 +159,16 @@ impl Config {
         Ok(path)
     }
 
-    /// Initialises the global tracing subscriber.
+    /// Initialises the global tracing subscriber when a log destination is available.
     ///
-    /// Writes to the file when set, falling back to stderr. Respects `RUST_LOG` when
-    /// set; otherwise uses `--log-level` (default: info). Must be called once at startup.
-    pub fn init_logging(&self) -> Result<()> {
+    /// Writes to the configured file for every command. Otherwise writes to stderr only
+    /// when `log_to_stderr` is true. Respects `RUST_LOG` when set; otherwise uses
+    /// `--log-level` (default: info). Must be called once at startup.
+    pub fn init_logging(&self, log_to_stderr: bool) -> Result<()> {
+        if self.log_file.is_none() && !log_to_stderr {
+            return Ok(());
+        }
+
         let filter = EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(self.log_level.to_string()));
 

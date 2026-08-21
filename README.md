@@ -1,6 +1,6 @@
 # GraphLite MCP
 
-A local-only MCP server that gives AI agents structural understanding of a codebase via an AST-derived code graph, backed by **libsql** (SQLite) and **tree-sitter**.
+A local-only MCP server and CLI that gives AI agents structural understanding of a codebase via an AST-derived code graph, backed by **libsql** (SQLite) and **tree-sitter**.
 
 Companion to [memlite-mcp](https://github.com/Aeron/memlite-mcp). Where memlite stores agent memories, graphlite indexes the project's source code. They cross-link via memlite's `refs` field: memory entries can point to FQNs that graphlite resolves to real graph nodes.
 
@@ -26,7 +26,8 @@ Agents can:
 - **Incremental indexing**: re-indexes only files whose mtime changed
 - **File watching**: automatically re-indexes changed files (opt-out with `--no-watch`)
 - **Scan on start**: indexes the project on server startup (opt-out with `--no-scan-on-start`)
-- **On-demand indexing**: `graph_index` tool triggers a scan at any time
+- **On-demand indexing**: `graph_index` or `tool index` triggers a scan at any time
+- **Direct CLI access**: runs every graph tool without an MCP client
 - **Call-graph resolution**: after every scan and file-watcher batch, infers `calls` edges across same-language files using name-uniqueness resolution (no LSP required)
 - **Graph traversal**: BFS, callers, callees, neighbors, hub detection
 - **Compact graph output**: structured tool results use TOON objects and tables
@@ -37,6 +38,27 @@ Agents can:
 ```sh
 cargo build --release
 ```
+
+## CLI
+
+Run the MCP server over stdio:
+
+```sh
+graphlite-mcp serve
+```
+
+MCP client configurations must include `serve` in the command arguments.
+
+Run graph tools directly against the project database:
+
+```sh
+graphlite-mcp tool index
+graphlite-mcp tool find GraphStore --kind struct
+graphlite-mcp tool callers 'src/db/store.rs::GraphStore::open'
+graphlite-mcp tool stats --format json
+```
+
+Direct tool names match the MCP tools without the `graph_` prefix. Global configuration flags can appear before or after nested subcommands. Direct commands resolve `--project-path`, then `GRAPHLITE_PROJECT_PATH`, then the current working directory.
 
 ## Configuration
 
