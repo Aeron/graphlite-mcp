@@ -43,6 +43,55 @@ Agents can:
 cargo build --release
 ```
 
+## Benchmarks
+
+Compare the default production embedding model:
+
+```sh
+cargo bench --bench embedding_models -- --noplot
+```
+
+Compare selected production models:
+
+```sh
+EMBEDDING_BENCH_MODELS=bge-small-en-v1.5,bge-base-en-v1.5 cargo bench --bench embedding_models -- --noplot
+```
+
+Compare every supported production model:
+
+```sh
+EMBEDDING_BENCH_MODELS=all cargo bench --bench embedding_models -- --noplot
+```
+
+The default runs only `jina-embeddings-v2-base-code`. Running all models is
+opt-in because BGE Large and BGE M3 require large downloads, substantial disk
+space, and longer inference time. `EMBEDDING_BENCH_CACHE_DIR` overrides the
+model cache; otherwise the benchmark uses the same OS cache directory as
+GraphLite.
+
+The first run for a model may download its files. The reported cached init
+duration measures initialization through the cache path, but it includes
+download time when files are missing. Initial corpus and query durations show
+the quality setup cost. Criterion then measures steady-state single-query
+embedding and batch-32 short formatted code chunk embedding. Criterion may
+exceed its target measurement time to collect the minimum ten samples for a
+slow model.
+
+Quality output reports `recall_at_1` and `recall_at_3` as the mean fraction of
+labeled relevant symbols retrieved in the first one or three results. `mrr` is
+mean reciprocal rank of the first relevant symbol. Mean
+relevant-vs-best-negative cosine margin measures separation between the best
+labeled relevant result and the strongest non-relevant result; larger is
+better. Quality suites cover semantic code intent, prose intent without
+identifier overlap, and multilingual or cross-lingual intent. Metrics compare
+models and do not enforce pass thresholds.
+
+Storage output covers raw float vector payload only. It excludes SQLite and
+vector-index overhead, model files, tokenizer and ONNX session memory, and peak
+indexing memory. The deterministic synthetic corpus isolates embedding
+behavior; validate promising models on representative repositories before
+changing the production default.
+
 ## CLI
 
 Run the MCP server over stdio:
