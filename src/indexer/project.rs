@@ -7,6 +7,7 @@ use tokio::task::JoinSet;
 use super::ignore::{IgnoreMatcher, has_dot_dir_component};
 use crate::{
     db::{GraphStore, Language},
+    embedding::EmbeddingService,
     parser,
 };
 
@@ -206,6 +207,28 @@ pub async fn prune_ignored(root: &Path, store: &Arc<GraphStore>) -> Result<usize
     }
     tracing::info!(removed, "pruned indexed files matching ignore rules");
     Ok(removed)
+}
+
+/// Stores embeddings for indexed symbols without vectors.
+pub async fn refresh_embeddings(
+    store: &Arc<GraphStore>,
+    embedding: &EmbeddingService,
+) -> Result<usize> {
+    const BATCH_SIZE: usize = 128;
+
+    let pending = store.pending_embedding_inputs().await?;
+    let mut stored = 0usize;
+    for batch in pending.chunks(BATCH_SIZE) {
+        let ids: Vec<i64> = batch.iter().map(|(node_id, _)| *node_id).collect();
+        let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
+        let (_, vectors) = embedding.embed_batch_owned(texts).await?;
+        stored += vectors.len();
+        store
+            .insert_embeddings(ids.into_iter().zip(vectors).collect())
+            .await?;
+    }
+    tracing::info!(stored, "semantic embedding refresh complete");
+    Ok(stored)
 }
 
 /// Resolves call-graph edges across all indexed files.
@@ -427,7 +450,11 @@ mod tests {
         std::fs::write(generated_dir.join("generated.rs"), "fn generated() {}\n").unwrap();
         std::fs::write(nested_generated_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
 
-        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
         scan_project(&project, &project, &store).await.unwrap();
 
         let files: HashSet<_> = store
@@ -456,7 +483,11 @@ mod tests {
         std::fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(src_dir.join("ignored.rs"), "fn ignored() {}\n").unwrap();
 
-        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
         scan_project(&src_dir, &project, &store).await.unwrap();
 
         let files: HashSet<_> = store
@@ -479,7 +510,11 @@ mod tests {
         let main_path = src_dir.join("main.rs");
         std::fs::write(&main_path, "fn main() {}\n").unwrap();
 
-        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
         scan_project(&project, &project, &store).await.unwrap();
         std::fs::remove_file(main_path).unwrap();
         scan_project(&project, &project, &store).await.unwrap();
@@ -490,7 +525,11 @@ mod tests {
     #[tokio::test]
     async fn prune_ignored_removes_only_ignored_paths() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(GraphStore::open(&dir.path().join("t.db")).await.unwrap());
+        let store = Arc::new(
+            GraphStore::open(&dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
         let empty = || ParseResult {
             nodes: vec![],
             edges: vec![],

@@ -47,55 +47,106 @@ const MIGRATIONS: &[&[&str]] = &[
         // Supporting reverse lookups (who imports/calls this FQN?)
         "create index if not exists edges_to_idx on edges(to_fqn)",
     ],
+    // v1 -> v2: semantic code chunks and vector retrieval
+    &[
+        "alter table nodes add column content text not null default ''",
+        "create table node_embeddings (
+            node_id   integer primary key references nodes(id) on delete cascade,
+            embedding f32_blob({embedding_dimensions}) not null
+        )",
+        "create index node_embeddings_embedding_idx on node_embeddings (
+            libsql_vector_idx(embedding, 'metric=cosine')
+        )",
+        "create table meta (
+            key   text primary key,
+            value text not null
+        )",
+        "update files set mtime = -1",
+    ],
 ];
 
-/// Applies all pending migrations, each wrapped in an explicit transaction.
-///
-/// Wrapping each step atomically means a crash between statements leaves the
-/// database at the previous version; on restart the same step is retried
-/// cleanly from a known-good state rather than encountering half-applied DDL.
-pub async fn run(conn: &libsql::Connection) -> Result<()> {
-    let version = user_version(conn).await?;
+/// Applies pending migrations and model metadata in one immediate transaction.
+pub async fn run(
+    conn: &libsql::Connection,
+    model_name: &str,
+    embedding_dimensions: usize,
+) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await?;
+    let version = transaction_user_version(&tx).await?;
     let total = MIGRATIONS.len();
+    if version < total && embedding_dimensions == 0 {
+        return Err(anyhow!("embedding dimensions must be greater than zero"));
+    }
     if version > total {
         tracing::warn!(
             db_version = version,
             code_version = total,
             "database schema is newer than this binary; some fields may be unrecognised"
         );
-    }
-    for (i, stmts) in MIGRATIONS.iter().enumerate().skip(version) {
-        let tx = conn
-            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
-            .await?;
-        let result: Result<()> = async {
-            for stmt in *stmts {
-                tx.execute(stmt, ()).await?;
-            }
-            tx.execute(&format!("pragma user_version = {}", i + 1), ())
+    } else {
+        let embedding_dimensions = embedding_dimensions.to_string();
+        for (index, statements) in MIGRATIONS.iter().enumerate().skip(version) {
+            for statement in *statements {
+                tx.execute(
+                    &statement.replace("{embedding_dimensions}", &embedding_dimensions),
+                    (),
+                )
                 .await?;
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => tx.commit().await?,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
             }
-        };
+            tx.execute(&format!("pragma user_version = {}", index + 1), ())
+                .await?;
+        }
+    }
+    check_embedding_model(&tx, model_name).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn check_embedding_model(tx: &libsql::Transaction, model_name: &str) -> Result<()> {
+    tx.execute(
+        "insert or ignore into meta (key, value) values ('embedding_model', ?)",
+        libsql::params![model_name],
+    )
+    .await?;
+    let mut rows = tx
+        .query("select value from meta where key = 'embedding_model'", ())
+        .await?;
+    let stored: String = rows
+        .next()
+        .await?
+        .ok_or_else(|| anyhow!("embedding model metadata was not recorded"))?
+        .get(0)?;
+    if stored != model_name {
+        return Err(anyhow!(
+            "embedding model mismatch: DB was created with '{}' but '{}' was requested; use the original model or delete the database to start fresh",
+            stored,
+            model_name,
+        ));
     }
     Ok(())
 }
 
+#[cfg(test)]
 async fn user_version(conn: &libsql::Connection) -> Result<usize> {
     let mut rows = conn.query("pragma user_version", ()).await?;
     let row = rows
         .next()
         .await?
         .ok_or_else(|| anyhow!("pragma user_version returned no row"))?;
-    let v: i64 = row.get(0)?;
-    Ok(v as usize)
+    let version: i64 = row.get(0)?;
+    Ok(version as usize)
+}
+
+async fn transaction_user_version(tx: &libsql::Transaction) -> Result<usize> {
+    let mut rows = tx.query("pragma user_version", ()).await?;
+    let row = rows
+        .next()
+        .await?
+        .ok_or_else(|| anyhow!("pragma user_version returned no row"))?;
+    let version: i64 = row.get(0)?;
+    Ok(version as usize)
 }
 
 #[cfg(test)]
@@ -121,23 +172,45 @@ mod tests {
     #[tokio::test]
     async fn run_bumps_version_to_migration_count() {
         let conn = mem_conn().await;
-        run(&conn).await.unwrap();
+        run(&conn, "test-model", 2).await.unwrap();
         assert_eq!(user_version(&conn).await.unwrap(), MIGRATIONS.len());
     }
 
     #[tokio::test]
     async fn run_is_idempotent() {
         let conn = mem_conn().await;
-        run(&conn).await.unwrap();
-        run(&conn).await.unwrap();
+        run(&conn, "test-model", 2).await.unwrap();
+        run(&conn, "test-model", 2).await.unwrap();
         assert_eq!(user_version(&conn).await.unwrap(), MIGRATIONS.len());
     }
 
     #[tokio::test]
-    async fn run_creates_nodes_table() {
+    async fn run_creates_nodes_and_vector_index() {
         let conn = mem_conn().await;
-        run(&conn).await.unwrap();
-        let mut rows = conn.query("select count(*) from nodes", ()).await.unwrap();
-        assert!(rows.next().await.unwrap().is_some());
+        run(&conn, "test-model", 2).await.unwrap();
+        let mut rows = conn
+            .query("pragma table_info(node_embeddings)", ())
+            .await
+            .unwrap();
+        let mut embedding_type = None;
+        while let Some(row) = rows.next().await.unwrap() {
+            if row.get::<String>(1).unwrap() == "embedding" {
+                embedding_type = Some(row.get::<String>(2).unwrap());
+            }
+        }
+        assert_eq!(embedding_type.as_deref(), Some("f32_blob(2)"));
+
+        let mut rows = conn
+            .query(
+                "select count(*) from sqlite_master
+                 where type = 'index' and name = 'node_embeddings_embedding_idx'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            1
+        );
     }
 }

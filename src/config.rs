@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use sha2::{Digest, Sha256};
 use strum::Display;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -79,6 +79,23 @@ pub struct Config {
     )]
     pub prune_on_start: bool,
 
+    /// Local embedding model for code chunks.
+    #[arg(
+        long = "embedding-model",
+        env = "GRAPHLITE_EMBEDDING_MODEL",
+        default_value_t = EmbeddingModel::JinaCode,
+        global = true
+    )]
+    pub embedding_model: EmbeddingModel,
+
+    /// Directory for cached embedding model files.
+    #[arg(
+        long = "embedding-cache-dir",
+        env = "GRAPHLITE_EMBEDDING_CACHE_DIR",
+        global = true
+    )]
+    embedding_cache_dir: Option<PathBuf>,
+
     /// Write logs to this file instead of stderr.
     #[arg(long = "log-file", env = "GRAPHLITE_LOG_FILE", global = true)]
     pub log_file: Option<PathBuf>,
@@ -93,8 +110,8 @@ pub struct Config {
     log_level: LogLevel,
 }
 
-/// Minimum log verbosity level.
-#[derive(Debug, Clone, Copy, clap::ValueEnum, Display)]
+/// Selects minimum log verbosity.
+#[derive(Debug, Clone, Copy, ValueEnum, Display)]
 #[strum(serialize_all = "lowercase")]
 pub enum LogLevel {
     Trace,
@@ -104,7 +121,53 @@ pub enum LogLevel {
     Error,
 }
 
+/// Selects a supported local embedding model.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EmbeddingModel {
+    /// jinaai/jina-embeddings-v2-base-code (768 dims; default)
+    #[value(name = "jina-embeddings-v2-base-code")]
+    JinaCode,
+    /// BAAI/bge-small-en-v1.5 (384 dims, about 67 MB)
+    #[value(name = "bge-small-en-v1.5")]
+    Small,
+    /// BAAI/bge-base-en-v1.5 (768 dims, about 210 MB)
+    #[value(name = "bge-base-en-v1.5")]
+    Base,
+    /// BAAI/bge-large-en-v1.5 (1024 dims, about 620 MB)
+    #[value(name = "bge-large-en-v1.5")]
+    Large,
+}
+
+impl std::fmt::Display for EmbeddingModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_possible_value()
+            .expect("all variants covered")
+            .get_name()
+            .fmt(f)
+    }
+}
+
+impl From<EmbeddingModel> for fastembed::EmbeddingModel {
+    fn from(model: EmbeddingModel) -> Self {
+        match model {
+            EmbeddingModel::JinaCode => fastembed::EmbeddingModel::JinaEmbeddingsV2BaseCode,
+            EmbeddingModel::Small => fastembed::EmbeddingModel::BGESmallENV15,
+            EmbeddingModel::Base => fastembed::EmbeddingModel::BGEBaseENV15,
+            EmbeddingModel::Large => fastembed::EmbeddingModel::BGELargeENV15,
+        }
+    }
+}
+
 impl Config {
+    /// Returns the resolved embedding model cache directory.
+    pub fn embedding_cache_dir(&self) -> PathBuf {
+        match &self.embedding_cache_dir {
+            Some(path) => path.clone(),
+            None => dirs::cache_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("graphlite-mcp"),
+        }
+    }
     /// Returns the resolved DB directory.
     pub fn db_dir(&self) -> Cow<'_, Path> {
         match &self.db_dir {
@@ -222,6 +285,8 @@ mod tests {
             scan_on_start: true,
             watch: true,
             prune_on_start: false,
+            embedding_model: EmbeddingModel::JinaCode,
+            embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
         }
@@ -236,9 +301,18 @@ mod tests {
             scan_on_start: true,
             watch: true,
             prune_on_start: false,
+            embedding_model: EmbeddingModel::JinaCode,
+            embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
         }
+    }
+
+    #[test]
+    fn jina_code_model_has_768_dimensions() {
+        let model = fastembed::EmbeddingModel::from(EmbeddingModel::JinaCode);
+        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
+        assert_eq!(info.dim, 768);
     }
 
     #[test]

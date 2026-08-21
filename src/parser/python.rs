@@ -25,6 +25,7 @@ pub fn parse_python(source: &str, rel_path: &str) -> ParseResult {
         fqn: rel_path.to_owned(),
         line: 0,
         col: 0,
+        content: String::new(),
         confidence: Confidence::Extracted,
     });
 
@@ -88,6 +89,7 @@ fn handle_function(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
+        content: node_text(node, src).to_owned(),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -118,6 +120,7 @@ fn handle_class(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
+        content: node_text(node, src).to_owned(),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -153,6 +156,7 @@ fn handle_decorated(
 ) {
     // decorated_definition has field "definition" pointing to the inner fn/class
     if let Some(inner) = node.child_by_field_name("definition") {
+        let first_new_node = result.nodes.len();
         match inner.kind() {
             "function_definition" => {
                 // Using Method if inside a class container, Fn otherwise
@@ -172,6 +176,10 @@ fn handle_decorated(
                 handle_class(src, inner, file, container_fqn, result);
             }
             _ => {}
+        }
+        // Restoring decorators on the owning definition chunk
+        if let Some(definition) = result.nodes.get_mut(first_new_node) {
+            definition.content = node_text(node, src).to_owned();
         }
     }
 }
@@ -447,6 +455,7 @@ mod tests {
         let node = find_node(&r, "func").unwrap();
         assert_eq!(node.kind, NodeKind::Fn);
         assert_eq!(node.fqn, "src/foo.py::func");
+        assert!(node.content.starts_with("@decorator"));
     }
 
     #[test]
@@ -456,6 +465,7 @@ mod tests {
         let node = find_node(&r, "method").unwrap();
         assert_eq!(node.kind, NodeKind::Method);
         assert_eq!(node.fqn, "src/foo.py::Cls::method");
+        assert!(node.content.trim_start().starts_with("@staticmethod"));
     }
 
     #[test]
@@ -464,6 +474,7 @@ mod tests {
         let r = parse_python(src, "src/foo.py");
         let node = find_node(&r, "Point").unwrap();
         assert_eq!(node.kind, NodeKind::Class);
+        assert!(node.content.starts_with("@dataclass"));
     }
 
     use super::extract_call_sites;

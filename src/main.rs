@@ -4,6 +4,7 @@ use tracing::info;
 mod cli;
 mod config;
 mod db;
+mod embedding;
 mod errors;
 mod indexer;
 mod mcp;

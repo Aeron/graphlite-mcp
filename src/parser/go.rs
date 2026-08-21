@@ -25,6 +25,7 @@ pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
         fqn: rel_path.to_owned(),
         line: 0,
         col: 0,
+        content: String::new(),
         confidence: Confidence::Extracted,
     });
 
@@ -73,6 +74,7 @@ fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRes
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
+        content: node_text(node, src).to_owned(),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -103,6 +105,7 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
+        content: node_text(node, src).to_owned(),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -142,6 +145,7 @@ fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRe
             fqn: fqn.clone(),
             line: pos.row as u32 + 1,
             col: pos.column as u32,
+            content: node_text(spec, src).to_owned(),
             confidence: Confidence::Extracted,
         });
         result.edges.push(ParsedEdge {
@@ -182,6 +186,7 @@ fn handle_value_decl(
                 fqn: fqn.clone(),
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
+                content: node_text(spec, src).to_owned(),
                 confidence: Confidence::Extracted,
             });
             result.edges.push(ParsedEdge {

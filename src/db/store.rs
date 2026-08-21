@@ -4,14 +4,14 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use libsql::{Builder, Connection, Value};
 use tokio::sync::Mutex;
 
 use super::{
     helpers::{
-        get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_confidence,
-        parse_edge_kind, parse_node_row, unix_secs,
+        floats_to_blob, get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id,
+        parse_confidence, parse_edge_kind, parse_node_row, unix_secs,
     },
     migrations,
     types::{
@@ -24,6 +24,8 @@ use super::{
 // connection this store opens (including two separate graphlite-mcp
 // processes pointed at the same project database).
 const BUSY_TIMEOUT_SECS: u64 = 30;
+const VECTOR_INDEX_NAME: &str = "node_embeddings_embedding_idx";
+const MAX_EMBEDDING_CHARS: usize = 2_000;
 
 pub struct GraphStore {
     read_conn: Connection,
@@ -32,7 +34,7 @@ pub struct GraphStore {
 
 impl GraphStore {
     /// Opens (or creates) the graph database at `path`, applying all pending migrations.
-    pub async fn open(path: &Path) -> Result<Self> {
+    pub async fn open(path: &Path, model_name: &str, embedding_dimensions: usize) -> Result<Self> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -47,7 +49,7 @@ impl GraphStore {
         write_conn
             .execute("pragma synchronous = normal", ())
             .await?;
-        migrations::run(&write_conn).await?;
+        migrations::run(&write_conn, model_name, embedding_dimensions).await?;
 
         let read_conn = db.connect()?;
         Self::configure_conn(&read_conn).await?;
@@ -142,8 +144,8 @@ impl GraphStore {
             }
             let mut rows = tx
                 .query(
-                    "insert into nodes (kind, name, fqn, file, line, col, language, confidence, indexed_at)
-                     values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    "insert into nodes (kind, name, fqn, file, line, col, language, confidence, indexed_at, content)
+                     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                      returning id",
                     libsql::params_from_iter(vec![
                         Value::Text(node.kind.to_string()),
@@ -155,6 +157,7 @@ impl GraphStore {
                         Value::Text(language.to_string()),
                         Value::Text(node.confidence.to_string()),
                         Value::Integer(now),
+                        Value::Text(node.content.clone()),
                     ]),
                 )
                 .await?;
@@ -314,6 +317,134 @@ impl GraphStore {
             out.push(parse_node_row(&row)?);
         }
         Ok(out)
+    }
+
+    /// Returns embedding inputs for symbols without stored vectors.
+    pub async fn pending_embedding_inputs(&self) -> Result<Vec<(i64, String)>> {
+        let mut rows = self
+            .read_conn
+            .query(
+                "select n.id, n.language, n.kind, n.fqn, n.content
+                 from nodes n
+                 left join node_embeddings e on e.node_id = n.id
+                 where n.kind != 'file' and n.content != '' and e.node_id is null
+                 order by n.id",
+                (),
+            )
+            .await?;
+        let mut inputs = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let node_id: i64 = row.get(0)?;
+            let language: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let fqn: String = row.get(3)?;
+            let content: String = row.get(4)?;
+            let content: String = content.chars().take(MAX_EMBEDDING_CHARS).collect();
+            inputs.push((node_id, format!("{language} {kind} {fqn}\n{content}")));
+        }
+        Ok(inputs)
+    }
+
+    /// Stores vectors for indexed symbol nodes.
+    pub async fn insert_embeddings(&self, embeddings: Vec<(i64, Vec<f32>)>) -> Result<()> {
+        if embeddings.is_empty() {
+            return Ok(());
+        }
+        let conn = self.write_conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        for (node_id, embedding) in embeddings {
+            tx.execute(
+                "insert or replace into node_embeddings (node_id, embedding)
+                 select ?, ? where exists (select 1 from nodes where id = ?)",
+                libsql::params_from_iter([
+                    Value::Integer(node_id),
+                    Value::Blob(floats_to_blob(&embedding)),
+                    Value::Integer(node_id),
+                ]),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Finds code symbols ordered by semantic similarity.
+    pub async fn semantic_search(
+        &self,
+        query_embedding: &[f32],
+        language: Option<Language>,
+        kind: Option<NodeKind>,
+        limit: i64,
+    ) -> Result<Vec<(Node, f64)>> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        if count(&self.read_conn, "select count(*) from node_embeddings").await? == 0
+            && count(
+                &self.read_conn,
+                "select count(*) from nodes where kind != 'file'",
+            )
+            .await?
+                > 0
+        {
+            return Err(anyhow!(
+                "semantic index is empty; run graph_index or tool index to build embeddings"
+            ));
+        }
+
+        let embedding = floats_to_blob(query_embedding);
+        let (sql, params) = if language.is_none() && kind.is_none() {
+            (
+                format!(
+                    "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
+                            n.language, n.confidence, n.indexed_at,
+                            1.0 - vector_distance_cos(e.embedding, ?1) as score
+                     from vector_top_k('{VECTOR_INDEX_NAME}', ?1, ?2) v
+                     join node_embeddings e on e.rowid = v.id
+                     join nodes n on n.id = e.node_id
+                     order by score desc"
+                ),
+                vec![Value::Blob(embedding), Value::Integer(limit)],
+            )
+        } else {
+            let mut clauses = Vec::new();
+            let mut params = vec![Value::Blob(embedding)];
+            if let Some(language) = language {
+                clauses.push("n.language = ?");
+                params.push(Value::Text(language.to_string()));
+            }
+            if let Some(kind) = kind {
+                clauses.push("n.kind = ?");
+                params.push(Value::Text(kind.to_string()));
+            }
+            params.push(Value::Integer(limit));
+            (
+                format!(
+                    "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
+                            n.language, n.confidence, n.indexed_at,
+                            1.0 - vector_distance_cos(e.embedding, ?) as score
+                     from node_embeddings e
+                     join nodes n on n.id = e.node_id
+                     where {}
+                     order by score desc
+                     limit ?",
+                    clauses.join(" and ")
+                ),
+                params,
+            )
+        };
+
+        let mut rows = self
+            .read_conn
+            .query(&sql, libsql::params_from_iter(params))
+            .await?;
+        let mut results = Vec::new();
+        while let Some(row) = rows.next().await? {
+            results.push((parse_node_row(&row)?, row.get(10)?));
+        }
+        Ok(results)
     }
 
     /// Returns nodes that have an edge pointing to `fqn` (callers and importers).
@@ -700,7 +831,7 @@ async fn count(conn: &libsql::Connection, sql: &str) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::TempDir;
+    use tempfile::{NamedTempFile, TempDir};
 
     use super::GraphStore;
     use crate::db::{
@@ -709,8 +840,20 @@ mod tests {
 
     async fn new_store() -> (GraphStore, TempDir) {
         let dir = TempDir::new().unwrap();
-        let store = GraphStore::open(&dir.path().join("test.db")).await.unwrap();
+        let store = GraphStore::open(&dir.path().join("test.db"), "test-model", 2)
+            .await
+            .unwrap();
         (store, dir)
+    }
+
+    #[tokio::test]
+    async fn concurrent_open_is_migration_and_model_safe() {
+        let file = NamedTempFile::new().unwrap();
+        let first = GraphStore::open(file.path(), "test-model", 2);
+        let second = GraphStore::open(file.path(), "test-model", 2);
+        let (first, second) = tokio::join!(first, second);
+        first.unwrap();
+        second.unwrap();
     }
 
     fn sample_result() -> ParseResult {
@@ -722,6 +865,7 @@ mod tests {
                     fqn: "src/lib.rs".into(),
                     line: 0,
                     col: 0,
+                    content: String::new(),
                     confidence: Confidence::Extracted,
                 },
                 ParsedNode {
@@ -730,6 +874,7 @@ mod tests {
                     fqn: "src/lib.rs::Foo".into(),
                     line: 1,
                     col: 0,
+                    content: "struct Foo {}".into(),
                     confidence: Confidence::Extracted,
                 },
                 ParsedNode {
@@ -738,6 +883,7 @@ mod tests {
                     fqn: "src/lib.rs::Foo::new".into(),
                     line: 2,
                     col: 0,
+                    content: "fn new() -> Self { Self {} }".into(),
                     confidence: Confidence::Extracted,
                 },
             ],
@@ -785,6 +931,45 @@ mod tests {
     async fn file_symbols_empty_for_unknown_file() {
         let (store, _dir) = new_store().await;
         assert!(store.file_symbols("no/such.rs").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn semantic_search_uses_vector_index_and_filters() {
+        let (store, _dir) = new_store().await;
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let pending = store.pending_embedding_inputs().await.unwrap();
+        assert_eq!(pending.len(), 2);
+        let error = store
+            .semantic_search(&[1.0, 0.0], None, None, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "semantic index is empty; run graph_index or tool index to build embeddings"
+        );
+        let ids = store.file_fqn_ids("src/lib.rs").await.unwrap();
+        store
+            .insert_embeddings(vec![
+                (*ids.get("src/lib.rs::Foo").unwrap(), vec![1.0, 0.0]),
+                (*ids.get("src/lib.rs::Foo::new").unwrap(), vec![0.0, 1.0]),
+            ])
+            .await
+            .unwrap();
+
+        let nearest = store
+            .semantic_search(&[1.0, 0.0], None, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(nearest[0].0.fqn, "src/lib.rs::Foo");
+        let methods = store
+            .semantic_search(&[1.0, 0.0], Some(Language::Rust), Some(NodeKind::Method), 5)
+            .await
+            .unwrap();
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0].0.fqn, "src/lib.rs::Foo::new");
     }
 
     #[tokio::test]
@@ -1055,6 +1240,7 @@ mod tests {
                     fqn: "src/lib.rs".into(),
                     line: 0,
                     col: 0,
+                    content: String::new(),
                     confidence: Confidence::Extracted,
                 },
                 ParsedNode {
@@ -1063,6 +1249,7 @@ mod tests {
                     fqn: "src/lib.rs::bar".into(),
                     line: 1,
                     col: 0,
+                    content: "fn bar() {}".into(),
                     confidence: Confidence::Extracted,
                 },
             ],
@@ -1215,6 +1402,7 @@ mod tests {
             fqn: fqn.into(),
             line: 1,
             col: 0,
+            content: "var _ = value".into(),
             confidence: Confidence::Extracted,
         };
         let result = ParseResult {

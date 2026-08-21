@@ -27,6 +27,7 @@ pub fn parse_rust(source: &str, rel_path: &str) -> ParseResult {
         fqn: rel_path.to_owned(),
         line: 0,
         col: 0,
+        content: String::new(),
         confidence: Confidence::Extracted,
     });
 
@@ -104,6 +105,7 @@ fn handle_named_item(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
+        content: node_text(node, src).to_owned(),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -133,6 +135,7 @@ fn handle_mod(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
+        content: node_text(node, src).to_owned(),
         confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
@@ -189,6 +192,7 @@ fn handle_impl(
                 fqn: fqn.clone(),
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
+                content: node_text(child, src).to_owned(),
                 confidence: Confidence::Extracted,
             });
             // Containment points to the type node, not the trait-qualified prefix

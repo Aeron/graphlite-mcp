@@ -11,6 +11,11 @@ pub(super) fn unix_secs() -> i64 {
         .as_secs() as i64
 }
 
+/// Converts float values to libsql's little-endian vector BLOB representation.
+pub(super) fn floats_to_blob(data: &[f32]) -> Vec<u8> {
+    data.iter().flat_map(|value| value.to_le_bytes()).collect()
+}
+
 /// Deserializes a node row from a database query result.
 ///
 /// Expects columns in the order selected by store queries:

@@ -1,10 +1,11 @@
-Local agent code graph store. Indexes Rust/Go/Python via AST. Builds structural graph (contains/imports) plus inferred call graph (calls edges).
+Local agent code graph and semantic symbol index. Rust/Go/Python AST. Structural graph (contains/imports), inferred call graph (calls), local code embeddings.
 
 ## Tools
 
 - `graph_stats`: graph counts; node/edge totals, language and kind breakdown
 - `graph_index`: re-scans project or specific path; skips unchanged files; re-resolves call graph. No args = full re-index; with `path` = single file or directory
 - `graph_find`: prefix search by symbol name; returns FQN, kind, line. Optional: `language` ("rust"|"go"|"python"), `kind` ("fn"|"struct"|"class"|...), `limit` (default 20)
+- `graph_semantic_search`: intent search over semantic code chunks. Required: `query`. Optional: `language` ("rust"|"go"|"python"), `kind` (non-file node kind), `limit` (default 20, max 100)
 - `graph_file_symbols`: all symbols in file ordered by line. Use project-relative path (e.g. "src/db/store.rs")
 - `graph_callers`: nodes with edges pointing to FQN; finds callers (`calls`), importers (`imports`), or parent containers (`contains`)
 - `graph_callees`: outgoing edges from FQN; what it contains, imports, calls, or implements
@@ -17,6 +18,7 @@ Local agent code graph store. Indexes Rust/Go/Python via AST. Builds structural 
 JSON-RPC envelope stays JSON. Structured tool text uses TOON. Row-oriented results use tables; `graph_stats` and `graph_index` use nested objects for grouped counts.
 
 - Symbol rows: `fqn`, `kind`, `line`
+- Semantic rows: flat `fqn`, `kind`, `file`, `line`, `score`; higher cosine similarity score is better
 - Caller rows: `fqn`, node `kind`, `line`, edge kind as `via`, `confidence`
 - Callee rows: `to_fqn`, edge `kind`, `confidence`
 - Neighbor rows: outgoing = `fqn`, `via`; incoming = `fqn`, node `kind`, `line`, `via`
@@ -24,6 +26,16 @@ JSON-RPC envelope stays JSON. Structured tool text uses TOON. Row-oriented resul
 - Hub rows: `fqn`, `kind`, `line`, `in_degree`, `out_degree`
 
 `confidence` always present; keeps rows uniform, TOON-encodable as tables. `extracted` = parser-derived; `inferred` = call-resolution-derived. Callers omit queried target; hubs omit derivable total degree.
+
+## Semantic search
+
+Code symbol = semantic chunk. Embedded text: language + kind + FQN + first 2,000 chars of exact AST node source. fastembed local. Embeddings: `f32_blob` in same libsql DB.
+
+No language/kind filter: `libsql_vector_idx` DiskANN, unfiltered ANN retrieval. Language or kind filter present: exact cosine scan.
+
+Default model: code-specific `jina-embeddings-v2-base-code` (768 dimensions). BGE Small, Base, and Large remain available. Model downloads once on first embedding use into OS cache / `graphlite-mcp`; cache configurable by `--embedding-cache-dir` or `GRAPHLITE_EMBEDDING_CACHE_DIR`. Model selection: `--embedding-model` or `GRAPHLITE_EMBEDDING_MODEL`. Existing DB requires original model or rebuild; databases using the previous BGE Small default must select it explicitly. Source and queries stay local. No API key.
+
+CLI: `graphlite-mcp tool semantic-search 'intent query' [--language ...] [--kind ...] [--limit ...]`.
 
 ## Edge kinds
 
@@ -42,8 +54,17 @@ JSON-RPC envelope stays JSON. Structured tool text uses TOON. Row-oriented resul
 
 1. `graph_stats`; if `total_nodes=0`, run `graph_index` first
 2. `graph_hubs`; orient in architecture, find hotspots
-3. `graph_find` or `graph_file_symbols`; locate specific symbols
-4. `graph_callers`/`graph_callees`; trace dependencies and callers
+3. `graph_semantic_search`; find code by intent when names unknown
+4. `graph_find` or `graph_file_symbols`; locate known symbols
+5. `graph_callers`/`graph_callees`; trace dependencies and callers
+
+### Finding code by intent
+
+```
+graph_semantic_search(query="retry failed network requests", language="rust", kind="fn", limit=20)
+```
+
+Returns ranked symbol rows. Start from best FQN; expand with `graph_neighbors`, `graph_callers`, or `graph_callees`.
 
 ### Finding who calls function
 
@@ -55,10 +76,11 @@ Returns nodes with `calls` edge pointing to FQN. Use `graph_neighbors` with `kin
 
 ### Graph vs grep
 
-Graph tools for structural questions; grep for full-text search.
+Graph tools for structural and intent questions. grep for exact text.
 
 Prefer graph for:
-- Locate symbol: `graph_find`
+- Find code by intent: `graph_semantic_search`
+- Locate known symbol: `graph_find`
 - All symbols in file: `graph_file_symbols`
 - Who imports/calls something: `graph_callers`
 - What something depends on/calls: `graph_callees`
@@ -93,4 +115,4 @@ Examples:
 
 ## Index freshness
 
-Graph updates on file change (`--watch`) and server start (`--scan-on-start`). Call-graph resolution runs automatically after every scan and after every file-watcher batch. Call `graph_index` to force fresh scan and re-resolution. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after the final write.
+Graph updates on file change (`--watch`) and server start (`--scan-on-start`). Call graph and embeddings refresh after startup scans, `graph_index`, direct `tool index`, and watcher batches. Call `graph_index` to force fresh graph and embeddings; required once after upgrade when startup scan disabled. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after final write.

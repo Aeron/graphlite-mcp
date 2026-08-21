@@ -16,13 +16,17 @@ use tokio::sync::{Notify, OnceCell};
 
 use super::params::{
     EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams,
-    NeighborsParams, TraverseParams,
+    NeighborsParams, SemanticSearchParams, TraverseParams,
 };
 use crate::{
     config::Config,
     db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
+    embedding::EmbeddingService,
     indexer::{self, watcher::FileWatcher},
-    output::{callees_json, callers_json, hubs_json, neighbors_json, nodes_json, traverse_json},
+    output::{
+        callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
+        traverse_json,
+    },
 };
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
@@ -34,6 +38,7 @@ pub struct GraphServer {
     store: OnceCell<Arc<GraphStore>>,
     /// File watcher; kept alive as long as the server runs.
     _watcher: OnceLock<FileWatcher>,
+    embedding: EmbeddingService,
     config: Config,
     shutdown: Arc<Notify>,
 
@@ -44,10 +49,13 @@ pub struct GraphServer {
 #[tool_router]
 impl GraphServer {
     pub fn new(config: Config) -> Self {
+        let embedding =
+            EmbeddingService::new(config.embedding_model.into(), config.embedding_cache_dir());
         GraphServer {
             project_root: OnceLock::new(),
             store: OnceCell::new(),
             _watcher: OnceLock::new(),
+            embedding,
             config,
             shutdown: Arc::new(Notify::new()),
             tool_router: Self::tool_router(),
@@ -98,7 +106,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a project-relative source path, then re-resolves the call graph. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
+        description = "Forces a fresh scan of the project or a project-relative source path, then refreshes the call graph and semantic embeddings. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
@@ -118,7 +126,9 @@ impl GraphServer {
 
         let result = async {
             indexer::scan_project(&target, root, store).await?;
-            indexer::resolve_call_graph(root, store).await
+            indexer::resolve_call_graph(root, store).await?;
+            indexer::refresh_embeddings(store, &self.embedding).await?;
+            Ok::<_, anyhow::Error>(())
         }
         .await;
 
@@ -152,7 +162,7 @@ impl GraphServer {
 
     /// Finds nodes by name prefix.
     #[tool(
-        description = "Locates code symbols by case-sensitive unqualified name prefix, not full text. Use grep for text search. Optional language and kind filters narrow results; file nodes are excluded unless kind is 'file'. Returns flat TOON rows with fqn, kind, and line."
+        description = "Locates code symbols by case-sensitive unqualified name prefix, not full text. Use graph_semantic_search for concepts and grep for exact text. Optional language and kind filters narrow results; file nodes are excluded unless kind is 'file'. Returns flat TOON rows with fqn, kind, and line."
     )]
     async fn graph_find(
         &self,
@@ -182,6 +192,46 @@ impl GraphServer {
             .map_err(|e| tool_err_mcp(e.to_string()))?;
 
         tool_ok(nodes_json(&nodes))
+    }
+
+    /// Finds code symbols by semantic meaning.
+    #[tool(
+        description = "Finds code symbols by semantic meaning rather than identifier spelling. Use for intent queries such as 'retry failed requests', then pass returned FQNs to graph_neighbors or graph_traverse. Optional language and non-file kind filters narrow results. Returns flat TOON rows with fqn, kind, file, line, and cosine similarity score; higher scores are better."
+    )]
+    async fn graph_semantic_search(
+        &self,
+        Parameters(p): Parameters<SemanticSearchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if p.query.trim().is_empty() {
+            return tool_err("query must not be blank");
+        }
+        let language = p
+            .language
+            .as_deref()
+            .map(str::parse::<Language>)
+            .transpose()
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
+        let kind = p
+            .kind
+            .as_deref()
+            .map(str::parse::<NodeKind>)
+            .transpose()
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
+        if kind == Some(NodeKind::File) {
+            return tool_err("kind 'file' is not searchable");
+        }
+        let limit = p.limit.unwrap_or(20).clamp(1, 100);
+        let store = self.store().await?;
+        let (_, query_embedding) = self
+            .embedding
+            .embed_owned(p.query)
+            .await
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
+        let results = store
+            .semantic_search(&query_embedding, language, kind, limit)
+            .await
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
+        tool_ok(semantic_json(&results))
     }
 
     /// Returns all symbols in a source file, ordered by line.
@@ -358,7 +408,12 @@ impl ServerHandler for GraphServer {
         let _ = self.project_root.set(root.clone());
 
         // Opening the database (creates it if absent)
-        let store = match GraphStore::open(&db_path).await {
+        let model = self.config.embedding_model;
+        let fastembed_model = model.into();
+        let dimensions = fastembed::TextEmbedding::get_model_info(&fastembed_model)
+            .expect("configured embedding model must be supported")
+            .dim;
+        let store = match GraphStore::open(&db_path, &model.to_string(), dimensions).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 tracing::error!("failed to open graph store: {e}");
@@ -376,6 +431,7 @@ impl ServerHandler for GraphServer {
             let store_clone = Arc::clone(&store);
             let prune_on_start = self.config.prune_on_start;
             let scan_on_start = self.config.scan_on_start;
+            let embedding = self.embedding.clone();
             tokio::spawn(async move {
                 if prune_on_start {
                     match indexer::prune_ignored(&root_clone, &store_clone).await {
@@ -393,13 +449,16 @@ impl ServerHandler for GraphServer {
                     if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
                         tracing::error!("call-graph resolution failed: {e}");
                     }
+                    if let Err(e) = indexer::refresh_embeddings(&store_clone, &embedding).await {
+                        tracing::error!("semantic embedding refresh failed: {e}");
+                    }
                 }
             });
         }
 
         // Starting the file watcher if configured
         if self.config.watch {
-            match FileWatcher::spawn(root, Arc::clone(&store)) {
+            match FileWatcher::spawn(root, Arc::clone(&store), self.embedding.clone()) {
                 Ok(w) => {
                     if self._watcher.set(w).is_err() {
                         tracing::warn!("watcher already set");

@@ -7,8 +7,12 @@ use serde_json::{Value, json};
 use crate::{
     config::Config,
     db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
+    embedding::EmbeddingService,
     indexer,
-    output::{callees_json, callers_json, hubs_json, neighbors_json, nodes_json, traverse_json},
+    output::{
+        callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
+        traverse_json,
+    },
 };
 
 /// Parses top-level server and graph management commands.
@@ -51,6 +55,8 @@ enum ToolCommand {
     Stats,
     /// Finds symbols by case-sensitive name prefix.
     Find(FindArgs),
+    /// Finds symbols by semantic meaning.
+    SemanticSearch(SemanticSearchArgs),
     /// Lists all symbols in one source file.
     FileSymbols(FileSymbolsArgs),
     /// Lists nodes with edges pointing to one symbol.
@@ -81,6 +87,24 @@ struct IndexArgs {
 struct FindArgs {
     /// Case-sensitive unqualified symbol name prefix.
     name: String,
+
+    /// Exact source language: rust, go, or python.
+    #[arg(long)]
+    language: Option<String>,
+
+    /// Exact node kind.
+    #[arg(long)]
+    kind: Option<String>,
+
+    /// Maximum result count.
+    #[arg(long)]
+    limit: Option<i64>,
+}
+
+#[derive(Args)]
+struct SemanticSearchArgs {
+    /// Natural-language intent or code concept.
+    query: String,
 
     /// Exact source language: rust, go, or python.
     #[arg(long)]
@@ -145,6 +169,7 @@ pub(crate) async fn run(config: &Config, args: ToolArgs) -> Result<()> {
         ToolCommand::Index(args) => index(config, format, args).await,
         ToolCommand::Stats => stats(config, format).await,
         ToolCommand::Find(args) => find(config, format, args).await,
+        ToolCommand::SemanticSearch(args) => semantic_search(config, format, args).await,
         ToolCommand::FileSymbols(args) => file_symbols(config, format, args).await,
         ToolCommand::Callers(args) => callers(config, format, args).await,
         ToolCommand::Callees(args) => callees(config, format, args).await,
@@ -165,6 +190,7 @@ async fn index(config: &Config, format: OutputFormat, args: IndexArgs) -> Result
     // Updating parsed nodes first, then resolving cross-file calls
     indexer::scan_project(&target, &root, &store).await?;
     indexer::resolve_call_graph(&root, &store).await?;
+    indexer::refresh_embeddings(&store, &embedding(config)).await?;
     write_value(format, json!(store.stats().await?))
 }
 
@@ -188,6 +214,34 @@ async fn find(config: &Config, format: OutputFormat, args: FindArgs) -> Result<(
     write_value(
         format,
         nodes_json(&store.find_nodes(&args.name, language, kind, limit).await?),
+    )
+}
+
+async fn semantic_search(
+    config: &Config,
+    format: OutputFormat,
+    args: SemanticSearchArgs,
+) -> Result<()> {
+    if args.query.trim().is_empty() {
+        bail!("query must not be blank");
+    }
+    let language: Option<Language> = parse_optional(args.language.as_deref())?;
+    let kind: Option<NodeKind> = parse_optional(args.kind.as_deref())?;
+    if kind == Some(NodeKind::File) {
+        bail!("kind 'file' is not searchable");
+    }
+    let limit = args.limit.unwrap_or(20).clamp(1, 100);
+    let Some((_, store)) = open_store(config, false).await? else {
+        return write_value(format, json!([]));
+    };
+    let (_, query_embedding) = embedding(config).embed_owned(args.query).await?;
+    write_value(
+        format,
+        semantic_json(
+            &store
+                .semantic_search(&query_embedding, language, kind, limit)
+                .await?,
+        ),
     )
 }
 
@@ -253,7 +307,17 @@ async fn open_store(config: &Config, create: bool) -> Result<Option<(PathBuf, Ar
     if !create && !db_path.exists() {
         return Ok(None);
     }
-    Ok(Some((root, Arc::new(GraphStore::open(&db_path).await?))))
+    let model = config.embedding_model;
+    let fastembed_model = model.into();
+    let dimensions = fastembed::TextEmbedding::get_model_info(&fastembed_model)
+        .map_err(|error| anyhow::anyhow!("configured embedding model is not supported: {error}"))?
+        .dim;
+    let store = GraphStore::open(&db_path, &model.to_string(), dimensions).await?;
+    Ok(Some((root, Arc::new(store))))
+}
+
+fn embedding(config: &Config) -> EmbeddingService {
+    EmbeddingService::new(config.embedding_model.into(), config.embedding_cache_dir())
 }
 
 fn parse_optional<T>(value: Option<&str>) -> Result<Option<T>>
@@ -308,6 +372,15 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Tool(_)
+        ));
+    }
+
+    #[test]
+    fn defaults_to_jina_code_embeddings() {
+        let cli = Cli::try_parse_from(["graphlite-mcp", "serve"]).unwrap();
+        assert!(matches!(
+            cli.config.embedding_model,
+            crate::config::EmbeddingModel::JinaCode
         ));
     }
 

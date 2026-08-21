@@ -25,6 +25,24 @@ pub(crate) fn nodes_json(nodes: &[Node]) -> serde_json::Value {
     serde_json::Value::Array(nodes.iter().map(node_json).collect())
 }
 
+/// Converts semantic matches into compact result rows.
+pub(crate) fn semantic_json(matches: &[(Node, f64)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        matches
+            .iter()
+            .map(|(node, score)| {
+                serde_json::json!({
+                    "fqn": node.fqn,
+                    "kind": node.kind,
+                    "file": node.file,
+                    "line": node.line,
+                    "score": score,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Converts incoming graph edges into compact caller rows.
 pub(crate) fn callers_json(callers: &[EdgeWithNode]) -> serde_json::Value {
     serde_json::Value::Array(

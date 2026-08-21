@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use super::{ignore::IgnoreMatcher, project};
 use crate::{
     db::{GraphStore, Language, ParseResult},
+    embedding::EmbeddingService,
     parser,
 };
 
@@ -26,7 +27,11 @@ pub struct FileWatcher {
 
 impl FileWatcher {
     /// Spawns a watcher on `root`, debouncing events and re-indexing changed files.
-    pub fn spawn(root: PathBuf, store: Arc<GraphStore>) -> Result<Self> {
+    pub fn spawn(
+        root: PathBuf,
+        store: Arc<GraphStore>,
+        embedding: EmbeddingService,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
 
         // Creating the notify watcher; closure captures the tokio sender
@@ -41,7 +46,7 @@ impl FileWatcher {
         watcher.watch(&root, RecursiveMode::Recursive)?;
 
         let ignores = Arc::new(IgnoreMatcher::new(&root));
-        let task = tokio::spawn(watch_loop(root, store, ignores, rx));
+        let task = tokio::spawn(watch_loop(root, store, embedding, ignores, rx));
 
         Ok(FileWatcher {
             _watcher: watcher,
@@ -59,6 +64,7 @@ impl FileWatcher {
 async fn watch_loop(
     root: PathBuf,
     store: Arc<GraphStore>,
+    embedding: EmbeddingService,
     ignores: Arc<IgnoreMatcher>,
     mut rx: mpsc::UnboundedReceiver<Event>,
 ) {
@@ -100,9 +106,12 @@ async fn watch_loop(
                     }
                     last_event = tokio::time::Instant::now();
                 } else if resolve_dirty {
-                    // Burst settled: re-resolving the call graph once
+                    // Burst settled: refreshing derived indexes once
                     if let Err(e) = project::resolve_call_graph(&root, &store).await {
                         tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
+                    }
+                    if let Err(e) = project::refresh_embeddings(&store, &embedding).await {
+                        tracing::warn!(error = %e, "semantic embedding refresh failed after file batch");
                     }
                     resolve_dirty = false;
                 }

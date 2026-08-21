@@ -27,6 +27,21 @@ pub struct FindParams {
     pub limit: Option<i64>,
 }
 
+/// Parameters for the graph_semantic_search tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SemanticSearchParams {
+    /// Natural-language intent or concept to find in code.
+    #[schemars(length(min = 1))]
+    pub query: String,
+    /// Exact source-language filter: "rust", "go", or "python".
+    pub language: Option<String>,
+    /// Exact non-file node-kind filter.
+    pub kind: Option<String>,
+    /// Maximum number of results to return (default 20, max 100).
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<i64>,
+}
+
 /// Parameters for the graph_file_symbols tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileSymbolsParams {

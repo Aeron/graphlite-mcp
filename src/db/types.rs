@@ -61,7 +61,7 @@ pub enum Language {
     Python,
 }
 
-/// Confidence level of an extracted relationship.
+/// Indicates certainty of an extracted relationship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -112,6 +112,8 @@ pub struct ParsedNode {
     pub line: u32,
     /// 0-based column offset.
     pub col: u32,
+    /// Exact AST node source used for semantic embedding.
+    pub content: String,
     /// Extraction confidence.
     pub confidence: Confidence,
 }
