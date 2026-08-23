@@ -114,7 +114,9 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     // Updating parsed nodes first, then resolving cross-file calls
     indexer::scan_project(&target, &root, &store).await?;
     indexer::resolve_call_graph(&root, &store).await?;
-    indexer::refresh_embeddings(&store, &embedding(config)).await?;
+    if !config.no_semantic_search {
+        indexer::refresh_embeddings(&store, &embedding(config)).await?;
+    }
     write_value(format, store.stats().await?)
 }
 
@@ -146,6 +148,9 @@ async fn semantic_search(
     format: OutputFormat,
     args: SemanticSearchParams,
 ) -> Result<()> {
+    if config.no_semantic_search {
+        bail!("semantic search is disabled by --no-semantic-search");
+    }
     if args.query.trim().is_empty() {
         bail!("query must not be blank");
     }
@@ -308,6 +313,12 @@ mod tests {
             cli.config.embedding_model,
             crate::config::EmbeddingModel::JinaCode
         ));
+    }
+
+    #[test]
+    fn parses_no_semantic_search() {
+        let cli = Cli::try_parse_from(["graphlite-mcp", "serve", "--no-semantic-search"]).unwrap();
+        assert!(cli.config.no_semantic_search);
     }
 
     #[test]

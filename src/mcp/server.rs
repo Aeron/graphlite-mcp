@@ -51,6 +51,10 @@ impl GraphServer {
     pub fn new(config: Config) -> Self {
         let embedding =
             EmbeddingService::new(config.embedding_model.into(), config.embedding_cache_dir());
+        let mut tool_router = Self::tool_router();
+        if config.no_semantic_search {
+            tool_router.remove_route("graph_semantic_search");
+        }
         GraphServer {
             project_root: OnceLock::new(),
             store: OnceCell::new(),
@@ -58,7 +62,7 @@ impl GraphServer {
             embedding,
             config,
             shutdown: Arc::new(Notify::new()),
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 
@@ -106,7 +110,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph and semantic embeddings. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
+        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph and semantic embeddings when enabled. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
@@ -128,7 +132,9 @@ impl GraphServer {
             };
             indexer::scan_project(&target, root, store).await?;
             indexer::resolve_call_graph(root, store).await?;
-            indexer::refresh_embeddings(store, &self.embedding).await?;
+            if !self.config.no_semantic_search {
+                indexer::refresh_embeddings(store, &self.embedding).await?;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -417,6 +423,7 @@ impl ServerHandler for GraphServer {
             let root_clone = root.clone();
             let store_clone = Arc::clone(&store);
             let embedding = self.embedding.clone();
+            let refresh_embeddings = !self.config.no_semantic_search;
             tokio::spawn(async move {
                 if let Err(e) = indexer::scan_project(&root_clone, &root_clone, &store_clone).await
                 {
@@ -426,7 +433,9 @@ impl ServerHandler for GraphServer {
                 if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
                     tracing::error!("call-graph resolution failed: {e}");
                 }
-                if let Err(e) = indexer::refresh_embeddings(&store_clone, &embedding).await {
+                if refresh_embeddings
+                    && let Err(e) = indexer::refresh_embeddings(&store_clone, &embedding).await
+                {
                     tracing::error!("semantic embedding refresh failed: {e}");
                 }
             });
@@ -434,7 +443,8 @@ impl ServerHandler for GraphServer {
 
         // Starting the file watcher if configured
         if self.config.watch {
-            match FileWatcher::spawn(root, Arc::clone(&store), self.embedding.clone()) {
+            let embedding = (!self.config.no_semantic_search).then(|| self.embedding.clone());
+            match FileWatcher::spawn(root, Arc::clone(&store), embedding) {
                 Ok(w) => {
                     if self._watcher.set(w).is_err() {
                         tracing::warn!("watcher already set");
@@ -463,6 +473,26 @@ fn tool_err(msg: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
 
 fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
     McpError::internal_error(msg.to_string(), None)
+}
+
+#[cfg(test)]
+mod server_tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[test]
+    fn no_semantic_search_removes_mcp_tool() {
+        let enabled = crate::cli::Cli::try_parse_from(["graphlite-mcp", "serve"]).unwrap();
+        let enabled = GraphServer::new(enabled.config);
+        assert!(enabled.tool_router.has_route("graph_semantic_search"));
+
+        let disabled =
+            crate::cli::Cli::try_parse_from(["graphlite-mcp", "serve", "--no-semantic-search"])
+                .unwrap();
+        let disabled = GraphServer::new(disabled.config);
+        assert!(!disabled.tool_router.has_route("graph_semantic_search"));
+    }
 }
 
 #[cfg(test)]

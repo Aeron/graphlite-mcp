@@ -60,6 +60,15 @@ pub struct Config {
     )]
     pub watch: bool,
 
+    /// Disables semantic embeddings and semantic search.
+    #[arg(
+        long = "no-semantic-search",
+        env = "GRAPHLITE_NO_SEMANTIC_SEARCH",
+        action = clap::ArgAction::SetTrue,
+        global = true
+    )]
+    pub no_semantic_search: bool,
+
     /// Local embedding model for code chunks.
     #[arg(
         long = "embedding-model",
@@ -268,6 +277,7 @@ mod tests {
             allow_home: false,
             scan_on_start: true,
             watch: true,
+            no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_cache_dir: None,
             log_file: None,
@@ -283,6 +293,7 @@ mod tests {
             allow_home: false,
             scan_on_start: true,
             watch: true,
+            no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_cache_dir: None,
             log_file: None,

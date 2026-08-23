@@ -120,6 +120,7 @@ Direct tool names match the MCP tools without the `graph_` prefix. Global config
 |---|---|---|---|
 | `--project-path` | `GRAPHLITE_PROJECT_PATH` | first MCP workspace root, or CWD | Project root to index |
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
+| `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Disable embeddings and remove `graph_semantic_search` from MCP tools |
 | `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; BGE Small, Base, Large, and multilingual M3 remain available |
 | `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
 | `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
@@ -142,7 +143,7 @@ an opt-in alternative to the default code-specific Jina model.
 | `graph_index` | Re-scans the project (or a specific path). Incremental; skips unchanged files. |
 | `graph_stats` | Node/edge/file counts by language and kind. Call first to check if graph is populated. |
 | `graph_find` | Finds symbols by name prefix. Optional language and kind filters. |
-| `graph_semantic_search` | Finds symbols by intent. `query` is required. Optional `language` is `rust`, `go`, or `python`; optional `kind` is any non-file node kind; `limit` defaults to 20 and has a maximum of 100. |
+| `graph_semantic_search` | Finds symbols by intent. Unavailable with `--no-semantic-search`. `query` is required. Optional `language` is `rust`, `go`, or `python`; optional `kind` is any non-file node kind; `limit` defaults to 20 and has a maximum of 100. |
 | `graph_file_symbols` | All symbols in a file, ordered by line. |
 | `graph_callers` | Nodes with an edge pointing to a given FQN; finds callers (`calls`), importers (`imports`), and parent containers (`contains`). |
 | `graph_callees` | All outgoing edges from a given FQN: what it contains, imports, or calls. |
@@ -213,7 +214,7 @@ Each code symbol is one semantic chunk. Indexing embeds its language, kind, FQN,
 
 Unfiltered searches use the `libsql_vector_idx` DiskANN index for approximate nearest neighbor retrieval. Searches filtered by language or kind use an exact cosine scan. Both paths return cosine similarity scores, where higher values indicate better matches.
 
-Embeddings refresh automatically after startup scans, `graph_index`, direct `tool index`, and file-watcher batches. An existing database re-indexes source files during the next full startup scan or explicit `graph_index`; when startup scanning is disabled, run `graph_index` once after upgrading. Changing `--embedding-model` for an existing database is rejected. Databases created with the previous BGE Small default must keep using `--embedding-model bge-small-en-v1.5`, or be deleted and rebuilt with the Jina code model.
+Embeddings refresh automatically after startup scans, `graph_index`, direct `tool index`, and file-watcher batches unless `--no-semantic-search` is set. An existing database re-indexes source files during the next full startup scan or explicit `graph_index`; when startup scanning is disabled, run `graph_index` once after upgrading. Changing `--embedding-model` for an existing database is rejected. Databases created with the previous BGE Small default must keep using `--embedding-model bge-small-en-v1.5`, or be deleted and rebuilt with the Jina code model.
 
 ### Call-graph resolution
 

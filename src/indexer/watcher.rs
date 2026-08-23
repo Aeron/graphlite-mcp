@@ -29,7 +29,7 @@ impl FileWatcher {
     pub fn spawn(
         root: PathBuf,
         store: Arc<GraphStore>,
-        embedding: EmbeddingService,
+        embedding: Option<EmbeddingService>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
 
@@ -60,7 +60,7 @@ impl FileWatcher {
 async fn watch_loop(
     root: PathBuf,
     store: Arc<GraphStore>,
-    embedding: EmbeddingService,
+    embedding: Option<EmbeddingService>,
     ignores: Arc<IgnoreMatcher>,
     mut rx: mpsc::UnboundedReceiver<Event>,
 ) {
@@ -106,7 +106,9 @@ async fn watch_loop(
                     if let Err(e) = project::resolve_call_graph(&root, &store).await {
                         tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
                     }
-                    if let Err(e) = project::refresh_embeddings(&store, &embedding).await {
+                    if let Some(embedding) = &embedding
+                        && let Err(e) = project::refresh_embeddings(&store, embedding).await
+                    {
                         tracing::warn!(error = %e, "semantic embedding refresh failed after file batch");
                     }
                     resolve_dirty = false;

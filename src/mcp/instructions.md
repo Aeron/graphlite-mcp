@@ -12,7 +12,7 @@ Structured tool text uses TOON v3.0. Row-oriented results use tables; `graph_sta
 
 1. `graph_stats`; if `total_nodes=0`, run `graph_index` first
 2. `graph_hubs`; orient in architecture, find hotspots
-3. `graph_semantic_search`; find code by intent when names unknown
+3. `graph_semantic_search` when available; find code by intent when names unknown
 4. `graph_find` or `graph_file_symbols`; locate known symbols
 5. `graph_callers`/`graph_callees`; trace dependencies and callers
 
@@ -20,7 +20,7 @@ Structured tool text uses TOON v3.0. Row-oriented results use tables; `graph_sta
 
 Graph tools for structural and intent questions. grep for exact text.
 
-- Find code by intent: `graph_semantic_search`
+- Find code by intent: `graph_semantic_search` when available
 - Locate known symbol: `graph_find`
 - All symbols in file: `graph_file_symbols`
 - Who imports/calls something: `graph_callers`
