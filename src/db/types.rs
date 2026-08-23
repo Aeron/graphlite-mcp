@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use strum::{Display, EnumString};
 
 /// Kind of a code symbol node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, EnumString)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum NodeKind {
@@ -37,7 +37,7 @@ pub enum NodeKind {
 }
 
 /// Kind of a directed edge between two nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, EnumString)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum EdgeKind {
@@ -45,15 +45,22 @@ pub enum EdgeKind {
     Contains,
     /// File imports or uses another module/path.
     Imports,
-    /// Type declares it implements a trait or interface.
-    Implements,
     /// Function or method directly invokes another.
     Calls,
 }
 
+impl EdgeKind {
+    /// Returns certainty implied by the edge category.
+    pub fn confidence(self) -> Confidence {
+        match self {
+            Self::Contains | Self::Imports => Confidence::Extracted,
+            Self::Calls => Confidence::Inferred,
+        }
+    }
+}
+
 /// Source language of a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Display, EnumString)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString)]
 #[strum(serialize_all = "lowercase")]
 pub enum Language {
     Rust,
@@ -62,7 +69,7 @@ pub enum Language {
 }
 
 /// Indicates certainty of an extracted relationship.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Confidence {
@@ -70,37 +77,25 @@ pub enum Confidence {
     Extracted,
     /// Reasonable deduction; may be wrong for polymorphic dispatch.
     Inferred,
-    /// Ambiguous; flagged for human review.
-    Ambiguous,
 }
 
-/// A fully-resolved code symbol node stored in the database.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A code symbol projection returned by graph queries.
+#[derive(Debug, Clone)]
 pub struct Node {
     /// Row identifier assigned by the database.
     pub id: i64,
     /// Symbol category.
     pub kind: NodeKind,
-    /// Short unqualified name (e.g. "insert").
-    pub name: String,
     /// Fully-qualified name: "{rel_path}::{container}::{name}".
     pub fqn: String,
     /// Project-relative source file path.
     pub file: String,
     /// 1-based line number (0 for synthetic file nodes).
     pub line: i64,
-    /// 0-based column offset.
-    pub col: i64,
-    /// Source language.
-    pub language: Language,
-    /// Extraction confidence.
-    pub confidence: Confidence,
-    /// Unix timestamp (seconds) when this row was last indexed.
-    pub indexed_at: i64,
 }
 
 /// A symbol node produced by the parser before database assignment.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ParsedNode {
     /// Symbol category.
     pub kind: NodeKind,
@@ -114,12 +109,10 @@ pub struct ParsedNode {
     pub col: u32,
     /// Symbol source plus contiguous leading comments for semantic embedding.
     pub content: String,
-    /// Extraction confidence.
-    pub confidence: Confidence,
 }
 
 /// A directed edge produced by the parser before database assignment.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ParsedEdge {
     /// FQN of the source node (must match a ParsedNode in the same result).
     pub from_fqn: String,
@@ -127,8 +120,6 @@ pub struct ParsedEdge {
     pub to_fqn: String,
     /// Edge category.
     pub kind: EdgeKind,
-    /// Extraction confidence.
-    pub confidence: Confidence,
 }
 
 /// All nodes and edges extracted from a single source file.
@@ -139,30 +130,23 @@ pub struct ParseResult {
 }
 
 /// Node with its computed in/out degree counts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct NodeWithDegree {
     /// The node itself.
-    #[serde(flatten)]
     pub node: Node,
     /// Number of outgoing edges from this node.
     pub out_degree: i64,
     /// Number of incoming edges pointing to this node's FQN.
     pub in_degree: i64,
-    /// Sum of out_degree and in_degree.
-    pub total_degree: i64,
 }
 
 /// An edge enriched with source-node information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct EdgeWithNode {
     /// Source node that owns this edge.
     pub from_node: Node,
-    /// Edge target FQN.
-    pub to_fqn: String,
     /// Edge category.
     pub kind: EdgeKind,
-    /// Extraction confidence.
-    pub confidence: Confidence,
 }
 
 /// Direct in-neighbors and out-neighbors of a single node.
@@ -199,10 +183,9 @@ impl TraverseDir {
 }
 
 /// A single node discovered during BFS traversal.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct TraverseNode {
     /// The discovered node.
-    #[serde(flatten)]
     pub node: Node,
     /// BFS depth (0 = start node).
     pub depth: u32,
@@ -218,7 +201,7 @@ pub struct TraverseResult {
 }
 
 /// Aggregate statistics for the entire code graph.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct GraphStats {
     /// Total node count.
     pub total_nodes: i64,

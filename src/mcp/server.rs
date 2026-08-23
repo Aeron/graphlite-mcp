@@ -16,7 +16,7 @@ use tokio::sync::{Notify, OnceCell};
 
 use super::params::{
     EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams,
-    NeighborsParams, SemanticSearchParams, TraverseParams,
+    NeighborsParams, SemanticSearchParams, TraverseParams, parse_optional,
 };
 use crate::{
     config::Config,
@@ -138,7 +138,7 @@ impl GraphServer {
                     .stats()
                     .await
                     .map_err(|e| tool_err_mcp(e.to_string()))?;
-                tool_ok(serde_json::json!(stats))
+                tool_ok(stats)
             }
             Err(e) => tool_err(e),
         }
@@ -157,7 +157,7 @@ impl GraphServer {
             .stats()
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
-        tool_ok(serde_json::json!(stats))
+        tool_ok(stats)
     }
 
     /// Finds nodes by name prefix.
@@ -171,18 +171,10 @@ impl GraphServer {
         if p.name.trim().is_empty() {
             return tool_err("name must not be blank");
         }
-        let language = p
-            .language
-            .as_deref()
-            .map(|s| s.parse::<Language>())
-            .transpose()
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
-        let kind = p
-            .kind
-            .as_deref()
-            .map(|s| s.parse::<NodeKind>())
-            .transpose()
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let language: Option<Language> = parse_optional::<Language>(p.language.as_deref())
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
+        let kind: Option<NodeKind> = parse_optional::<NodeKind>(p.kind.as_deref())
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
 
         let store = self.store().await?;
@@ -205,24 +197,16 @@ impl GraphServer {
         if p.query.trim().is_empty() {
             return tool_err("query must not be blank");
         }
-        let language = p
-            .language
-            .as_deref()
-            .map(str::parse::<Language>)
-            .transpose()
+        let language: Option<Language> = parse_optional::<Language>(p.language.as_deref())
             .map_err(|error| tool_err_mcp(error.to_string()))?;
-        let kind = p
-            .kind
-            .as_deref()
-            .map(str::parse::<NodeKind>)
-            .transpose()
+        let kind: Option<NodeKind> = parse_optional::<NodeKind>(p.kind.as_deref())
             .map_err(|error| tool_err_mcp(error.to_string()))?;
         if kind == Some(NodeKind::File) {
             return tool_err("kind 'file' is not searchable");
         }
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
         let store = self.store().await?;
-        let (_, query_embedding) = self
+        let query_embedding = self
             .embedding
             .embed_owned(p.query)
             .await
@@ -252,7 +236,7 @@ impl GraphServer {
 
     /// Returns nodes that have an edge pointing to the given FQN.
     #[tool(
-        description = "Finds nodes with edges pointing to an exact FQN: callers ('calls'), importers ('imports'), parent containers ('contains'), or implementing types ('implements'). Returns flat TOON rows with fqn, node kind, line, edge kind as via, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
+        description = "Finds nodes with edges pointing to an exact FQN: callers ('calls'), importers ('imports'), or parent containers ('contains'). Returns flat TOON rows with fqn, node kind, line, edge kind as via, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
     )]
     async fn graph_callers(
         &self,
@@ -268,7 +252,7 @@ impl GraphServer {
 
     /// Returns all outgoing edges from the given FQN.
     #[tool(
-        description = "Finds all outgoing edges from an exact FQN: what the node contains, imports, implements, or calls. Returns flat TOON rows with to_fqn, edge kind, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
+        description = "Finds all outgoing edges from an exact FQN: what the node contains, imports, or calls. Returns flat TOON rows with to_fqn, edge kind, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
     )]
     async fn graph_callees(
         &self,
@@ -284,18 +268,14 @@ impl GraphServer {
 
     /// Returns direct in/out neighbors of the node with the given FQN.
     #[tool(
-        description = "Returns immediate incoming and outgoing neighbors of an exact FQN; use for one-hop navigation around a known symbol, lighter than graph_traverse. Optional kind filter: 'contains', 'imports', 'implements', or 'calls'. Flat TOON output has outgoing rows with fqn and edge kind as via; incoming rows also include node kind and line."
+        description = "Returns immediate incoming and outgoing neighbors of an exact FQN; use for one-hop navigation around a known symbol, lighter than graph_traverse. Optional kind filter: 'contains', 'imports', or 'calls'. Flat TOON output has outgoing rows with fqn and edge kind as via; incoming rows also include node kind and line."
     )]
     async fn graph_neighbors(
         &self,
         Parameters(p): Parameters<NeighborsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let kind = p
-            .kind
-            .as_deref()
-            .map(|s| s.parse::<EdgeKind>())
-            .transpose()
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let kind: Option<EdgeKind> = parse_optional::<EdgeKind>(p.kind.as_deref())
+            .map_err(|error| tool_err_mcp(error.to_string()))?;
         let store = self.store().await?;
         let neighbors = store
             .neighbors(&p.fqn, kind)
@@ -423,35 +403,22 @@ impl ServerHandler for GraphServer {
         };
         let _ = self.store.set(Arc::clone(&store));
 
-        // Starting background maintenance if configured: prune stale ignored
-        // rows first, then scan and resolve. Sequential in one task so the
-        // prune's deletes never race the scan's writes.
-        if self.config.prune_on_start || self.config.scan_on_start {
+        // Starting the background scan if configured
+        if self.config.scan_on_start {
             let root_clone = root.clone();
             let store_clone = Arc::clone(&store);
-            let prune_on_start = self.config.prune_on_start;
-            let scan_on_start = self.config.scan_on_start;
             let embedding = self.embedding.clone();
             tokio::spawn(async move {
-                if prune_on_start {
-                    match indexer::prune_ignored(&root_clone, &store_clone).await {
-                        Ok(n) => tracing::info!(pruned = n, "startup prune complete"),
-                        Err(e) => tracing::error!("startup prune failed: {e}"),
-                    }
+                if let Err(e) = indexer::scan_project(&root_clone, &root_clone, &store_clone).await
+                {
+                    tracing::error!("background scan failed: {e}");
+                    return;
                 }
-                if scan_on_start {
-                    if let Err(e) =
-                        indexer::scan_project(&root_clone, &root_clone, &store_clone).await
-                    {
-                        tracing::error!("background scan failed: {e}");
-                        return;
-                    }
-                    if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
-                        tracing::error!("call-graph resolution failed: {e}");
-                    }
-                    if let Err(e) = indexer::refresh_embeddings(&store_clone, &embedding).await {
-                        tracing::error!("semantic embedding refresh failed: {e}");
-                    }
+                if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
+                    tracing::error!("call-graph resolution failed: {e}");
+                }
+                if let Err(e) = indexer::refresh_embeddings(&store_clone, &embedding).await {
+                    tracing::error!("semantic embedding refresh failed: {e}");
                 }
             });
         }
@@ -475,47 +442,33 @@ impl ServerHandler for GraphServer {
 }
 
 /// Encodes uniform structured output as TOON text.
-fn tool_ok(value: serde_json::Value) -> Result<CallToolResult, McpError> {
+fn tool_ok(value: impl serde::Serialize) -> Result<CallToolResult, McpError> {
     let body = serde_toon::to_string(&value)
         .map_err(|e| tool_err_mcp(format!("failed to encode TOON output: {e}")))?;
     Ok(CallToolResult::success(vec![Content::text(body)]))
 }
 
 fn tool_err(msg: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
-    let mut result = CallToolResult::success(vec![Content::text(msg.to_string())]);
-    result.is_error = Some(true);
-    Ok(result)
+    Ok(CallToolResult::error(vec![Content::text(msg.to_string())]))
 }
 
 fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
-    McpError::new(
-        rmcp::model::ErrorCode::INTERNAL_ERROR,
-        msg.to_string(),
-        None,
-    )
+    McpError::internal_error(msg.to_string(), None)
 }
 
 #[cfg(test)]
 mod output_tests {
     use super::*;
 
-    use crate::{
-        db::{Confidence, types::Node},
-        output::{node_json, with_confidence},
-    };
+    use crate::{db::types::Node, output::node_json};
 
     fn node() -> Node {
         Node {
             id: 42,
             kind: NodeKind::Method,
-            name: "run".into(),
             fqn: "src/main.rs::Server::run".into(),
             file: "src/main.rs".into(),
             line: 12,
-            col: 4,
-            language: Language::Rust,
-            confidence: Confidence::Extracted,
-            indexed_at: 1_700_000_000,
         }
     }
 
@@ -532,15 +485,25 @@ mod output_tests {
     }
 
     #[test]
-    fn edge_confidence_is_always_emitted() {
-        let edge = serde_json::json!({ "kind": "contains" });
+    fn edge_confidence_is_derived_from_kind() {
+        let edges = vec![
+            ("src/main.rs::main".into(), EdgeKind::Contains),
+            ("src/main.rs::Server::run".into(), EdgeKind::Calls),
+        ];
         assert_eq!(
-            with_confidence(edge.clone(), Confidence::Extracted),
-            serde_json::json!({ "kind": "contains", "confidence": "extracted" })
-        );
-        assert_eq!(
-            with_confidence(edge, Confidence::Inferred),
-            serde_json::json!({ "kind": "contains", "confidence": "inferred" })
+            callees_json(&edges),
+            serde_json::json!([
+                {
+                    "to_fqn": "src/main.rs::main",
+                    "kind": "contains",
+                    "confidence": "extracted",
+                },
+                {
+                    "to_fqn": "src/main.rs::Server::run",
+                    "kind": "calls",
+                    "confidence": "inferred",
+                },
+            ])
         );
     }
 
@@ -593,7 +556,7 @@ mod output_tests {
             "nodes_by_kind": { "method": 1, "struct": 1 },
         });
 
-        let result = tool_ok(serde_json::json!(stats)).unwrap();
+        let result = tool_ok(stats).unwrap();
         let RawContent::Text(content) = &result.content[0].raw else {
             panic!("expected text tool content")
         };

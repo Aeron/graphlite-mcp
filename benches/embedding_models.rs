@@ -7,7 +7,10 @@ use std::{
 };
 
 use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{
+    EmbeddingModel, TextEmbedding, TextInitOptions,
+    similarity::{cosine_similarity, top_k},
+};
 
 const MAX_EMBEDDING_CHARS: usize = 2_000;
 const SAMPLE_SIZE: usize = 10;
@@ -18,11 +21,6 @@ const WARM_UP_TIME: Duration = Duration::from_secs(1);
 struct ModelSpec {
     name: &'static str,
     model: EmbeddingModel,
-}
-
-struct PreparedModel {
-    name: &'static str,
-    model: TextEmbedding,
 }
 
 struct Symbol {
@@ -460,24 +458,6 @@ fn assert_embeddings(
     }
 }
 
-fn cosine(left: &[f32], right: &[f32]) -> f64 {
-    assert_eq!(left.len(), right.len(), "cosine vector length mismatch");
-    assert!(!left.is_empty(), "cosine vectors must not be empty");
-    let (mut dot, mut left_norm, mut right_norm) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for (&left, &right) in left.iter().zip(right) {
-        let left = f64::from(left);
-        let right = f64::from(right);
-        dot += left * right;
-        left_norm += left * left;
-        right_norm += right * right;
-    }
-    assert!(
-        left_norm > 0.0 && right_norm > 0.0,
-        "cosine vectors must have nonzero norms"
-    );
-    dot / (left_norm.sqrt() * right_norm.sqrt())
-}
-
 fn print_suite_metrics(
     model_name: &str,
     suite: &QuerySuite,
@@ -504,44 +484,41 @@ fn print_suite_metrics(
             );
         }
 
-        let mut ranked: Vec<(&str, f64)> = corpus
-            .iter()
-            .zip(corpus_embeddings)
-            .map(|(symbol, embedding)| (symbol.id, cosine(query_embedding, embedding)))
-            .collect();
-        ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+        let ranked = top_k(query_embedding, corpus_embeddings, corpus_embeddings.len());
 
         let relevant_count = query.relevant.len() as f64;
         recall_at_1 += ranked
             .iter()
             .take(1)
-            .filter(|(id, _)| query.relevant.contains(id))
+            .filter(|(index, _)| query.relevant.contains(&corpus[*index].id))
             .count() as f64
             / relevant_count;
         recall_at_3 += ranked
             .iter()
             .take(3)
-            .filter(|(id, _)| query.relevant.contains(id))
+            .filter(|(index, _)| query.relevant.contains(&corpus[*index].id))
             .count() as f64
             / relevant_count;
         let first_relevant = ranked
             .iter()
-            .position(|(id, _)| query.relevant.contains(id))
+            .position(|(index, _)| query.relevant.contains(&corpus[*index].id))
             .expect("relevant symbol must be ranked");
         reciprocal_rank += 1.0 / (first_relevant + 1) as f64;
 
-        let best_relevant = ranked
+        let best_relevant = corpus
             .iter()
-            .filter(|(id, _)| query.relevant.contains(id))
-            .map(|(_, score)| *score)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let best_negative = ranked
+            .zip(corpus_embeddings)
+            .filter(|(symbol, _)| query.relevant.contains(&symbol.id))
+            .map(|(_, embedding)| cosine_similarity(query_embedding, embedding))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let best_negative = corpus
             .iter()
-            .filter(|(id, _)| !query.relevant.contains(id))
-            .map(|(_, score)| *score)
-            .fold(f64::NEG_INFINITY, f64::max);
+            .zip(corpus_embeddings)
+            .filter(|(symbol, _)| !query.relevant.contains(&symbol.id))
+            .map(|(_, embedding)| cosine_similarity(query_embedding, embedding))
+            .fold(f32::NEG_INFINITY, f32::max);
         assert!(best_relevant.is_finite() && best_negative.is_finite());
-        margin += best_relevant - best_negative;
+        margin += f64::from(best_relevant - best_negative);
     }
 
     let query_count = suite.queries.len() as f64;
@@ -556,11 +533,11 @@ fn print_suite_metrics(
 }
 
 fn prepare_model(
-    spec: ModelSpec,
+    spec: &ModelSpec,
     cache_dir: &Path,
     corpus: &[Symbol],
     suites: &[QuerySuite],
-) -> PreparedModel {
+) -> TextEmbedding {
     let corpus_inputs: Vec<String> = corpus.iter().map(format_symbol).collect();
     let query_inputs: Vec<String> = suites
         .iter()
@@ -635,10 +612,7 @@ fn prepare_model(
     }
     assert_eq!(offset, query_embeddings.len());
 
-    PreparedModel {
-        name: spec.name,
-        model,
-    }
+    model
 }
 
 fn benchmark_embedding_models(criterion: &mut Criterion) {
@@ -657,50 +631,32 @@ fn benchmark_embedding_models(criterion: &mut Criterion) {
     // Loading one model at a time to keep the all-model run within practical memory limits
     for spec in selected_model_specs() {
         // Preparing quality metrics first so Criterion measures a warmed runtime
-        let mut prepared = prepare_model(spec, &cache_dir, &corpus, &suites);
+        let mut model = prepare_model(&spec, &cache_dir, &corpus, &suites);
 
-        {
-            let mut group = criterion.benchmark_group(format!(
-                "steady_state_single_query_embedding/{}",
-                prepared.name
-            ));
+        for (group_name, benchmark_name, inputs, elements, failure) in [
+            (
+                "steady_state_single_query_embedding",
+                "raw_query",
+                single_query.as_slice(),
+                1,
+                "single-query embedding failed",
+            ),
+            (
+                "steady_state_batch_32_code_chunk_embedding",
+                "formatted_code_chunks",
+                batch_32.as_slice(),
+                32,
+                "batch-32 embedding failed",
+            ),
+        ] {
+            let mut group = criterion.benchmark_group(format!("{group_name}/{}", spec.name));
             group.sample_size(SAMPLE_SIZE);
             group.sampling_mode(SamplingMode::Flat);
             group.measurement_time(MEASUREMENT_TIME);
             group.warm_up_time(WARM_UP_TIME);
-            group.throughput(Throughput::Elements(1));
-            group.bench_function("raw_query", |bencher| {
-                bencher.iter(|| {
-                    black_box(
-                        prepared
-                            .model
-                            .embed(black_box(&single_query), None)
-                            .expect("single-query embedding failed"),
-                    )
-                });
-            });
-            group.finish();
-        }
-
-        {
-            let mut group = criterion.benchmark_group(format!(
-                "steady_state_batch_32_code_chunk_embedding/{}",
-                prepared.name
-            ));
-            group.sample_size(SAMPLE_SIZE);
-            group.sampling_mode(SamplingMode::Flat);
-            group.measurement_time(MEASUREMENT_TIME);
-            group.warm_up_time(WARM_UP_TIME);
-            group.throughput(Throughput::Elements(32));
-            group.bench_function("formatted_code_chunks", |bencher| {
-                bencher.iter(|| {
-                    black_box(
-                        prepared
-                            .model
-                            .embed(black_box(&batch_32), None)
-                            .expect("batch-32 embedding failed"),
-                    )
-                });
+            group.throughput(Throughput::Elements(elements));
+            group.bench_function(benchmark_name, |bencher| {
+                bencher.iter(|| black_box(model.embed(black_box(inputs), None).expect(failure)));
             });
             group.finish();
         }

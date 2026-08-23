@@ -11,12 +11,12 @@ use tokio::sync::Mutex;
 use super::{
     helpers::{
         floats_to_blob, get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id,
-        parse_confidence, parse_edge_kind, parse_node_row, unix_secs,
+        parse_edge_kind, parse_node_row,
     },
     migrations,
     types::{
-        Confidence, EdgeKind, EdgeWithNode, GraphStats, Language, Neighbors, Node, NodeKind,
-        NodeWithDegree, ParseResult, TraverseDir, TraverseNode, TraverseResult,
+        EdgeKind, EdgeWithNode, GraphStats, Language, Neighbors, Node, NodeKind, NodeWithDegree,
+        ParseResult, TraverseDir, TraverseNode, TraverseResult,
     },
 };
 
@@ -79,11 +79,10 @@ impl GraphStore {
         result: ParseResult,
     ) -> Result<()> {
         let conn = self.write_conn.lock().await;
-        let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        Self::write_file_in_tx(&tx, rel_path, language, mtime, &result, now).await?;
+        Self::write_file_in_tx(&tx, rel_path, language, mtime, &result).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -100,12 +99,11 @@ impl GraphStore {
             return Ok(());
         }
         let conn = self.write_conn.lock().await;
-        let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
         for (rel_path, language, mtime, result) in &batch {
-            Self::write_file_in_tx(&tx, rel_path, *language, *mtime, result, now).await?;
+            Self::write_file_in_tx(&tx, rel_path, *language, *mtime, result).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -120,7 +118,6 @@ impl GraphStore {
         language: Language,
         mtime: i64,
         result: &ParseResult,
-        now: i64,
     ) -> Result<()> {
         // Removing stale data for this file before reinserting
         tx.execute(
@@ -144,8 +141,8 @@ impl GraphStore {
             }
             let mut rows = tx
                 .query(
-                    "insert into nodes (kind, name, fqn, file, line, col, language, confidence, indexed_at, content)
-                     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    "insert into nodes (kind, name, fqn, file, line, col, language, content)
+                     values (?, ?, ?, ?, ?, ?, ?, ?)
                      returning id",
                     libsql::params_from_iter(vec![
                         Value::Text(node.kind.to_string()),
@@ -155,8 +152,6 @@ impl GraphStore {
                         Value::Integer(node.line as i64),
                         Value::Integer(node.col as i64),
                         Value::Text(language.to_string()),
-                        Value::Text(node.confidence.to_string()),
-                        Value::Integer(now),
                         Value::Text(node.content.clone()),
                     ]),
                 )
@@ -173,14 +168,12 @@ impl GraphStore {
                 continue;
             };
             tx.execute(
-                "insert into edges (from_id, to_fqn, kind, confidence, indexed_at)
-                 values (?, ?, ?, ?, ?)",
+                "insert into edges (from_id, to_fqn, kind)
+                 values (?, ?, ?)",
                 libsql::params_from_iter(vec![
                     Value::Integer(from_id),
                     Value::Text(edge.to_fqn.clone()),
                     Value::Text(edge.kind.to_string()),
-                    Value::Text(edge.confidence.to_string()),
-                    Value::Integer(now),
                 ]),
             )
             .await?;
@@ -188,15 +181,12 @@ impl GraphStore {
 
         // Recording the file's index state
         tx.execute(
-            "insert or replace into files (path, language, mtime, indexed_at, node_count, edge_count)
-             values (?, ?, ?, ?, ?, ?)",
+            "insert or replace into files (path, language, mtime)
+             values (?, ?, ?)",
             libsql::params_from_iter(vec![
                 Value::Text(rel_path.to_owned()),
                 Value::Text(language.to_string()),
                 Value::Integer(mtime),
-                Value::Integer(now),
-                Value::Integer(result.nodes.len() as i64),
-                Value::Integer(result.edges.len() as i64),
             ]),
         )
         .await?;
@@ -289,7 +279,7 @@ impl GraphStore {
 
         let where_clause = format!("where {}", clauses.join(" and "));
         let sql = format!(
-            "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
+            "select id, kind, fqn, file, line
              from nodes {where_clause}
              order by name limit ?"
         );
@@ -307,7 +297,7 @@ impl GraphStore {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select id, kind, name, fqn, file, line, col, language, confidence, indexed_at
+                "select id, kind, fqn, file, line
                  from nodes where file = ? and kind != 'file' order by line",
                 libsql::params_from_iter([Value::Text(file.to_owned())]),
             )
@@ -398,8 +388,7 @@ impl GraphStore {
         let (sql, params) = if language.is_none() && kind.is_none() {
             (
                 format!(
-                    "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                            n.language, n.confidence, n.indexed_at,
+                    "select n.id, n.kind, n.fqn, n.file, n.line,
                             1.0 - vector_distance_cos(e.embedding, ?1) as score
                      from vector_top_k('{VECTOR_INDEX_NAME}', ?1, ?2) v
                      join node_embeddings e on e.rowid = v.id
@@ -422,8 +411,7 @@ impl GraphStore {
             params.push(Value::Integer(limit));
             (
                 format!(
-                    "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                            n.language, n.confidence, n.indexed_at,
+                    "select n.id, n.kind, n.fqn, n.file, n.line,
                             1.0 - vector_distance_cos(e.embedding, ?) as score
                      from node_embeddings e
                      join nodes n on n.id = e.node_id
@@ -442,7 +430,7 @@ impl GraphStore {
             .await?;
         let mut results = Vec::new();
         while let Some(row) = rows.next().await? {
-            results.push((parse_node_row(&row)?, row.get(10)?));
+            results.push((parse_node_row(&row)?, row.get(5)?));
         }
         Ok(results)
     }
@@ -452,9 +440,7 @@ impl GraphStore {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                        n.language, n.confidence, n.indexed_at,
-                        e.to_fqn, e.kind, e.confidence
+                "select n.id, n.kind, n.fqn, n.file, n.line, e.kind
                  from edges e
                  join nodes n on n.id = e.from_id
                  where e.to_fqn = ?
@@ -465,27 +451,21 @@ impl GraphStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let from_node = parse_node_row(&row)?;
-            let to_fqn: String = row.get(10)?;
-            let kind_str: String = row.get(11)?;
-            let kind = parse_edge_kind(kind_str);
-            let conf_str: String = row.get(12)?;
-            let confidence = parse_confidence(conf_str);
+            let kind_str: String = row.get(5)?;
             out.push(EdgeWithNode {
                 from_node,
-                to_fqn,
-                kind,
-                confidence,
+                kind: parse_edge_kind(kind_str),
             });
         }
         Ok(out)
     }
 
     /// Returns all outgoing edges from the node with the given FQN.
-    pub async fn callees(&self, fqn: &str) -> Result<Vec<(String, EdgeKind, Confidence)>> {
+    pub async fn callees(&self, fqn: &str) -> Result<Vec<(String, EdgeKind)>> {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select e.to_fqn, e.kind, e.confidence
+                "select e.to_fqn, e.kind
                  from edges e
                  join nodes n on n.id = e.from_id
                  where n.fqn = ?
@@ -497,10 +477,7 @@ impl GraphStore {
         while let Some(row) = rows.next().await? {
             let to_fqn: String = row.get(0)?;
             let kind_str: String = row.get(1)?;
-            let kind = parse_edge_kind(kind_str);
-            let conf_str: String = row.get(2)?;
-            let confidence = parse_confidence(conf_str);
-            out.push((to_fqn, kind, confidence));
+            out.push((to_fqn, parse_edge_kind(kind_str)));
         }
         Ok(out)
     }
@@ -535,14 +512,12 @@ impl GraphStore {
         let mut in_params = vec![Value::Text(fqn.to_owned())];
         let in_sql = if let Some(kf) = kind_filter {
             in_params.push(Value::Text(kf.to_string()));
-            "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                    n.language, n.confidence, n.indexed_at, e.kind
+            "select n.id, n.kind, n.fqn, n.file, n.line, e.kind
              from edges e
              join nodes n on n.id = e.from_id
              where e.to_fqn = ? and e.kind = ? order by n.file, n.line"
         } else {
-            "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                    n.language, n.confidence, n.indexed_at, e.kind
+            "select n.id, n.kind, n.fqn, n.file, n.line, e.kind
              from edges e
              join nodes n on n.id = e.from_id
              where e.to_fqn = ? order by n.file, n.line"
@@ -553,7 +528,7 @@ impl GraphStore {
         let mut incoming: Vec<(Node, EdgeKind)> = Vec::new();
         while let Some(row) = rows.next().await? {
             let node = parse_node_row(&row)?;
-            let kind_str: String = row.get(10)?;
+            let kind_str: String = row.get(5)?;
             incoming.push((node, parse_edge_kind(kind_str)));
         }
 
@@ -639,8 +614,7 @@ impl GraphStore {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select n.id, n.kind, n.name, n.fqn, n.file, n.line, n.col,
-                        n.language, n.confidence, n.indexed_at,
+                "select n.id, n.kind, n.fqn, n.file, n.line,
                         (select count(*) from edges where from_id = n.id) as out_deg,
                         (select count(*) from edges where to_fqn = n.fqn) as in_deg
                  from nodes n
@@ -653,13 +627,12 @@ impl GraphStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let node = parse_node_row(&row)?;
-            let out_degree: i64 = row.get(10)?;
-            let in_degree: i64 = row.get(11)?;
+            let out_degree: i64 = row.get(5)?;
+            let in_degree: i64 = row.get(6)?;
             out.push(NodeWithDegree {
                 node,
                 out_degree,
                 in_degree,
-                total_degree: out_degree + in_degree,
             });
         }
         Ok(out)
@@ -791,7 +764,7 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Batch-inserts resolved calls edges with `inferred` confidence.
+    /// Inserts resolved calls edges in one transaction.
     ///
     /// Returns the number of edges inserted.
     pub async fn insert_calls_edges(&self, edges: &[(i64, String)]) -> Result<usize> {
@@ -799,18 +772,16 @@ impl GraphStore {
             return Ok(0);
         }
         let conn = self.write_conn.lock().await;
-        let now = unix_secs();
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
         for (from_id, to_fqn) in edges {
             tx.execute(
-                "insert into edges (from_id, to_fqn, kind, confidence, indexed_at)
-                 values (?, ?, 'calls', 'inferred', ?)",
+                "insert into edges (from_id, to_fqn, kind)
+                 values (?, ?, 'calls')",
                 libsql::params_from_iter(vec![
                     Value::Integer(*from_id),
                     Value::Text(to_fqn.clone()),
-                    Value::Integer(now),
                 ]),
             )
             .await?;
@@ -835,7 +806,7 @@ mod tests {
 
     use super::GraphStore;
     use crate::db::{
-        Confidence, EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
+        EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
     };
 
     async fn new_store() -> (GraphStore, TempDir) {
@@ -866,7 +837,6 @@ mod tests {
                     line: 0,
                     col: 0,
                     content: String::new(),
-                    confidence: Confidence::Extracted,
                 },
                 ParsedNode {
                     kind: NodeKind::Struct,
@@ -875,7 +845,6 @@ mod tests {
                     line: 1,
                     col: 0,
                     content: "struct Foo {}".into(),
-                    confidence: Confidence::Extracted,
                 },
                 ParsedNode {
                     kind: NodeKind::Method,
@@ -884,7 +853,6 @@ mod tests {
                     line: 2,
                     col: 0,
                     content: "fn new() -> Self { Self {} }".into(),
-                    confidence: Confidence::Extracted,
                 },
             ],
             edges: vec![
@@ -892,25 +860,28 @@ mod tests {
                     from_fqn: "src/lib.rs".into(),
                     to_fqn: "src/lib.rs::Foo".into(),
                     kind: EdgeKind::Contains,
-                    confidence: Confidence::Extracted,
                 },
                 ParsedEdge {
                     from_fqn: "src/lib.rs::Foo".into(),
                     to_fqn: "src/lib.rs::Foo::new".into(),
                     kind: EdgeKind::Contains,
-                    confidence: Confidence::Extracted,
                 },
             ],
         }
     }
 
-    #[tokio::test]
-    async fn file_symbols_excludes_file_node() {
-        let (store, _dir) = new_store().await;
+    async fn sample_store() -> (GraphStore, TempDir) {
+        let (store, dir) = new_store().await;
         store
             .index_file("src/lib.rs", Language::Rust, 1, sample_result())
             .await
             .unwrap();
+        (store, dir)
+    }
+
+    #[tokio::test]
+    async fn file_symbols_excludes_file_node() {
+        let (store, _dir) = sample_store().await;
         let nodes = store.file_symbols("src/lib.rs").await.unwrap();
         assert_eq!(nodes.len(), 2);
         assert!(nodes.iter().all(|n| n.kind != NodeKind::File));
@@ -918,11 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_symbols_ordered_by_line() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let nodes = store.file_symbols("src/lib.rs").await.unwrap();
         assert!(nodes.windows(2).all(|w| w[0].line <= w[1].line));
     }
@@ -935,11 +902,7 @@ mod tests {
 
     #[tokio::test]
     async fn semantic_search_uses_vector_index_and_filters() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let pending = store.pending_embedding_inputs().await.unwrap();
         assert_eq!(pending.len(), 2);
         let error = store
@@ -974,22 +937,14 @@ mod tests {
 
     #[tokio::test]
     async fn find_nodes_prefix_matches() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let results = store.find_nodes("Fo", None, None, 10).await.unwrap();
-        assert!(results.iter().any(|n| n.name == "Foo"));
+        assert!(results.iter().any(|n| n.fqn == "src/lib.rs::Foo"));
     }
 
     #[tokio::test]
     async fn find_nodes_no_match_returns_empty() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         assert!(
             store
                 .find_nodes("Zzz", None, None, 10)
@@ -1001,26 +956,18 @@ mod tests {
 
     #[tokio::test]
     async fn find_nodes_kind_filter() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let results = store
             .find_nodes("", None, Some(NodeKind::Struct), 10)
             .await
             .unwrap();
         assert!(results.iter().all(|n| n.kind == NodeKind::Struct));
-        assert!(results.iter().any(|n| n.name == "Foo"));
+        assert!(results.iter().any(|n| n.fqn == "src/lib.rs::Foo"));
     }
 
     #[tokio::test]
     async fn find_nodes_language_filter_excludes_other_langs() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         assert!(
             store
                 .find_nodes("Foo", Some(Language::Go), None, 10)
@@ -1032,58 +979,34 @@ mod tests {
 
     #[tokio::test]
     async fn find_nodes_respects_limit() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let results = store.find_nodes("", None, None, 1).await.unwrap();
         assert_eq!(results.len(), 1);
     }
 
     #[tokio::test]
     async fn callers_finds_parent_container() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let callers = store.callers("src/lib.rs::Foo::new").await.unwrap();
         assert!(callers.iter().any(|c| c.from_node.fqn == "src/lib.rs::Foo"));
     }
 
     #[tokio::test]
     async fn callers_empty_for_unreferenced_node() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         assert!(store.callers("src/lib.rs").await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn callees_lists_outgoing_edges() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let callees = store.callees("src/lib.rs::Foo").await.unwrap();
-        assert!(
-            callees
-                .iter()
-                .any(|(fqn, _, _)| fqn == "src/lib.rs::Foo::new")
-        );
+        assert!(callees.iter().any(|(fqn, _)| fqn == "src/lib.rs::Foo::new"));
     }
 
     #[tokio::test]
     async fn neighbors_outgoing() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let n = store.neighbors("src/lib.rs::Foo", None).await.unwrap();
         assert!(
             n.outgoing
@@ -1094,11 +1017,7 @@ mod tests {
 
     #[tokio::test]
     async fn neighbors_incoming() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let n = store.neighbors("src/lib.rs::Foo::new", None).await.unwrap();
         assert!(
             n.incoming
@@ -1109,11 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn neighbors_kind_filter_excludes_mismatched() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let n = store
             .neighbors("src/lib.rs::Foo", Some(EdgeKind::Imports))
             .await
@@ -1124,11 +1039,7 @@ mod tests {
 
     #[tokio::test]
     async fn traverse_out_reaches_descendants() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let result = store
             .traverse("src/lib.rs", TraverseDir::Out, 2)
             .await
@@ -1141,11 +1052,7 @@ mod tests {
 
     #[tokio::test]
     async fn traverse_in_reaches_ancestors() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let result = store
             .traverse("src/lib.rs::Foo::new", TraverseDir::In, 2)
             .await
@@ -1157,11 +1064,7 @@ mod tests {
 
     #[tokio::test]
     async fn traverse_depth_limits_expansion() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let result = store
             .traverse("src/lib.rs", TraverseDir::Out, 1)
             .await
@@ -1186,11 +1089,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_file_removes_nodes_and_mtime() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         store.delete_file("src/lib.rs").await.unwrap();
         assert!(store.file_symbols("src/lib.rs").await.unwrap().is_empty());
         assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
@@ -1226,11 +1125,7 @@ mod tests {
 
     #[tokio::test]
     async fn reindex_replaces_stale_nodes() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
 
         let updated = ParseResult {
             nodes: vec![
@@ -1241,7 +1136,6 @@ mod tests {
                     line: 0,
                     col: 0,
                     content: String::new(),
-                    confidence: Confidence::Extracted,
                 },
                 ParsedNode {
                     kind: NodeKind::Fn,
@@ -1250,14 +1144,12 @@ mod tests {
                     line: 1,
                     col: 0,
                     content: "fn bar() {}".into(),
-                    confidence: Confidence::Extracted,
                 },
             ],
             edges: vec![ParsedEdge {
                 from_fqn: "src/lib.rs".into(),
                 to_fqn: "src/lib.rs::bar".into(),
                 kind: EdgeKind::Contains,
-                confidence: Confidence::Extracted,
             }],
         };
         store
@@ -1267,33 +1159,25 @@ mod tests {
 
         let nodes = store.file_symbols("src/lib.rs").await.unwrap();
         assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].name, "bar");
+        assert_eq!(nodes[0].fqn, "src/lib.rs::bar");
         let mtimes = store.indexed_file_mtimes().await.unwrap();
         assert_eq!(mtimes.get("src/lib.rs"), Some(&2));
     }
 
     #[tokio::test]
     async fn hubs_ordered_by_degree_descending() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let hubs = store.hubs(10).await.unwrap();
         assert!(!hubs.is_empty());
         assert!(
             hubs.windows(2)
-                .all(|w| w[0].total_degree >= w[1].total_degree)
+                .all(|w| { w[0].out_degree + w[0].in_degree >= w[1].out_degree + w[1].in_degree })
         );
     }
 
     #[tokio::test]
     async fn stats_counts_match_indexed_data() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let stats = store.stats().await.unwrap();
         assert_eq!(stats.total_files, 1);
         assert_eq!(stats.total_nodes, 3); // file node + Foo + new
@@ -1316,11 +1200,7 @@ mod tests {
 
     #[tokio::test]
     async fn name_index_maps_short_names() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let idx = store.name_index().await.unwrap();
         let rust = idx.get(&Language::Rust).unwrap();
         // sample_result has nodes named "lib" (File), "Foo" (Struct), "new" (Fn)
@@ -1332,11 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_fqn_ids_covers_all_nodes() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let map = store.file_fqn_ids("src/lib.rs").await.unwrap();
         assert!(map.contains_key("src/lib.rs"));
         assert!(map.contains_key("src/lib.rs::Foo"));
@@ -1345,11 +1221,7 @@ mod tests {
 
     #[tokio::test]
     async fn all_indexed_files_returns_indexed_path() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let files = store.all_indexed_files().await.unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "src/lib.rs");
@@ -1365,8 +1237,8 @@ mod tests {
             .await
             .unwrap();
         tx.execute(
-            "insert into files (path, language, mtime, indexed_at) values (?, ?, ?, ?)",
-            libsql::params!["src/lib.rs", "rust", 1, 1],
+            "insert into files (path, language, mtime) values (?, ?, ?)",
+            libsql::params!["src/lib.rs", "rust", 1],
         )
         .await
         .unwrap();
@@ -1403,7 +1275,6 @@ mod tests {
             line: 1,
             col: 0,
             content: "var _ = value".into(),
-            confidence: Confidence::Extracted,
         };
         let result = ParseResult {
             nodes: vec![dup("pkg/foo.go::_"), dup("pkg/foo.go::_")],
@@ -1420,11 +1291,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_file_cascades_source_edges() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         store.delete_file("src/lib.rs").await.unwrap();
         let stats = store.stats().await.unwrap();
         assert_eq!(stats.total_edges, 0);
@@ -1432,11 +1299,7 @@ mod tests {
 
     #[tokio::test]
     async fn insert_and_delete_calls_edges() {
-        let (store, _dir) = new_store().await;
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
-            .await
-            .unwrap();
+        let (store, _dir) = sample_store().await;
         let map = store.file_fqn_ids("src/lib.rs").await.unwrap();
         let from_id = *map.get("src/lib.rs::Foo::new").unwrap();
 
@@ -1447,17 +1310,17 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
 
-        // Edge should appear in callees: Vec<(to_fqn, kind, confidence)>
+        // Checking that the edge appears in callees
         let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
         assert!(
             callees
                 .iter()
-                .any(|(to, kind, _)| to == "src/lib.rs::Foo" && *kind == EdgeKind::Calls)
+                .any(|(to, kind)| to == "src/lib.rs::Foo" && *kind == EdgeKind::Calls)
         );
 
         // Deleting calls edges removes it
         store.delete_calls_edges().await.unwrap();
         let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
-        assert!(!callees.iter().any(|(_, kind, _)| *kind == EdgeKind::Calls));
+        assert!(!callees.iter().any(|(_, kind)| *kind == EdgeKind::Calls));
     }
 }

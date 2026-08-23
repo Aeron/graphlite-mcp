@@ -4,6 +4,4 @@ pub(crate) mod store;
 pub(crate) mod types;
 
 pub use store::GraphStore;
-pub use types::{
-    Confidence, EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
-};
+pub use types::{EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir};

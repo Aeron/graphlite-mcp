@@ -6,17 +6,13 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
-use crate::db::{Language, ParseResult};
+use crate::db::{Language, NodeKind, ParseResult, ParsedNode};
 
 const MAX_LEADING_COMMENT_CHARS: usize = 500;
 
 pub use go::parse_go;
 pub use python::parse_python;
 pub use rust::parse_rust;
-
-pub use go::extract_call_sites as extract_go_call_sites;
-pub use python::extract_call_sites as extract_python_call_sites;
-pub use rust::extract_call_sites as extract_rust_call_sites;
 
 /// Detects the language of a source file from its extension.
 ///
@@ -28,6 +24,16 @@ pub fn language_from_path(path: &Path) -> Option<Language> {
         "py" => Some(Language::Python),
         _ => None,
     }
+}
+
+/// Builds a syntax tree for source text.
+pub(super) fn parse_tree(
+    source: &str,
+    language: tree_sitter::Language,
+) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    parser.parse(source.as_bytes(), None)
 }
 
 /// Extracts the text of a named child field from a tree-sitter node.
@@ -92,6 +98,21 @@ pub(super) fn file_stem(rel_path: &str) -> String {
         .to_owned()
 }
 
+/// Creates a parse result containing only the synthetic file root.
+pub(super) fn synthetic_file_result(rel_path: &str) -> ParseResult {
+    ParseResult {
+        nodes: vec![ParsedNode {
+            kind: NodeKind::File,
+            name: file_stem(rel_path),
+            fqn: rel_path.to_owned(),
+            line: 0,
+            col: 0,
+            content: String::new(),
+        }],
+        ..ParseResult::default()
+    }
+}
+
 /// Extracts call sites from a source file for later cross-file resolution.
 ///
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
@@ -102,9 +123,9 @@ pub fn extract_call_sites(
     language: Language,
 ) -> Vec<(String, String)> {
     match language {
-        Language::Rust => extract_rust_call_sites(source, rel_path),
-        Language::Go => extract_go_call_sites(source, rel_path),
-        Language::Python => extract_python_call_sites(source, rel_path),
+        Language::Rust => rust::extract_call_sites(source, rel_path),
+        Language::Go => go::extract_call_sites(source, rel_path),
+        Language::Python => python::extract_call_sites(source, rel_path),
     }
 }
 

@@ -5,11 +5,11 @@ mod cli;
 mod config;
 mod db;
 mod embedding;
-mod errors;
 mod indexer;
 mod mcp;
 mod output;
 mod parser;
+mod tool_params;
 
 use cli::{Cli, Command};
 use mcp::GraphServer;

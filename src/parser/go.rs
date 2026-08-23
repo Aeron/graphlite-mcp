@@ -1,39 +1,26 @@
 use tree_sitter::Node;
 
-use super::{field_text, file_stem, node_text, node_text_with_leading_comments};
-use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
+use super::{
+    field_text, node_text, node_text_with_leading_comments, parse_tree, synthetic_file_result,
+};
+use crate::db::{EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Go source file and extracts code symbols and structural edges.
 ///
 /// Extracts: functions, methods (with receiver type), type declarations
 /// (struct, interface, alias), constants, variables, and import paths.
 pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
-    let language: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return ParseResult::default();
-    }
-
-    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+    let Some(tree) = parse_tree(source, tree_sitter_go::LANGUAGE.into()) else {
         return ParseResult::default();
     };
 
-    let mut result = ParseResult::default();
-    result.nodes.push(ParsedNode {
-        kind: NodeKind::File,
-        name: file_stem(rel_path),
-        fqn: rel_path.to_owned(),
-        line: 0,
-        col: 0,
-        content: String::new(),
-        confidence: Confidence::Extracted,
-    });
+    let mut result = synthetic_file_result(rel_path);
 
     let src = source.as_bytes();
     let root = tree.root_node();
+    let mut cursor = root.walk();
 
-    for i in 0..root.child_count() {
-        let Some(child) = root.child(i) else { continue };
+    for child in root.named_children(&mut cursor) {
         match child.kind() {
             "function_declaration" => {
                 handle_function(src, child, rel_path, &mut result);
@@ -75,13 +62,11 @@ fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRes
         line: pos.row as u32 + 1,
         col: pos.column as u32,
         content: node_text_with_leading_comments(node, &[node], src),
-        confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
         from_fqn: file.to_owned(),
         to_fqn: fqn,
         kind: EdgeKind::Contains,
-        confidence: Confidence::Extracted,
     });
 }
 
@@ -106,20 +91,18 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
         line: pos.row as u32 + 1,
         col: pos.column as u32,
         content: node_text_with_leading_comments(node, &[node], src),
-        confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn,
         to_fqn: fqn,
         kind: EdgeKind::Contains,
-        confidence: Confidence::Extracted,
     });
 }
 
 fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     // type_declaration can contain multiple type_spec children
-    for i in 0..node.child_count() {
-        let Some(spec) = node.child(i) else { continue };
+    let mut cursor = node.walk();
+    for spec in node.named_children(&mut cursor) {
         if spec.kind() != "type_spec" {
             continue;
         }
@@ -146,13 +129,11 @@ fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRe
             line: pos.row as u32 + 1,
             col: pos.column as u32,
             content: node_text_with_leading_comments(spec, &[spec, node], src),
-            confidence: Confidence::Extracted,
         });
         result.edges.push(ParsedEdge {
             from_fqn: file.to_owned(),
             to_fqn: fqn,
             kind: EdgeKind::Contains,
-            confidence: Confidence::Extracted,
         });
     }
 }
@@ -165,8 +146,8 @@ fn handle_value_decl(
     result: &mut ParseResult,
 ) {
     // const/var blocks can have multiple spec children
-    for i in 0..node.child_count() {
-        let Some(spec) = node.child(i) else { continue };
+    let mut cursor = node.walk();
+    for spec in node.named_children(&mut cursor) {
         if !matches!(spec.kind(), "const_spec" | "var_spec") {
             continue;
         }
@@ -187,13 +168,11 @@ fn handle_value_decl(
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
                 content: node_text_with_leading_comments(spec, &[spec, node], src),
-                confidence: Confidence::Extracted,
             });
             result.edges.push(ParsedEdge {
                 from_fqn: file.to_owned(),
                 to_fqn: fqn,
                 kind: EdgeKind::Contains,
-                confidence: Confidence::Extracted,
             });
         }
     }
@@ -201,11 +180,11 @@ fn handle_value_decl(
 
 fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     // Collecting import paths from import_spec children
-    for i in 0..node.child_count() {
-        let Some(child) = node.child(i) else { continue };
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
         if child.kind() == "import_spec_list" {
-            for j in 0..child.child_count() {
-                let Some(spec) = child.child(j) else { continue };
+            let mut list_cursor = child.walk();
+            for spec in child.named_children(&mut list_cursor) {
                 if spec.kind() == "import_spec" {
                     push_import(src, spec, file, result);
                 }
@@ -226,7 +205,6 @@ fn push_import(src: &[u8], spec: Node<'_>, file: &str, result: &mut ParseResult)
                 from_fqn: file.to_owned(),
                 to_fqn: path.to_owned(),
                 kind: EdgeKind::Imports,
-                confidence: Confidence::Extracted,
             });
         }
     }
@@ -237,20 +215,15 @@ fn push_import(src: &[u8], spec: Node<'_>, file: &str, result: &mut ParseResult)
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
 /// inside function or method bodies.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
-    let language: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return vec![];
-    }
-    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+    let Some(tree) = parse_tree(source, tree_sitter_go::LANGUAGE.into()) else {
         return vec![];
     };
     let mut sites = Vec::new();
     let src = source.as_bytes();
     let root = tree.root_node();
+    let mut cursor = root.walk();
 
-    for i in 0..root.child_count() {
-        let Some(child) = root.child(i) else { continue };
+    for child in root.named_children(&mut cursor) {
         match child.kind() {
             "function_declaration" => {
                 let name = field_text(child, "name", src);
@@ -312,10 +285,9 @@ fn collect_go_call_exprs(
             _ => {}
         }
     }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_go_call_exprs(src, child, caller_fqn, sites);
-        }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_go_call_exprs(src, child, caller_fqn, sites);
     }
 }
 
@@ -325,10 +297,8 @@ fn receiver_type_name(src: &[u8], method_node: Node<'_>) -> String {
     let Some(receiver) = method_node.child_by_field_name("receiver") else {
         return String::new();
     };
-    for i in 0..receiver.child_count() {
-        let Some(child) = receiver.child(i) else {
-            continue;
-        };
+    let mut cursor = receiver.walk();
+    for child in receiver.named_children(&mut cursor) {
         if child.kind() == "parameter_declaration"
             && let Some(type_node) = child.child_by_field_name("type")
         {

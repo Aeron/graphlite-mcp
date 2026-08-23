@@ -1,6 +1,4 @@
-use crate::db::types::{
-    Confidence, EdgeKind, EdgeWithNode, Neighbors, Node, NodeWithDegree, TraverseResult,
-};
+use crate::db::types::{EdgeKind, EdgeWithNode, Neighbors, Node, NodeWithDegree, TraverseResult};
 
 /// Converts one graph node into its compact navigation row.
 pub(crate) fn node_json(node: &Node) -> serde_json::Value {
@@ -9,15 +7,6 @@ pub(crate) fn node_json(node: &Node) -> serde_json::Value {
         "kind": node.kind,
         "line": node.line,
     })
-}
-
-/// Adds edge confidence to a structured row.
-pub(crate) fn with_confidence(
-    mut value: serde_json::Value,
-    confidence: Confidence,
-) -> serde_json::Value {
-    value["confidence"] = serde_json::json!(confidence);
-    value
 }
 
 /// Converts graph nodes into compact navigation rows.
@@ -49,30 +38,29 @@ pub(crate) fn callers_json(callers: &[EdgeWithNode]) -> serde_json::Value {
         callers
             .iter()
             .map(|edge| {
-                with_confidence(
-                    serde_json::json!({
-                        "fqn": edge.from_node.fqn,
-                        "kind": edge.from_node.kind,
-                        "line": edge.from_node.line,
-                        "via": edge.kind,
-                    }),
-                    edge.confidence,
-                )
+                serde_json::json!({
+                    "fqn": edge.from_node.fqn,
+                    "kind": edge.from_node.kind,
+                    "line": edge.from_node.line,
+                    "via": edge.kind,
+                    "confidence": edge.kind.confidence(),
+                })
             })
             .collect(),
     )
 }
 
 /// Converts outgoing graph edges into compact callee rows.
-pub(crate) fn callees_json(callees: &[(String, EdgeKind, Confidence)]) -> serde_json::Value {
+pub(crate) fn callees_json(callees: &[(String, EdgeKind)]) -> serde_json::Value {
     serde_json::Value::Array(
         callees
             .iter()
-            .map(|(fqn, kind, confidence)| {
-                with_confidence(
-                    serde_json::json!({ "to_fqn": fqn, "kind": kind }),
-                    *confidence,
-                )
+            .map(|(fqn, kind)| {
+                serde_json::json!({
+                    "to_fqn": fqn,
+                    "kind": kind,
+                    "confidence": kind.confidence(),
+                })
             })
             .collect(),
     )

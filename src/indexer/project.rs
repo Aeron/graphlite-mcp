@@ -4,7 +4,7 @@ use anyhow::Result;
 use ignore::{DirEntry, WalkBuilder};
 use tokio::task::JoinSet;
 
-use super::ignore::{IgnoreMatcher, has_dot_dir_component};
+use super::ignore::has_dot_dir_component;
 use crate::{
     db::{GraphStore, Language},
     embedding::EmbeddingService,
@@ -115,16 +115,7 @@ pub async fn scan_project(
 }
 
 fn rel_in_scan_scope(rel: &str, scope_rel: Option<&str>) -> bool {
-    match scope_rel {
-        Some("") => true,
-        Some(scope) => {
-            rel == scope
-                || rel
-                    .strip_prefix(scope)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }
-        None => false,
-    }
+    scope_rel.is_some_and(|scope| Path::new(rel).starts_with(scope))
 }
 
 /// Parses and indexes a single source file.
@@ -190,25 +181,6 @@ async fn collect_scan_task(
     }
 }
 
-/// Removes indexed files whose paths now match ignore rules.
-///
-/// Earlier versions (or a watcher without ignore filtering) could index files
-/// under ignored directories. This deletes those stale rows. Returns the number
-/// of files removed.
-pub async fn prune_ignored(root: &Path, store: &Arc<GraphStore>) -> Result<usize> {
-    let matcher = IgnoreMatcher::new(root);
-    let files = store.all_indexed_files().await?;
-    let mut removed = 0usize;
-    for (rel, _lang) in &files {
-        if matcher.is_ignored(&root.join(rel), false) {
-            store.delete_file(rel).await?;
-            removed += 1;
-        }
-    }
-    tracing::info!(removed, "pruned indexed files matching ignore rules");
-    Ok(removed)
-}
-
 /// Stores embeddings for indexed symbols without vectors.
 pub async fn refresh_embeddings(
     store: &Arc<GraphStore>,
@@ -221,7 +193,7 @@ pub async fn refresh_embeddings(
     for batch in pending.chunks(BATCH_SIZE) {
         let ids: Vec<i64> = batch.iter().map(|(node_id, _)| *node_id).collect();
         let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
-        let (_, vectors) = embedding.embed_batch_owned(texts).await?;
+        let vectors = embedding.embed_batch_owned(texts).await?;
         stored += vectors.len();
         store
             .insert_embeddings(ids.into_iter().zip(vectors).collect())
@@ -235,8 +207,8 @@ pub async fn refresh_embeddings(
 ///
 /// Reads all indexed files from the store, re-parses each for call sites,
 /// resolves raw callee names against the project name index, and stores
-/// `calls` edges with `inferred` confidence. Clears all previous `calls`
-/// edges first so repeated calls are idempotent.
+/// `calls` edges. Output reports their derived confidence as `inferred`.
+/// Clears previous `calls` edges first so repeated calls are idempotent.
 ///
 /// `root` must be the project root (not a sub-directory), because relative
 /// paths from the store are joined against it to read source files.
@@ -406,8 +378,8 @@ mod tests {
         sync::Arc,
     };
 
-    use super::{file_mtime, prune_ignored, resolve_raw_callee, scan_project};
-    use crate::db::{GraphStore, Language, ParseResult};
+    use super::{file_mtime, resolve_raw_callee, scan_project};
+    use crate::db::GraphStore;
 
     #[test]
     fn ufcs_call_disambiguates_trait_qualified_methods() {
@@ -520,36 +492,5 @@ mod tests {
         scan_project(&project, &project, &store).await.unwrap();
 
         assert!(store.all_indexed_files().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn prune_ignored_removes_only_ignored_paths() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            GraphStore::open(&dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
-        let empty = || ParseResult {
-            nodes: vec![],
-            edges: vec![],
-        };
-        store
-            .index_file("vendor/x/y.go", Language::Go, 1, empty())
-            .await
-            .unwrap();
-        store
-            .index_file("src/main.rs", Language::Rust, 1, empty())
-            .await
-            .unwrap();
-
-        std::fs::write(dir.path().join(".gitignore"), "vendor/\n").unwrap();
-
-        let removed = prune_ignored(dir.path(), &store).await.unwrap();
-        assert_eq!(removed, 1);
-
-        let left = store.all_indexed_files().await.unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].0, "src/main.rs");
     }
 }

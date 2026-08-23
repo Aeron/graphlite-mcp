@@ -2,6 +2,7 @@ use std::{fmt::Display, io::Write, path::PathBuf, str::FromStr, sync::Arc};
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -12,6 +13,10 @@ use crate::{
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
         traverse_json,
+    },
+    tool_params::{
+        FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
+        SemanticSearchParams, TraverseParams, parse_optional,
     },
 };
 
@@ -50,116 +55,31 @@ pub(crate) struct ToolArgs {
 #[derive(Subcommand)]
 enum ToolCommand {
     /// Re-indexes the project or one project-relative path.
-    Index(IndexArgs),
+    Index(IndexParams),
     /// Shows graph-level statistics.
     Stats,
     /// Finds symbols by case-sensitive name prefix.
-    Find(FindArgs),
+    Find(FindParams),
     /// Finds symbols by semantic meaning.
-    SemanticSearch(SemanticSearchArgs),
+    SemanticSearch(SemanticSearchParams),
     /// Lists all symbols in one source file.
-    FileSymbols(FileSymbolsArgs),
+    FileSymbols(FileSymbolsParams),
     /// Lists nodes with edges pointing to one symbol.
-    Callers(FqnArgs),
+    Callers(FqnParams),
     /// Lists outgoing edges from one symbol.
-    Callees(FqnArgs),
+    Callees(FqnParams),
     /// Lists immediate incoming and outgoing neighbors.
-    Neighbors(NeighborsArgs),
+    Neighbors(NeighborsParams),
     /// Traverses graph dependencies breadth first.
-    Traverse(TraverseArgs),
+    Traverse(TraverseParams),
     /// Lists nodes with the highest total edge degree.
-    Hubs(HubsArgs),
+    Hubs(HubsParams),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
-}
-
-#[derive(Args)]
-struct IndexArgs {
-    /// Project-relative source file or directory; omit to index everything.
-    path: Option<String>,
-}
-
-#[derive(Args)]
-struct FindArgs {
-    /// Case-sensitive unqualified symbol name prefix.
-    name: String,
-
-    /// Exact source language: rust, go, or python.
-    #[arg(long)]
-    language: Option<String>,
-
-    /// Exact node kind.
-    #[arg(long)]
-    kind: Option<String>,
-
-    /// Maximum result count.
-    #[arg(long)]
-    limit: Option<i64>,
-}
-
-#[derive(Args)]
-struct SemanticSearchArgs {
-    /// Natural-language intent or code concept.
-    query: String,
-
-    /// Exact source language: rust, go, or python.
-    #[arg(long)]
-    language: Option<String>,
-
-    /// Exact node kind.
-    #[arg(long)]
-    kind: Option<String>,
-
-    /// Maximum result count.
-    #[arg(long)]
-    limit: Option<i64>,
-}
-
-#[derive(Args)]
-struct FileSymbolsArgs {
-    /// Exact project-relative source file path.
-    file: String,
-}
-
-#[derive(Args)]
-struct FqnArgs {
-    /// Exact fully-qualified symbol name.
-    fqn: String,
-}
-
-#[derive(Args)]
-struct NeighborsArgs {
-    /// Exact fully-qualified symbol name.
-    fqn: String,
-
-    /// Edge kind filter: contains, imports, implements, or calls.
-    #[arg(long)]
-    kind: Option<String>,
-}
-
-#[derive(Args)]
-struct TraverseArgs {
-    /// Exact fully-qualified symbol name.
-    fqn: String,
-
-    /// Maximum traversal depth.
-    #[arg(long)]
-    depth: Option<i64>,
-
-    /// Edge direction: out, in, or both.
-    #[arg(long)]
-    direction: Option<String>,
-}
-
-#[derive(Args)]
-struct HubsArgs {
-    /// Number of high-degree nodes to return.
-    #[arg(long)]
-    top_n: Option<i64>,
 }
 
 /// Runs one graph operation without starting the MCP server.
@@ -179,7 +99,7 @@ pub(crate) async fn run(config: &Config, args: ToolArgs) -> Result<()> {
     }
 }
 
-async fn index(config: &Config, format: OutputFormat, args: IndexArgs) -> Result<()> {
+async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Result<()> {
     let (root, store) = open_store(config, true)
         .await?
         .expect("create mode must open a store");
@@ -191,22 +111,22 @@ async fn index(config: &Config, format: OutputFormat, args: IndexArgs) -> Result
     indexer::scan_project(&target, &root, &store).await?;
     indexer::resolve_call_graph(&root, &store).await?;
     indexer::refresh_embeddings(&store, &embedding(config)).await?;
-    write_value(format, json!(store.stats().await?))
+    write_value(format, store.stats().await?)
 }
 
 async fn stats(config: &Config, format: OutputFormat) -> Result<()> {
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, empty_stats());
     };
-    write_value(format, json!(store.stats().await?))
+    write_value(format, store.stats().await?)
 }
 
-async fn find(config: &Config, format: OutputFormat, args: FindArgs) -> Result<()> {
+async fn find(config: &Config, format: OutputFormat, args: FindParams) -> Result<()> {
     if args.name.trim().is_empty() {
         bail!("name must not be blank");
     }
-    let language: Option<Language> = parse_optional(args.language.as_deref())?;
-    let kind: Option<NodeKind> = parse_optional(args.kind.as_deref())?;
+    let language: Option<Language> = parse_optional_arg(args.language.as_deref())?;
+    let kind: Option<NodeKind> = parse_optional_arg(args.kind.as_deref())?;
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
@@ -220,13 +140,13 @@ async fn find(config: &Config, format: OutputFormat, args: FindArgs) -> Result<(
 async fn semantic_search(
     config: &Config,
     format: OutputFormat,
-    args: SemanticSearchArgs,
+    args: SemanticSearchParams,
 ) -> Result<()> {
     if args.query.trim().is_empty() {
         bail!("query must not be blank");
     }
-    let language: Option<Language> = parse_optional(args.language.as_deref())?;
-    let kind: Option<NodeKind> = parse_optional(args.kind.as_deref())?;
+    let language: Option<Language> = parse_optional_arg(args.language.as_deref())?;
+    let kind: Option<NodeKind> = parse_optional_arg(args.kind.as_deref())?;
     if kind == Some(NodeKind::File) {
         bail!("kind 'file' is not searchable");
     }
@@ -234,7 +154,7 @@ async fn semantic_search(
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
     };
-    let (_, query_embedding) = embedding(config).embed_owned(args.query).await?;
+    let query_embedding = embedding(config).embed_owned(args.query).await?;
     write_value(
         format,
         semantic_json(
@@ -245,29 +165,33 @@ async fn semantic_search(
     )
 }
 
-async fn file_symbols(config: &Config, format: OutputFormat, args: FileSymbolsArgs) -> Result<()> {
+async fn file_symbols(
+    config: &Config,
+    format: OutputFormat,
+    args: FileSymbolsParams,
+) -> Result<()> {
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, nodes_json(&store.file_symbols(&args.file).await?))
 }
 
-async fn callers(config: &Config, format: OutputFormat, args: FqnArgs) -> Result<()> {
+async fn callers(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, callers_json(&store.callers(&args.fqn).await?))
 }
 
-async fn callees(config: &Config, format: OutputFormat, args: FqnArgs) -> Result<()> {
+async fn callees(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, callees_json(&store.callees(&args.fqn).await?))
 }
 
-async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsArgs) -> Result<()> {
-    let kind: Option<EdgeKind> = parse_optional(args.kind.as_deref())?;
+async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams) -> Result<()> {
+    let kind: Option<EdgeKind> = parse_optional_arg(args.kind.as_deref())?;
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!({ "outgoing": [], "incoming": [] }));
     };
@@ -277,7 +201,7 @@ async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsArgs) -
     )
 }
 
-async fn traverse(config: &Config, format: OutputFormat, args: TraverseArgs) -> Result<()> {
+async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -> Result<()> {
     let direction = TraverseDir::parse(args.direction.as_deref()).map_err(anyhow::Error::msg)?;
     let depth = args.depth.unwrap_or(2).clamp(1, 5) as u32;
     let Some((_, store)) = open_store(config, false).await? else {
@@ -289,7 +213,7 @@ async fn traverse(config: &Config, format: OutputFormat, args: TraverseArgs) -> 
     )
 }
 
-async fn hubs(config: &Config, format: OutputFormat, args: HubsArgs) -> Result<()> {
+async fn hubs(config: &Config, format: OutputFormat, args: HubsParams) -> Result<()> {
     let top_n = args.top_n.unwrap_or(10).clamp(1, 50);
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
@@ -299,9 +223,7 @@ async fn hubs(config: &Config, format: OutputFormat, args: HubsArgs) -> Result<(
 
 async fn open_store(config: &Config, create: bool) -> Result<Option<(PathBuf, Arc<GraphStore>)>> {
     // Resolving the direct CLI project from explicit config or CWD
-    let project_path = config
-        .resolve_project_path(&[])
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let project_path = config.resolve_project_path(&[])?;
     let root = PathBuf::from(&project_path);
     let db_path = config.db_path_for(&project_path);
     if !create && !db_path.exists() {
@@ -320,15 +242,12 @@ fn embedding(config: &Config) -> EmbeddingService {
     EmbeddingService::new(config.embedding_model.into(), config.embedding_cache_dir())
 }
 
-fn parse_optional<T>(value: Option<&str>) -> Result<Option<T>>
+fn parse_optional_arg<T>(value: Option<&str>) -> Result<Option<T>>
 where
     T: FromStr,
     T::Err: Display,
 {
-    value
-        .map(str::parse::<T>)
-        .transpose()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    parse_optional::<T>(value).map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
 fn empty_stats() -> Value {
@@ -341,7 +260,7 @@ fn empty_stats() -> Value {
     })
 }
 
-fn write_value(format: OutputFormat, value: Value) -> Result<()> {
+fn write_value(format: OutputFormat, value: impl Serialize) -> Result<()> {
     let text = match format {
         OutputFormat::Text => serde_toon::to_string(&value)?,
         OutputFormat::Json => serde_json::to_string_pretty(&value)?,

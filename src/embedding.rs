@@ -56,10 +56,7 @@ impl EmbeddingService {
     }
 
     /// Embeds owned strings in one ONNX inference pass.
-    pub async fn embed_batch_owned(
-        &self,
-        texts: Vec<String>,
-    ) -> Result<(Vec<String>, Vec<Vec<f32>>)> {
+    pub async fn embed_batch_owned(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let expected = texts.len();
         let model = self.model().await?;
         tokio::task::spawn_blocking(move || {
@@ -74,21 +71,17 @@ impl EmbeddingService {
                     expected
                 ));
             }
-            Ok((texts, embeddings))
+            Ok(embeddings)
         })
         .await
         .map_err(|e| anyhow!("embedding join: {e}"))?
     }
 
     /// Embeds one owned string and returns its raw float vector.
-    pub async fn embed_owned(&self, text: String) -> Result<(String, Vec<f32>)> {
-        let (mut texts, mut embeddings) = self.embed_batch_owned(vec![text]).await?;
-        let text = texts
+    pub async fn embed_owned(&self, text: String) -> Result<Vec<f32>> {
+        self.embed_batch_owned(vec![text])
+            .await?
             .pop()
-            .ok_or_else(|| anyhow!("embedding returned no input text"))?;
-        let embedding = embeddings
-            .pop()
-            .ok_or_else(|| anyhow!("embedding returned no vector"))?;
-        Ok((text, embedding))
+            .ok_or_else(|| anyhow!("embedding returned no vector"))
     }
 }

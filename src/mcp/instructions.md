@@ -8,8 +8,8 @@ Local agent code graph and semantic symbol index. Rust/Go/Python AST. Structural
 - `graph_semantic_search`: intent search over semantic code chunks. Required: `query`. Optional: `language` ("rust"|"go"|"python"), `kind` (non-file node kind), `limit` (default 20, max 100)
 - `graph_file_symbols`: all symbols in file ordered by line. Use project-relative path (e.g. "src/db/store.rs")
 - `graph_callers`: nodes with edges pointing to FQN; finds callers (`calls`), importers (`imports`), or parent containers (`contains`)
-- `graph_callees`: outgoing edges from FQN; what it contains, imports, calls, or implements
-- `graph_neighbors`: direct in/out edges of node; one-hop; lighter than traverse. Optional: `kind` filter ("contains"/"imports"/"implements"/"calls")
+- `graph_callees`: outgoing edges from FQN; what it contains, imports, or calls
+- `graph_neighbors`: direct in/out edges of node; one-hop; lighter than traverse. Optional: `kind` filter ("contains"/"imports"/"calls")
 - `graph_traverse`: BFS from start FQN. `direction`: "out" (default)/"in"/"both"; `depth`: 1-5 (default 2). "out" = what node depends on; "in" = what depends on node; "both" = local neighborhood
 - `graph_hubs`: top-N nodes by total degree (in+out); architectural hotspots. Optional: `top_n` (default 10)
 
@@ -43,7 +43,6 @@ CLI: `graphlite-mcp tool semantic-search 'intent query' [--language ...] [--kind
 |---|---|
 | `contains` | Parent scope contains child (file -> top-level, struct -> method) |
 | `imports` | File imports module or path |
-| `implements` | Type implements trait or interface |
 | `calls` | Function or method directly invokes another (inferred; confidence = inferred) |
 
 `calls` edges: resolved by same-language name uniqueness. External/stdlib calls and ambiguous dispatch are dropped. Confidence is `inferred`; may miss polymorphic dispatch.

@@ -1,33 +1,18 @@
 use tree_sitter::Node;
 
-use super::{field_text, file_stem, node_text};
-use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
+use super::{field_text, node_text, parse_tree, synthetic_file_result};
+use crate::db::{EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Python source file and extracts code symbols and structural edges.
 ///
 /// Extracts: functions (def), classes, and import statements.
 /// Methods inside classes are extracted with the class as their container.
 pub fn parse_python(source: &str, rel_path: &str) -> ParseResult {
-    let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return ParseResult::default();
-    }
-
-    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+    let Some(tree) = parse_tree(source, tree_sitter_python::LANGUAGE.into()) else {
         return ParseResult::default();
     };
 
-    let mut result = ParseResult::default();
-    result.nodes.push(ParsedNode {
-        kind: NodeKind::File,
-        name: file_stem(rel_path),
-        fqn: rel_path.to_owned(),
-        line: 0,
-        col: 0,
-        content: String::new(),
-        confidence: Confidence::Extracted,
-    });
+    let mut result = synthetic_file_result(rel_path);
 
     let src = source.as_bytes();
     let root = tree.root_node();
@@ -42,13 +27,11 @@ fn walk_module(
     container_fqn: &str,
     result: &mut ParseResult,
 ) {
-    for i in 0..parent.child_count() {
-        let Some(child) = parent.child(i) else {
-            continue;
-        };
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
         match child.kind() {
             "function_definition" => {
-                handle_function(src, child, file, container_fqn, NodeKind::Fn, result);
+                handle_function(src, child, container_fqn, NodeKind::Fn, result);
             }
             "class_definition" => {
                 handle_class(src, child, file, container_fqn, result);
@@ -71,7 +54,6 @@ fn walk_module(
 fn handle_function(
     src: &[u8],
     node: Node<'_>,
-    _file: &str,
     container_fqn: &str,
     kind: NodeKind,
     result: &mut ParseResult,
@@ -90,13 +72,11 @@ fn handle_function(
         line: pos.row as u32 + 1,
         col: pos.column as u32,
         content: node_text(node, src).to_owned(),
-        confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
         to_fqn: fqn,
         kind: EdgeKind::Contains,
-        confidence: Confidence::Extracted,
     });
 }
 
@@ -121,22 +101,20 @@ fn handle_class(
         line: pos.row as u32 + 1,
         col: pos.column as u32,
         content: node_text(node, src).to_owned(),
-        confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
         to_fqn: fqn.clone(),
         kind: EdgeKind::Contains,
-        confidence: Confidence::Extracted,
     });
 
     // Walking the class body for method definitions
     if let Some(body) = node.child_by_field_name("body") {
-        for i in 0..body.child_count() {
-            let Some(child) = body.child(i) else { continue };
+        let mut cursor = body.walk();
+        for child in body.named_children(&mut cursor) {
             match child.kind() {
                 "function_definition" => {
-                    handle_function(src, child, file, &fqn, NodeKind::Method, result);
+                    handle_function(src, child, &fqn, NodeKind::Method, result);
                 }
                 "decorated_definition" => {
                     handle_decorated(src, child, file, &fqn, result);
@@ -170,7 +148,7 @@ fn handle_decorated(
                 } else {
                     NodeKind::Fn
                 };
-                handle_function(src, inner, file, container_fqn, kind, result);
+                handle_function(src, inner, container_fqn, kind, result);
             }
             "class_definition" => {
                 handle_class(src, inner, file, container_fqn, result);
@@ -186,8 +164,8 @@ fn handle_decorated(
 
 fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     // import_statement: one or more dotted_name children
-    for i in 0..node.child_count() {
-        let Some(child) = node.child(i) else { continue };
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
         if matches!(child.kind(), "dotted_name" | "aliased_import") {
             // Taking the first dotted_name inside aliased_import if present
             let target = if child.kind() == "aliased_import" {
@@ -202,7 +180,6 @@ fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
                         from_fqn: file.to_owned(),
                         to_fqn: path,
                         kind: EdgeKind::Imports,
-                        confidence: Confidence::Extracted,
                     });
                 }
             }
@@ -215,17 +192,12 @@ fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
 /// inside function or method bodies.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
-    let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return vec![];
-    }
-    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+    let Some(tree) = parse_tree(source, tree_sitter_python::LANGUAGE.into()) else {
         return vec![];
     };
     let mut sites = Vec::new();
     let src = source.as_bytes();
-    walk_py_for_calls(src, tree.root_node(), rel_path, rel_path, &mut sites);
+    walk_py_for_calls(src, tree.root_node(), rel_path, &mut sites);
     sites
 }
 
@@ -233,14 +205,11 @@ pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)>
 fn walk_py_for_calls(
     src: &[u8],
     parent: Node<'_>,
-    _file: &str,
     container_fqn: &str,
     sites: &mut Vec<(String, String)>,
 ) {
-    for i in 0..parent.child_count() {
-        let Some(child) = parent.child(i) else {
-            continue;
-        };
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
         match child.kind() {
             "function_definition" => {
                 py_handle_fn(src, child, container_fqn, sites);
@@ -252,7 +221,7 @@ fn walk_py_for_calls(
                 }
                 let class_fqn = format!("{container_fqn}::{name}");
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_py_for_calls(src, body, _file, &class_fqn, sites);
+                    walk_py_for_calls(src, body, &class_fqn, sites);
                 }
             }
             "decorated_definition" => {
@@ -264,7 +233,7 @@ fn walk_py_for_calls(
                             if !name.is_empty() {
                                 let class_fqn = format!("{container_fqn}::{name}");
                                 if let Some(body) = inner.child_by_field_name("body") {
-                                    walk_py_for_calls(src, body, _file, &class_fqn, sites);
+                                    walk_py_for_calls(src, body, &class_fqn, sites);
                                 }
                             }
                         }
@@ -323,10 +292,9 @@ fn collect_py_call_exprs(
             _ => {}
         }
     }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_py_call_exprs(src, child, caller_fqn, sites);
-        }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_py_call_exprs(src, child, caller_fqn, sites);
     }
 }
 
@@ -339,7 +307,6 @@ fn handle_import_from(src: &[u8], node: Node<'_>, file: &str, result: &mut Parse
                 from_fqn: file.to_owned(),
                 to_fqn: path,
                 kind: EdgeKind::Imports,
-                confidence: Confidence::Extracted,
             });
         }
     }

@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 
-// Each entry migrates version N to N+1 as a list of SQL statements.
-// Never edit existing entries; only append.
+// Each entry migrates version N to N+1 as a list of SQL statements
+// Existing entries stay immutable; new migrations append to the list
 const MIGRATIONS: &[&[&str]] = &[
     // v0 -> v1: initial schema
     &[
@@ -65,6 +65,16 @@ const MIGRATIONS: &[&[&str]] = &[
     ],
     // v2 -> v3: comment-enriched semantic chunks
     &["update files set mtime = -1"],
+    // v3 -> v4: remove derivable and unused index metadata
+    &[
+        "alter table files drop column indexed_at",
+        "alter table files drop column node_count",
+        "alter table files drop column edge_count",
+        "alter table nodes drop column confidence",
+        "alter table nodes drop column indexed_at",
+        "alter table edges drop column confidence",
+        "alter table edges drop column indexed_at",
+    ],
 ];
 
 /// Applies pending migrations and model metadata in one immediate transaction.
@@ -189,14 +199,21 @@ mod tests {
     #[tokio::test]
     async fn comment_context_migration_invalidates_indexed_mtimes() {
         let conn = mem_conn().await;
-        run(&conn, "test-model", 2).await.unwrap();
+        for statements in &MIGRATIONS[..2] {
+            for statement in *statements {
+                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
+                    .await
+                    .unwrap();
+            }
+        }
+        conn.execute("pragma user_version = 2", ()).await.unwrap();
         conn.execute(
-            "insert into files (path, language, mtime, indexed_at) values ('src/lib.rs', 'rust', 123, 123)",
+            "insert into files (path, language, mtime, indexed_at) \
+             values ('src/lib.rs', 'rust', 123, 123)",
             (),
         )
         .await
         .unwrap();
-        conn.execute("pragma user_version = 2", ()).await.unwrap();
 
         run(&conn, "test-model", 2).await.unwrap();
 
@@ -208,6 +225,32 @@ mod tests {
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
             -1
         );
+    }
+
+    #[tokio::test]
+    async fn metadata_cleanup_migration_removes_legacy_columns() {
+        let conn = mem_conn().await;
+        run(&conn, "test-model", 2).await.unwrap();
+
+        for (table, removed) in [
+            ("files", &["indexed_at", "node_count", "edge_count"][..]),
+            ("nodes", &["confidence", "indexed_at"][..]),
+            ("edges", &["confidence", "indexed_at"][..]),
+        ] {
+            let mut rows = conn
+                .query(&format!("pragma table_info({table})"), ())
+                .await
+                .unwrap();
+            let mut columns = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                columns.push(row.get::<String>(1).unwrap());
+            }
+            assert!(
+                removed
+                    .iter()
+                    .all(|column| !columns.iter().any(|name| name == column))
+            );
+        }
     }
 
     #[tokio::test]

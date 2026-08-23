@@ -1,17 +1,10 @@
-use std::{
-    borrow::Cow,
-    fs::OpenOptions,
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::{fs::OpenOptions, path::PathBuf, sync::Mutex};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
 use sha2::{Digest, Sha256};
 use strum::Display;
 use tracing_subscriber::{EnvFilter, fmt};
-
-use crate::errors::ResolveError;
 
 /// Local-only MCP server for code graph indexing and traversal.
 #[derive(Args)]
@@ -66,18 +59,6 @@ pub struct Config {
         global = true
     )]
     pub watch: bool,
-
-    /// Removes indexed files that now fall under an ignored directory
-    /// (vendor, target, .git, etc.) on server start. Off by default; enable
-    /// with --prune-on-start when an earlier version indexed such files.
-    #[arg(
-        long = "prune-on-start",
-        env = "GRAPHLITE_PRUNE_ON_START",
-        default_value_t = false,
-        value_parser = clap::builder::BoolishValueParser::new(),
-        global = true
-    )]
-    pub prune_on_start: bool,
 
     /// Local embedding model for code chunks.
     #[arg(
@@ -172,33 +153,27 @@ impl Config {
                 .join("graphlite-mcp"),
         }
     }
-    /// Returns the resolved DB directory.
-    pub fn db_dir(&self) -> Cow<'_, Path> {
-        match &self.db_dir {
-            Some(p) => Cow::Borrowed(p.as_path()),
-            None => Cow::Owned(
-                dirs::data_local_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("graphlite-mcp"),
-            ),
-        }
-    }
 
     /// Returns the raw CLI/env project path, if provided explicitly.
     pub fn explicit_project_path(&self) -> Option<&str> {
         self.project_path.as_deref()
     }
 
-    /// Returns the DB file path for the given project path hash.
+    /// Returns the DB file path for the given project path.
     pub fn db_path_for(&self, project_path: &str) -> PathBuf {
-        self.db_dir()
-            .join(format!("{}.db", Self::project_path_hash(project_path)))
+        let db_dir = self.db_dir.clone().unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("graphlite-mcp")
+        });
+        let hash = Sha256::digest(project_path.as_bytes());
+        db_dir.join(format!("{hash:x}.db"))
     }
 
     /// Resolves the effective project path from the explicit override or MCP roots.
     ///
     /// Priority: explicit arg > first non-empty file:// root URI > CWD.
-    pub fn resolve_project_path(&self, root_uris: &[String]) -> Result<String, ResolveError> {
+    pub fn resolve_project_path(&self, root_uris: &[String]) -> Result<String> {
         let path = if let Some(p) = self.project_path.as_deref() {
             p.to_owned()
         } else {
@@ -214,14 +189,27 @@ impl Config {
                         .ok()
                         .and_then(|p| p.to_str().map(str::to_owned))
                 })
-                .ok_or(ResolveError::NotFound)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cannot determine project path: \
+                         set --project-path or GRAPHLITE_PROJECT_PATH"
+                    )
+                })?
         };
 
         if !self.allow_root && path == "/" {
-            return Err(ResolveError::RootPath);
+            return Err(anyhow!(
+                "project path '/' is the filesystem root; \
+                 use --allow-root to opt in, or set a real project directory \
+                 via --project-path or GRAPHLITE_PROJECT_PATH"
+            ));
         }
         if !self.allow_home && is_home_path(&path) {
-            return Err(ResolveError::HomePath);
+            return Err(anyhow!(
+                "project path is the home directory; \
+                 use --allow-home to opt in, or set a specific project directory \
+                 via --project-path or GRAPHLITE_PROJECT_PATH"
+            ));
         }
         Ok(path)
     }
@@ -260,12 +248,6 @@ impl Config {
         }
         Ok(())
     }
-
-    /// Returns a SHA-256 hex digest of the given project path string.
-    pub fn project_path_hash(project_path: &str) -> String {
-        let hash = Sha256::digest(project_path.as_bytes());
-        format!("{hash:x}")
-    }
 }
 
 fn is_home_path(path: &str) -> bool {
@@ -278,8 +260,6 @@ fn is_home_path(path: &str) -> bool {
 mod tests {
     use super::*;
 
-    use crate::errors::ResolveError;
-
     fn config(project_path: &str) -> Config {
         Config {
             project_path: Some(project_path.into()),
@@ -288,7 +268,6 @@ mod tests {
             allow_home: false,
             scan_on_start: true,
             watch: true,
-            prune_on_start: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_cache_dir: None,
             log_file: None,
@@ -304,7 +283,6 @@ mod tests {
             allow_home: false,
             scan_on_start: true,
             watch: true,
-            prune_on_start: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_cache_dir: None,
             log_file: None,
@@ -354,8 +332,9 @@ mod tests {
     fn resolve_uses_explicit_path() {
         let c = config("/my/project");
         assert_eq!(
-            c.resolve_project_path(&["file:///other".to_string()]),
-            Ok("/my/project".to_owned())
+            c.resolve_project_path(&["file:///other".to_string()])
+                .unwrap(),
+            "/my/project"
         );
     }
 
@@ -363,14 +342,17 @@ mod tests {
     fn resolve_uses_first_root_uri() {
         let c = config_no_path();
         let uris = vec!["file:///first".to_string(), "file:///second".to_string()];
-        assert_eq!(c.resolve_project_path(&uris), Ok("/first".to_owned()));
+        assert_eq!(c.resolve_project_path(&uris).unwrap(), "/first");
     }
 
     #[test]
     fn resolve_rejects_root_path() {
         assert_eq!(
-            config("/").resolve_project_path(&[]),
-            Err(ResolveError::RootPath)
+            config("/")
+                .resolve_project_path(&[])
+                .unwrap_err()
+                .to_string(),
+            "project path '/' is the filesystem root; use --allow-root to opt in, or set a real project directory via --project-path or GRAPHLITE_PROJECT_PATH"
         );
     }
 
@@ -378,6 +360,6 @@ mod tests {
     fn resolve_allow_root_opts_in() {
         let mut c = config("/");
         c.allow_root = true;
-        assert_eq!(c.resolve_project_path(&[]), Ok("/".to_owned()));
+        assert_eq!(c.resolve_project_path(&[]).unwrap(), "/");
     }
 }

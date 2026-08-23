@@ -22,7 +22,6 @@ use crate::{
 pub struct FileWatcher {
     // Keeping the notify watcher alive; dropped here stops all notifications
     _watcher: RecommendedWatcher,
-    _task: tokio::task::JoinHandle<()>,
 }
 
 impl FileWatcher {
@@ -46,12 +45,9 @@ impl FileWatcher {
         watcher.watch(&root, RecursiveMode::Recursive)?;
 
         let ignores = Arc::new(IgnoreMatcher::new(&root));
-        let task = tokio::spawn(watch_loop(root, store, embedding, ignores, rx));
+        let _task = tokio::spawn(watch_loop(root, store, embedding, ignores, rx));
 
-        Ok(FileWatcher {
-            _watcher: watcher,
-            _task: task,
-        })
+        Ok(FileWatcher { _watcher: watcher })
     }
 }
 

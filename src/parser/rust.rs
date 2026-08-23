@@ -1,35 +1,20 @@
 use tree_sitter::Node;
 
-use super::{field_text, file_stem, node_text, node_text_with_leading_comments};
-use crate::db::{Confidence, EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
+use super::{
+    field_text, node_text, node_text_with_leading_comments, parse_tree, synthetic_file_result,
+};
+use crate::db::{EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Rust source file and extracts code symbols and structural edges.
 ///
 /// Extracts: functions, methods (from impl blocks), structs, enums, traits,
 /// type aliases, constants, modules, and use declarations (as import edges).
 pub fn parse_rust(source: &str, rel_path: &str) -> ParseResult {
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return ParseResult::default();
-    }
-
-    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+    let Some(tree) = parse_tree(source, tree_sitter_rust::LANGUAGE.into()) else {
         return ParseResult::default();
     };
 
-    let mut result = ParseResult::default();
-
-    // Adding a synthetic file node as the root for contains/imports edges
-    result.nodes.push(ParsedNode {
-        kind: NodeKind::File,
-        name: file_stem(rel_path),
-        fqn: rel_path.to_owned(),
-        line: 0,
-        col: 0,
-        content: String::new(),
-        confidence: Confidence::Extracted,
-    });
+    let mut result = synthetic_file_result(rel_path);
 
     let src = source.as_bytes();
     let root = tree.root_node();
@@ -44,40 +29,38 @@ fn walk_block(
     container_fqn: &str,
     result: &mut ParseResult,
 ) {
-    for i in 0..parent.child_count() {
-        let Some(child) = parent.child(i) else {
-            continue;
-        };
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
         match child.kind() {
             "function_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Fn, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Fn, result);
             }
             "struct_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Struct, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Struct, result);
             }
             "enum_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Enum, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Enum, result);
             }
             "trait_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Trait, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Trait, result);
             }
             "type_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Type, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Type, result);
             }
             "const_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Const, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Const, result);
             }
             "static_item" => {
-                handle_named_item(src, child, file, container_fqn, NodeKind::Var, result);
+                handle_named_item(src, child, container_fqn, NodeKind::Var, result);
             }
             "mod_item" => {
                 handle_mod(src, child, file, container_fqn, result);
             }
             "impl_item" => {
-                handle_impl(src, child, file, container_fqn, result);
+                handle_impl(src, child, file, result);
             }
             "use_declaration" => {
-                handle_use(src, child, file, container_fqn, result);
+                handle_use(src, child, file, result);
             }
             _ => {}
         }
@@ -87,7 +70,6 @@ fn walk_block(
 fn handle_named_item(
     src: &[u8],
     node: Node<'_>,
-    _file: &str,
     container_fqn: &str,
     kind: NodeKind,
     result: &mut ParseResult,
@@ -106,13 +88,11 @@ fn handle_named_item(
         line: pos.row as u32 + 1,
         col: pos.column as u32,
         content: node_text_with_leading_comments(node, &[node], src),
-        confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
         to_fqn: fqn,
         kind: EdgeKind::Contains,
-        confidence: Confidence::Extracted,
     });
 }
 
@@ -136,13 +116,11 @@ fn handle_mod(
         line: pos.row as u32 + 1,
         col: pos.column as u32,
         content: node_text_with_leading_comments(node, &[node], src),
-        confidence: Confidence::Extracted,
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
         to_fqn: fqn.clone(),
         kind: EdgeKind::Contains,
-        confidence: Confidence::Extracted,
     });
 
     // Walking the module body if it's an inline mod
@@ -151,13 +129,7 @@ fn handle_mod(
     }
 }
 
-fn handle_impl(
-    src: &[u8],
-    node: Node<'_>,
-    file: &str,
-    _container_fqn: &str,
-    result: &mut ParseResult,
-) {
+fn handle_impl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     let type_name = strip_generics(&field_text(node, "type", src));
     if type_name.is_empty() {
         return;
@@ -175,8 +147,8 @@ fn handle_impl(
 
     // Walking the impl body for method declarations
     if let Some(body) = node.child_by_field_name("body") {
-        for i in 0..body.child_count() {
-            let Some(child) = body.child(i) else { continue };
+        let mut cursor = body.walk();
+        for child in body.named_children(&mut cursor) {
             if child.kind() != "function_item" {
                 continue;
             }
@@ -193,26 +165,18 @@ fn handle_impl(
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
                 content: node_text_with_leading_comments(child, &[child], src),
-                confidence: Confidence::Extracted,
             });
             // Containment points to the type node, not the trait-qualified prefix
             result.edges.push(ParsedEdge {
                 from_fqn: type_fqn.clone(),
                 to_fqn: fqn,
                 kind: EdgeKind::Contains,
-                confidence: Confidence::Extracted,
             });
         }
     }
 }
 
-fn handle_use(
-    src: &[u8],
-    node: Node<'_>,
-    file: &str,
-    _container_fqn: &str,
-    result: &mut ParseResult,
-) {
+fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
     // Capturing the full use path text for the import edge target
     let raw = node_text(node, src);
     // Stripping "use " prefix, trailing ";", whitespace, and optional "{...}" wildcards
@@ -228,7 +192,6 @@ fn handle_use(
         from_fqn: file.to_owned(),
         to_fqn: path,
         kind: EdgeKind::Imports,
-        confidence: Confidence::Extracted,
     });
 }
 
@@ -238,12 +201,7 @@ fn handle_use(
 /// inside function or method bodies. Callee text is the raw AST expression
 /// (short name, dotted name, or scoped path); resolution happens separately.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return vec![];
-    }
-    let Some(tree) = parser.parse(source.as_bytes(), None) else {
+    let Some(tree) = parse_tree(source, tree_sitter_rust::LANGUAGE.into()) else {
         return vec![];
     };
     let mut sites = Vec::new();
@@ -260,10 +218,8 @@ fn walk_for_calls(
     container_fqn: &str,
     sites: &mut Vec<(String, String)>,
 ) {
-    for i in 0..parent.child_count() {
-        let Some(child) = parent.child(i) else {
-            continue;
-        };
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
         match child.kind() {
             "function_item" => {
                 let name = field_text(child, "name", src);
@@ -332,10 +288,9 @@ fn collect_call_exprs(
         }
         _ => {}
     }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_call_exprs(src, child, caller_fqn, sites);
-        }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_call_exprs(src, child, caller_fqn, sites);
     }
 }
 

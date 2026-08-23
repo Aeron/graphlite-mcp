@@ -8,7 +8,7 @@ Companion to [memlite-mcp](https://github.com/Aeron/memlite-mcp). Where memlite 
 
 graphlite-mcp parses Rust, Go, and Python source files using tree-sitter. It builds a directed graph of code symbols and their relationships, then treats each symbol as a semantic code chunk for intent-based search:
 
-- **Structural edges** (extracted): `contains` (scope hierarchy), `imports` (module imports), `implements` (trait/interface)
+- **Structural edges** (extracted): `contains` (scope hierarchy), `imports` (module imports)
 - **Call edges** (inferred): `calls` — resolved by name uniqueness across all indexed files after every scan
 
 Agents can:
@@ -123,12 +123,13 @@ Direct tool names match the MCP tools without the `graph_` prefix. Global config
 | `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; BGE Small, Base, Large, and multilingual M3 remain available |
 | `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
 | `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
-| `--prune-on-start` | `GRAPHLITE_PRUNE_ON_START` | `false` | Remove indexed files now covered by ignore rules on server start |
 | `--watch` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
 | `--allow-root` | `GRAPHLITE_ALLOW_ROOT` | `false` | Allow `/` as project path |
 | `--allow-home` | `GRAPHLITE_ALLOW_HOME` | `false` | Allow home directory as project path |
 | `--log-file` | `GRAPHLITE_LOG_FILE` | - | Write logs to file instead of stderr |
 | `--log-level` | `GRAPHLITE_LOG_LEVEL` | `info` | Minimum log level |
+
+After changing ignore rules, run `graph_index` without a path to reconcile indexed files with the current rules.
 
 `bge-m3` provides 1024-dimensional embeddings, 100+ language support, and an
 8192-token context. Its roughly 2.3 GB download and higher runtime cost make it
@@ -144,8 +145,8 @@ an opt-in alternative to the default code-specific Jina model.
 | `graph_semantic_search` | Finds symbols by intent. `query` is required. Optional `language` is `rust`, `go`, or `python`; optional `kind` is any non-file node kind; `limit` defaults to 20 and has a maximum of 100. |
 | `graph_file_symbols` | All symbols in a file, ordered by line. |
 | `graph_callers` | Nodes with an edge pointing to a given FQN; finds callers (`calls`), importers (`imports`), and parent containers (`contains`). |
-| `graph_callees` | All outgoing edges from a given FQN: what it contains, imports, calls, or implements. |
-| `graph_neighbors` | Direct in/out neighbors. Optional `kind` filter: contains/imports/implements/calls. |
+| `graph_callees` | All outgoing edges from a given FQN: what it contains, imports, or calls. |
+| `graph_neighbors` | Direct in/out neighbors. Optional `kind` filter: contains/imports/calls. |
 | `graph_traverse` | BFS traversal from a start FQN. direction: out/in/both. depth: 1-5. |
 | `graph_hubs` | Top-N nodes by total edge degree (architectural hotspots). |
 
@@ -200,10 +201,10 @@ project source files
 ```
 
 The graph schema:
-- **nodes**: id, kind, name, fqn, file, line, language, confidence, exact AST node content
-- **edges**: from_id, to_fqn, kind, confidence (cascade-deleted when source node is removed)
-  - Edge kinds: `contains`, `imports`, `implements`, `calls`
-- **files**: path, language, mtime, node_count, edge_count (staleness tracking)
+- **nodes**: id, kind, name, fqn, file, line, col, language, exact AST node content
+- **edges**: from_id, to_fqn, kind (cascade-deleted when the source node is removed)
+  - Edge kinds: `contains`, `imports`, `calls`
+- **files**: path, language, mtime (staleness tracking)
 - **node_embeddings**: one `f32_blob` vector per semantic code chunk, keyed to its node
 
 ### Semantic search
