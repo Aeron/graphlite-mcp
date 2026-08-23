@@ -3,10 +3,10 @@ Local agent code graph and semantic symbol index. Rust/Go/Python AST. Structural
 ## Tools
 
 - `graph_stats`: graph counts; node/edge totals, language and kind breakdown
-- `graph_index`: re-scans project or specific path; skips unchanged files; re-resolves call graph. No args = full re-index; with `path` = single file or directory
+- `graph_index`: re-scans project or specific path; skips unchanged files; re-resolves call graph. No args = full re-index; `path` accepts a project-relative path, the same path prefixed by selected root directory name, or an absolute path inside selected root
 - `graph_find`: prefix search by symbol name; returns FQN, kind, line. Optional: `language` ("rust"|"go"|"python"), `kind` ("fn"|"struct"|"class"|...), `limit` (default 20)
 - `graph_semantic_search`: intent search over semantic code chunks. Required: `query`. Optional: `language` ("rust"|"go"|"python"), `kind` (non-file node kind), `limit` (default 20, max 100)
-- `graph_file_symbols`: all symbols in file ordered by line. Use project-relative path (e.g. "src/db/store.rs")
+- `graph_file_symbols`: all symbols in file ordered by line. Accepts a project-relative path, the same path prefixed by selected root directory name, or an absolute path inside selected root
 - `graph_callers`: nodes with edges pointing to FQN; finds callers (`calls`), importers (`imports`), or parent containers (`contains`)
 - `graph_callees`: outgoing edges from FQN; what it contains, imports, or calls
 - `graph_neighbors`: direct in/out edges of node; one-hop; lighter than traverse. Optional: `kind` filter ("contains"/"imports"/"calls")

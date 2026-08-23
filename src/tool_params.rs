@@ -7,8 +7,9 @@ use serde::Deserialize;
 /// Parameters for the graph_index tool.
 #[derive(Args, Debug, Deserialize, JsonSchema)]
 pub(crate) struct IndexParams {
-    /// Project-relative source file or directory to re-index.
-    /// When omitted, the entire project is scanned.
+    /// Source file or directory under the selected project root. Accepts a
+    /// project-relative path, the same path prefixed by the root directory name,
+    /// or an absolute path inside the root. Omit to scan the entire project.
     pub(crate) path: Option<String>,
 }
 
@@ -54,7 +55,9 @@ pub(crate) struct SemanticSearchParams {
 /// Parameters for the graph_file_symbols tool.
 #[derive(Args, Debug, Deserialize, JsonSchema)]
 pub(crate) struct FileSymbolsParams {
-    /// Exact project-relative source file path (e.g. "src/db/store.rs").
+    /// Source file under the selected project root. Accepts a project-relative
+    /// path, the same path prefixed by the root directory name, or an absolute
+    /// path inside the root.
     pub(crate) file: String,
 }
 

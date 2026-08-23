@@ -1,6 +1,12 @@
-use std::{collections::HashSet, fs::Metadata, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashSet,
+    fs::Metadata,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use ignore::{DirEntry, WalkBuilder};
 use tokio::task::JoinSet;
 
@@ -363,6 +369,47 @@ fn callee_short_name(raw: &str) -> &str {
     }
 }
 
+/// Resolves a supported path form to a path relative to the project root.
+pub fn resolve_project_relative_path(path: &Path, project_root: &Path) -> Result<PathBuf> {
+    let root = project_root.canonicalize().map_err(|error| {
+        anyhow!(
+            "failed to resolve project root {}: {error}",
+            project_root.display()
+        )
+    })?;
+
+    // Trying exact path before stripping an optional project root name
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let direct = root.join(path);
+        let has_root_prefix = root.file_name().is_some_and(|root_name| {
+            matches!(path.components().next(), Some(Component::Normal(name)) if name == root_name)
+        });
+        if direct.exists() || !has_root_prefix {
+            direct
+        } else {
+            root.join(path.components().skip(1).collect::<PathBuf>())
+        }
+    };
+
+    let absolute = candidate.canonicalize().map_err(|_| {
+        anyhow!(
+            "path not found under project root: {} (root: {})",
+            path.display(),
+            root.display()
+        )
+    })?;
+    let relative = absolute.strip_prefix(&root).map_err(|_| {
+        anyhow!(
+            "path is outside project root: {} (root: {})",
+            path.display(),
+            root.display()
+        )
+    })?;
+    Ok(relative.to_path_buf())
+}
+
 /// Converts an absolute path to a project-relative key, normalizing separators.
 pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
     absolute
@@ -375,11 +422,49 @@ pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
+        path::{Path, PathBuf},
         sync::Arc,
     };
 
-    use super::{file_mtime, resolve_raw_callee, scan_project};
+    use super::{file_mtime, resolve_project_relative_path, resolve_raw_callee, scan_project};
     use crate::db::GraphStore;
+
+    #[test]
+    fn resolves_project_paths_without_crossing_into_siblings() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let source = project.join("src/lib.rs");
+        let nested_same_name = project.join("project/lib.rs");
+        let sibling = workspace.path().join("sibling/src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(nested_same_name.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(&source, "fn source() {}\n").unwrap();
+        std::fs::write(&nested_same_name, "fn nested() {}\n").unwrap();
+        std::fs::write(&sibling, "fn sibling() {}\n").unwrap();
+
+        assert_eq!(
+            resolve_project_relative_path(Path::new("src/lib.rs"), &project).unwrap(),
+            PathBuf::from("src/lib.rs")
+        );
+        assert_eq!(
+            resolve_project_relative_path(Path::new("project/src/lib.rs"), &project).unwrap(),
+            PathBuf::from("src/lib.rs")
+        );
+        assert_eq!(
+            resolve_project_relative_path(&source, &project).unwrap(),
+            PathBuf::from("src/lib.rs")
+        );
+        assert_eq!(
+            resolve_project_relative_path(Path::new("project/lib.rs"), &project).unwrap(),
+            PathBuf::from("project/lib.rs")
+        );
+        let missing = resolve_project_relative_path(Path::new("sibling/src/lib.rs"), &project)
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("path not found under project root"));
+        assert!(resolve_project_relative_path(&sibling, &project).is_err());
+    }
 
     #[test]
     fn ufcs_call_disambiguates_trait_qualified_methods() {

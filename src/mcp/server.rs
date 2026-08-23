@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -106,7 +106,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a project-relative source path, then refreshes the call graph and semantic embeddings. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
+        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph and semantic embeddings. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
@@ -118,13 +118,14 @@ impl GraphServer {
             .get()
             .ok_or_else(|| tool_err_mcp("project root not resolved"))?;
 
-        let target = if let Some(rel) = p.path {
-            root.join(&rel)
-        } else {
-            root.clone()
-        };
-
         let result = async {
+            let target = match p.path {
+                Some(path) => root.join(indexer::resolve_project_relative_path(
+                    Path::new(&path),
+                    root,
+                )?),
+                None => root.clone(),
+            };
             indexer::scan_project(&target, root, store).await?;
             indexer::resolve_call_graph(root, store).await?;
             indexer::refresh_embeddings(store, &self.embedding).await?;
@@ -220,15 +221,23 @@ impl GraphServer {
 
     /// Returns all symbols in a source file, ordered by line.
     #[tool(
-        description = "Lists all code symbols in a known source file, ordered by line. Pass the exact project-relative path (e.g. 'src/db/store.rs'). Returns flat TOON rows with fqn, kind, and line."
+        description = "Lists all code symbols in a known source file, ordered by line. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Returns flat TOON rows with fqn, kind, and line."
     )]
     async fn graph_file_symbols(
         &self,
         Parameters(p): Parameters<FileSymbolsParams>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.store().await?;
+        let root = self
+            .project_root
+            .get()
+            .ok_or_else(|| tool_err_mcp("project root not resolved"))?;
+        let file = match indexer::resolve_project_relative_path(Path::new(&p.file), root) {
+            Ok(path) => path.to_string_lossy().replace('\\', "/"),
+            Err(error) => return tool_err(error),
+        };
         let nodes = store
-            .file_symbols(&p.file)
+            .file_symbols(&file)
             .await
             .map_err(|e| tool_err_mcp(e.to_string()))?;
         tool_ok(nodes_json(&nodes))

@@ -103,9 +103,13 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     let (root, store) = open_store(config, true)
         .await?
         .expect("create mode must open a store");
-    let target = args
-        .path
-        .map_or_else(|| root.clone(), |path| root.join(path));
+    let target = match args.path {
+        Some(path) => root.join(indexer::resolve_project_relative_path(
+            path.as_ref(),
+            &root,
+        )?),
+        None => root.clone(),
+    };
 
     // Updating parsed nodes first, then resolving cross-file calls
     indexer::scan_project(&target, &root, &store).await?;
@@ -170,10 +174,13 @@ async fn file_symbols(
     format: OutputFormat,
     args: FileSymbolsParams,
 ) -> Result<()> {
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((root, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
     };
-    write_value(format, nodes_json(&store.file_symbols(&args.file).await?))
+    let file = indexer::resolve_project_relative_path(args.file.as_ref(), &root)?
+        .to_string_lossy()
+        .replace('\\', "/");
+    write_value(format, nodes_json(&store.file_symbols(&file).await?))
 }
 
 async fn callers(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
