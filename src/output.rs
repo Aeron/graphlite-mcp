@@ -25,7 +25,7 @@ pub(crate) fn semantic_json(matches: &[(Node, f64)]) -> serde_json::Value {
                     "kind": node.kind,
                     "file": node.file,
                     "line": node.line,
-                    "score": score,
+                    "score": (*score * 1000.0).round() / 1000.0,
                 })
             })
             .collect(),
@@ -124,4 +124,25 @@ pub(crate) fn hubs_json(hubs: &[NodeWithDegree]) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::types::NodeKind;
+
+    #[test]
+    fn semantic_json_rounds_scores_to_three_decimal_places() {
+        let node = Node {
+            id: 1,
+            kind: NodeKind::Fn,
+            fqn: "src/main.rs::main".into(),
+            file: "src/main.rs".into(),
+            line: 1,
+        };
+
+        let result = semantic_json(&[(node, 0.419_962_346_553_802_5)]);
+
+        assert_eq!(result[0]["score"], serde_json::json!(0.42));
+    }
 }
