@@ -1,0 +1,231 @@
+# Configuration and CLI Reference
+
+The defaults are sane. Run `graphlite-mcp serve` for the MCP server, or
+`graphlite-mcp tool <command>` for direct graph queries. This document
+covers every command, subcommand, and option; for the code graph schema and
+FQN format, see [graph.md](graph.md), and for per-tool semantics, see
+[tools.md](tools.md).
+
+## Global options
+
+All shared options are available as global CLI flags and env vars. Global
+flags work before or after nested commands, under both `serve` and `tool`.
+Run `graphlite-mcp --help` for Clap's own generated usage listing.
+
+| Flag | Env var | Default | Description |
+|---|---|---|---|
+| `--project-path` | `GRAPHLITE_PROJECT_PATH` | first MCP workspace root, or CWD | Project root to index |
+| `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
+| `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Disable embeddings and remove `graph_semantic_search` from MCP tools |
+| `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; see [embedding models](#embedding-models) below |
+| `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
+| `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
+| `--watch` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
+| `--allow-root` | `GRAPHLITE_ALLOW_ROOT` | `false` | Allow `/` as project path |
+| `--allow-home` | `GRAPHLITE_ALLOW_HOME` | `false` | Allow home directory as project path |
+| `--log-file` | `GRAPHLITE_LOG_FILE` | - | Write logs to file instead of stderr |
+| `--log-level` | `GRAPHLITE_LOG_LEVEL` | `info` | Minimum log level |
+
+Direct commands resolve `--project-path`, then `GRAPHLITE_PROJECT_PATH`,
+then the current working directory.
+
+After changing ignore rules, run `graph_index` without a path to reconcile
+indexed files with the current rules.
+
+## Embedding models
+
+The default embedding model is `jina-embeddings-v2-base-code`. BGE Small,
+Base, and Large v1.5 remain available, along with multilingual `bge-m3`.
+
+`bge-m3` provides 1024-dimensional embeddings, 100+ language support, and an
+8192-token context. Its roughly 2.3 GB download and higher runtime cost make
+it an opt-in alternative to the default code-specific Jina model.
+
+The model is recorded in each project DB on first use. Changing
+`--embedding-model` for an existing database is rejected, since it would mix
+vectors of different dimensions. Databases created with the previous BGE
+Small default must keep using `--embedding-model bge-small-en-v1.5`, or be
+deleted and rebuilt with the Jina code model.
+
+## Commands
+
+```
+graphlite-mcp [GLOBAL OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+|---|---|
+| [`serve`](#serve) | Runs the MCP server over stdio |
+| [`tool`](#tool) | Runs one graph tool directly against the project database |
+
+A subcommand is required; `graphlite-mcp` alone prints usage and exits.
+
+### `serve`
+
+Runs the MCP server over stdio. Takes no options beyond the
+[global options](#global-options).
+
+```sh
+graphlite-mcp serve
+```
+
+MCP host configurations should invoke this subcommand directly. The server
+exposes 10 `graph_*` tools, documented in [tools.md](tools.md).
+
+### `tool`
+
+Runs one graph operation directly against the project database and writes
+the result to stdout.
+
+```
+graphlite-mcp tool [--format <text|json>] <TOOL COMMAND>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--format <text\|json>` | `text` | Output format for the command below; `text` emits TOON matching MCP tool shapes, `json` emits structured JSON |
+
+Conventions shared by every subcommand below:
+
+- Required scalar inputs (names, queries, FQNs, paths) are positional;
+  everything else is a kebab-case flag.
+- Direct tool names match the MCP tools without the `graph_` prefix.
+- Run `graphlite-mcp tool <command> --help` for Clap's own generated usage
+  line.
+
+Each subcommand below wraps the identically named MCP tool; see
+[tools.md](tools.md) for full parameter semantics, defaults, and behavior.
+
+#### `tool index`
+
+Re-scans the project or one path. Wraps [`graph_index`](tools.md#graph_index).
+
+```
+graphlite-mcp tool index [PATH]
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `path` | positional, optional | Source file or directory under the selected project root; omit to scan the entire project |
+
+#### `tool stats`
+
+Shows graph-level statistics. Wraps [`graph_stats`](tools.md#graph_stats).
+Takes no arguments beyond `--format`.
+
+```sh
+graphlite-mcp tool stats
+```
+
+#### `tool find`
+
+Finds symbols by case-sensitive name prefix. Wraps
+[`graph_find`](tools.md#graph_find).
+
+```
+graphlite-mcp tool find <NAME> [OPTIONS]
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `name` | positional, required | Case-sensitive unqualified symbol name prefix |
+| `--language` | flag | Exact source-language filter |
+| `--kind` | flag | Exact node-kind filter |
+| `--limit` | flag | Maximum number of results (default 20, max 100) |
+
+#### `tool semantic-search`
+
+Finds symbols by semantic meaning. Wraps
+[`graph_semantic_search`](tools.md#graph_semantic_search).
+
+```
+graphlite-mcp tool semantic-search <QUERY> [OPTIONS]
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `query` | positional, required | Natural-language intent or concept |
+| `--language` | flag | Exact source-language filter |
+| `--kind` | flag | Exact non-file node-kind filter |
+| `--limit` | flag | Maximum number of results (default 20, max 100) |
+
+#### `tool file-symbols`
+
+Lists all symbols in one source file. Wraps
+[`graph_file_symbols`](tools.md#graph_file_symbols).
+
+```
+graphlite-mcp tool file-symbols <FILE>
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `file` | positional, required | Source file under the selected project root |
+
+#### `tool callers`
+
+Lists nodes with edges pointing to one symbol. Wraps
+[`graph_callers`](tools.md#graph_callers).
+
+```
+graphlite-mcp tool callers <FQN>
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `fqn` | positional, required | Exact FQN returned by another graph tool |
+
+#### `tool callees`
+
+Lists outgoing edges from one symbol. Wraps
+[`graph_callees`](tools.md#graph_callees).
+
+```
+graphlite-mcp tool callees <FQN>
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `fqn` | positional, required | Exact FQN returned by another graph tool |
+
+#### `tool neighbors`
+
+Lists immediate incoming and outgoing neighbors. Wraps
+[`graph_neighbors`](tools.md#graph_neighbors).
+
+```
+graphlite-mcp tool neighbors <FQN> [OPTIONS]
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `fqn` | positional, required | Exact FQN returned by another graph tool |
+| `--kind` | flag | Exact edge-kind filter: `contains`/`imports`/`calls` |
+
+#### `tool traverse`
+
+Traverses graph dependencies breadth first. Wraps
+[`graph_traverse`](tools.md#graph_traverse).
+
+```
+graphlite-mcp tool traverse <FQN> [OPTIONS]
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `fqn` | positional, required | Exact FQN returned by another graph tool |
+| `--direction` | flag | Edge direction: `out` (default), `in`, or `both` |
+| `--depth` | flag | Maximum BFS depth (default 2, max 5) |
+
+#### `tool hubs`
+
+Lists nodes with the highest total edge degree. Wraps
+[`graph_hubs`](tools.md#graph_hubs).
+
+```
+graphlite-mcp tool hubs [OPTIONS]
+```
+
+| Argument | Kind | Description |
+|---|---|---|
+| `--top-n` | flag | Maximum hub count (default 10, max 50) |
