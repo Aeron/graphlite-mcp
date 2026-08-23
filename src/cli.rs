@@ -10,13 +10,13 @@ use crate::{
     db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
     embedding::EmbeddingService,
     indexer,
+    input::{
+        FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
+        SemanticSearchParams, TraverseParams, parse_optional,
+    },
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
         traverse_json,
-    },
-    tool_params::{
-        FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
-        SemanticSearchParams, TraverseParams, parse_optional,
     },
 };
 

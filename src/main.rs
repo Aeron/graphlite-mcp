@@ -6,10 +6,10 @@ mod config;
 mod db;
 mod embedding;
 mod indexer;
+mod input;
 mod mcp;
 mod output;
 mod parser;
-mod tool_params;
 
 use cli::{Cli, Command};
 use mcp::GraphServer;
