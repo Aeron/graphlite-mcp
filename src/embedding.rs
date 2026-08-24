@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{EmbeddingModel as FastEmbeddingModel, TextEmbedding, TextInitOptions};
 use tokio::sync::OnceCell;
 
 use anyhow::{Result, anyhow};
+
+use crate::config::EmbeddingModel;
 
 /// Wraps a fastembed model for async callers.
 ///
@@ -12,19 +14,26 @@ use anyhow::{Result, anyhow};
 /// model initialization and inference do not stall the Tokio reactor.
 #[derive(Clone)]
 pub struct EmbeddingService {
-    model_kind: EmbeddingModel,
+    model_kind: FastEmbeddingModel,
     cache_dir: PathBuf,
+    batch_size: usize,
     cell: Arc<OnceCell<Arc<Mutex<TextEmbedding>>>>,
 }
 
 impl EmbeddingService {
-    /// Creates a lazy service for `model` and `cache_dir`.
-    pub fn new(model: EmbeddingModel, cache_dir: PathBuf) -> Self {
+    /// Creates a lazy service with a model-aware batch cap.
+    pub fn new(model: EmbeddingModel, cache_dir: PathBuf, max_batch_size: usize) -> Self {
         EmbeddingService {
-            model_kind: model,
+            model_kind: model.into(),
             cache_dir,
+            batch_size: model.max_batch_size().min(max_batch_size),
             cell: Arc::new(OnceCell::new()),
         }
+    }
+
+    /// Returns the effective inference batch size.
+    pub const fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// Returns the shared model, loading it on first use.
@@ -58,11 +67,12 @@ impl EmbeddingService {
     /// Embeds owned strings in one ONNX inference pass.
     pub async fn embed_batch_owned(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let expected = texts.len();
+        let batch_size = self.batch_size;
         let model = self.model().await?;
         tokio::task::spawn_blocking(move || {
             let mut guard = model.lock().expect("embedding mutex poisoned");
             let embeddings = guard
-                .embed(&texts, None)
+                .embed(&texts, Some(batch_size))
                 .map_err(|e| anyhow!("embedding: {e}"))?;
             if embeddings.len() != expected {
                 return Err(anyhow!(
@@ -83,5 +93,22 @@ impl EmbeddingService {
             .await?
             .pop()
             .ok_or_else(|| anyhow!("embedding returned no vector"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_batch_size_uses_model_tier() {
+        let service = EmbeddingService::new(EmbeddingModel::M3, PathBuf::new(), 128);
+        assert_eq!(service.batch_size(), 8);
+    }
+
+    #[test]
+    fn effective_batch_size_uses_user_cap() {
+        let service = EmbeddingService::new(EmbeddingModel::Small, PathBuf::new(), 16);
+        assert_eq!(service.batch_size(), 16);
     }
 }

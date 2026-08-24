@@ -7,11 +7,11 @@ use std::{
 
 use anyhow::Result;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use super::{ignore::IgnoreMatcher, project};
 use crate::{
-    db::{GraphStore, Language, ParseResult},
+    db::{GraphStore, Language, LeaderGuard, ParseResult},
     embedding::EmbeddingService,
     parser,
 };
@@ -29,6 +29,8 @@ impl FileWatcher {
     pub fn spawn(
         root: PathBuf,
         store: Arc<GraphStore>,
+        leader: Arc<LeaderGuard>,
+        maintenance: Arc<Mutex<()>>,
         embedding: Option<EmbeddingService>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
@@ -45,7 +47,15 @@ impl FileWatcher {
         watcher.watch(&root, RecursiveMode::Recursive)?;
 
         let ignores = Arc::new(IgnoreMatcher::new(&root));
-        let _task = tokio::spawn(watch_loop(root, store, embedding, ignores, rx));
+        let _task = tokio::spawn(watch_loop(
+            root,
+            store,
+            leader,
+            maintenance,
+            embedding,
+            ignores,
+            rx,
+        ));
 
         Ok(FileWatcher { _watcher: watcher })
     }
@@ -60,6 +70,8 @@ impl FileWatcher {
 async fn watch_loop(
     root: PathBuf,
     store: Arc<GraphStore>,
+    _leader: Arc<LeaderGuard>,
+    maintenance: Arc<Mutex<()>>,
     embedding: Option<EmbeddingService>,
     ignores: Arc<IgnoreMatcher>,
     mut rx: mpsc::UnboundedReceiver<Event>,
@@ -91,6 +103,7 @@ async fn watch_loop(
                 }
             }
             _ = tokio::time::sleep_until(last_event + debounce), if !pending.is_empty() || !pending_removed_dirs.is_empty() || resolve_dirty => {
+                let _maintenance = maintenance.lock().await;
                 if !pending.is_empty() || !pending_removed_dirs.is_empty() {
                     // Flushing this batch; deferring resolution until events stop
                     let batch: Vec<PathBuf> = pending.drain().collect();
@@ -103,7 +116,7 @@ async fn watch_loop(
                     last_event = tokio::time::Instant::now();
                 } else if resolve_dirty {
                     // Burst settled: refreshing derived indexes once
-                    if let Err(e) = project::resolve_call_graph(&root, &store).await {
+                    if let Err(e) = project::resolve_call_graph(&store).await {
                         tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
                     }
                     if let Some(embedding) = &embedding

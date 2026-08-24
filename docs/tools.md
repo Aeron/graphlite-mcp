@@ -25,10 +25,16 @@ full command and flag reference.
 ## graph_index
 
 Forces a fresh scan of the project or a source path under the selected
-project root, then refreshes the call graph and semantic embeddings. Runs
-incrementally and skips files unchanged since the last index. Use after the
-final write when multiple writes may share a Unix-second mtime. Returns
-updated counts as a compact TOON object.
+project root. Call-graph resolution runs only when the scan changes the graph.
+Pending semantic embeddings refresh whenever semantic search is enabled, even
+when the scan is unchanged. Use after the final write when multiple writes may
+share a Unix-second mtime. Returns updated counts as a compact TOON object.
+
+Only the maintenance leader can run this tool. Follower servers return a
+normal tool error and continue serving read and query tools. Followers do not
+promote automatically; restart the follower or start a new process after the
+leader exits. Direct `tool index` exits with an error when the same maintenance
+lock is held by another process.
 
 | Parameter | Required | Description |
 |---|---|---|

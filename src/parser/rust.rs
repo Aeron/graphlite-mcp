@@ -19,6 +19,7 @@ pub fn parse_rust(source: &str, rel_path: &str) -> ParseResult {
     let src = source.as_bytes();
     let root = tree.root_node();
     walk_block(src, root, rel_path, rel_path, &mut result);
+    result.call_sites = extract_call_sites_from_tree(src, root, rel_path);
     result
 }
 
@@ -195,6 +196,7 @@ fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) 
     });
 }
 
+#[cfg(test)]
 /// Extracts call sites from a Rust source file.
 ///
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
@@ -204,9 +206,16 @@ pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)>
     let Some(tree) = parse_tree(source, tree_sitter_rust::LANGUAGE.into()) else {
         return vec![];
     };
+    extract_call_sites_from_tree(source.as_bytes(), tree.root_node(), rel_path)
+}
+
+fn extract_call_sites_from_tree(
+    src: &[u8],
+    root: Node<'_>,
+    rel_path: &str,
+) -> Vec<(String, String)> {
     let mut sites = Vec::new();
-    let src = source.as_bytes();
-    walk_for_calls(src, tree.root_node(), rel_path, rel_path, &mut sites);
+    walk_for_calls(src, root, rel_path, rel_path, &mut sites);
     sites
 }
 
@@ -598,8 +607,8 @@ mod tests {
     #[test]
     fn simple_function_call_extracted() {
         let src = "fn a() { b(); }\nfn b() {}";
-        let sites = extract_call_sites(src, "src/lib.rs");
-        assert!(has_site(&sites, "src/lib.rs::a", "b"));
+        let result = parse_rust(src, "src/lib.rs");
+        assert!(has_site(&result.call_sites, "src/lib.rs::a", "b"));
     }
 
     #[test]

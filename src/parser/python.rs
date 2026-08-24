@@ -17,6 +17,7 @@ pub fn parse_python(source: &str, rel_path: &str) -> ParseResult {
     let src = source.as_bytes();
     let root = tree.root_node();
     walk_module(src, root, rel_path, rel_path, &mut result);
+    result.call_sites = extract_call_sites_from_tree(src, root, rel_path);
     result
 }
 
@@ -187,6 +188,7 @@ fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
     }
 }
 
+#[cfg(test)]
 /// Extracts call sites from a Python source file.
 ///
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
@@ -195,9 +197,16 @@ pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)>
     let Some(tree) = parse_tree(source, tree_sitter_python::LANGUAGE.into()) else {
         return vec![];
     };
+    extract_call_sites_from_tree(source.as_bytes(), tree.root_node(), rel_path)
+}
+
+fn extract_call_sites_from_tree(
+    src: &[u8],
+    root: Node<'_>,
+    rel_path: &str,
+) -> Vec<(String, String)> {
     let mut sites = Vec::new();
-    let src = source.as_bytes();
-    walk_py_for_calls(src, tree.root_node(), rel_path, &mut sites);
+    walk_py_for_calls(src, root, rel_path, &mut sites);
     sites
 }
 
@@ -468,8 +477,8 @@ mod tests {
     #[test]
     fn simple_python_call_extracted() {
         let src = "def a():\n    b()\ndef b():\n    pass";
-        let sites = extract_call_sites(src, "src/foo.py");
-        assert!(has_site(&sites, "src/foo.py::a", "b"));
+        let result = parse_python(src, "src/foo.py");
+        assert!(has_site(&result.call_sites, "src/foo.py::a", "b"));
     }
 
     #[test]

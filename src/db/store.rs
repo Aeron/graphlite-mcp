@@ -67,7 +67,7 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Replaces all nodes and edges for `rel_path` with the newly parsed result.
+    /// Replaces all nodes, edges, and call sites for `rel_path` with the parsed result.
     ///
     /// Runs inside a single transaction for atomicity. The unique FQN constraint
     /// deduplicates nodes; cascade-delete on nodes propagates to their edges.
@@ -109,7 +109,7 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Rewrites one file's nodes, edges, and index state inside an open transaction.
+    /// Rewrites one file's nodes, edges, call sites, and index state in an open transaction.
     ///
     /// Callers own the transaction and its commit; this only stages the writes.
     async fn write_file_in_tx(
@@ -174,6 +174,21 @@ impl GraphStore {
                     Value::Integer(from_id),
                     Value::Text(edge.to_fqn.clone()),
                     Value::Text(edge.kind.to_string()),
+                ]),
+            )
+            .await?;
+        }
+
+        // Persisting call sites with their database caller identifiers
+        for (caller_fqn, raw_callee) in &result.call_sites {
+            let Some(&caller_id) = fqn_to_id.get(caller_fqn) else {
+                continue;
+            };
+            tx.execute(
+                "insert into call_sites (caller_id, raw_callee) values (?, ?)",
+                libsql::params_from_iter(vec![
+                    Value::Integer(caller_id),
+                    Value::Text(raw_callee.clone()),
                 ]),
             )
             .await?;
@@ -678,24 +693,6 @@ impl GraphStore {
         })
     }
 
-    /// Returns all indexed file paths and their languages.
-    ///
-    /// Used by the call-graph resolution pass to iterate over files that
-    /// need their call sites re-parsed.
-    pub async fn all_indexed_files(&self) -> Result<Vec<(String, Language)>> {
-        let conn = &self.read_conn;
-        let mut rows = conn.query("select path, language from files", ()).await?;
-        let mut files = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let path: String = row.get(0)?;
-            let lang_str: String = row.get(1)?;
-            if let Ok(lang) = lang_str.parse::<Language>() {
-                files.push((path, lang));
-            }
-        }
-        Ok(files)
-    }
-
     /// Returns one startup snapshot of indexed paths and mtimes.
     pub async fn indexed_file_mtimes(&self) -> Result<HashMap<String, i64>> {
         let conn = &self.read_conn;
@@ -736,44 +733,39 @@ impl GraphStore {
         Ok(map)
     }
 
-    /// Returns a map of FQN to database node id for all nodes in a file.
-    ///
-    /// Used to look up `from_id` when inserting calls edges.
-    pub async fn file_fqn_ids(&self, file: &str) -> Result<HashMap<String, i64>> {
-        let conn = &self.read_conn;
-        let mut rows = conn
+    /// Returns persisted call sites with caller identity and language.
+    pub async fn persisted_call_sites(&self) -> Result<Vec<(i64, String, String, Language)>> {
+        let mut rows = self
+            .read_conn
             .query(
-                "select fqn, id from nodes where file = ?",
-                libsql::params_from_iter([Value::Text(file.to_owned())]),
+                "select c.caller_id, n.fqn, c.raw_callee, n.language
+                 from call_sites c
+                 join nodes n on n.id = c.caller_id
+                 order by c.caller_id, c.raw_callee",
+                (),
             )
             .await?;
-        let mut map = HashMap::new();
+        let mut sites = Vec::new();
         while let Some(row) = rows.next().await? {
-            let fqn: String = row.get(0)?;
-            let id: i64 = row.get(1)?;
-            map.insert(fqn, id);
+            let language: String = row.get(3)?;
+            let Ok(language) = language.parse::<Language>() else {
+                tracing::warn!(%language, "unknown language stored for call site; skipping");
+                continue;
+            };
+            sites.push((row.get(0)?, row.get(1)?, row.get(2)?, language));
         }
-        Ok(map)
+        Ok(sites)
     }
 
-    /// Deletes all existing `calls` edges to allow a clean re-resolution.
-    pub async fn delete_calls_edges(&self) -> Result<()> {
-        let conn = self.write_conn.lock().await;
-        conn.execute("delete from edges where kind = 'calls'", ())
-            .await?;
-        Ok(())
-    }
-
-    /// Inserts resolved calls edges in one transaction.
+    /// Replaces all resolved calls edges in one transaction.
     ///
-    /// Returns the number of edges inserted.
-    pub async fn insert_calls_edges(&self, edges: &[(i64, String)]) -> Result<usize> {
-        if edges.is_empty() {
-            return Ok(0);
-        }
+    /// Returns the number of replacement edges.
+    pub async fn replace_calls_edges(&self, edges: &[(i64, String)]) -> Result<usize> {
         let conn = self.write_conn.lock().await;
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        tx.execute("delete from edges where kind = 'calls'", ())
             .await?;
         for (from_id, to_fqn) in edges {
             tx.execute(
@@ -867,6 +859,7 @@ mod tests {
                     kind: EdgeKind::Contains,
                 },
             ],
+            call_sites: vec![("src/lib.rs::Foo::new".into(), "Foo".into())],
         }
     }
 
@@ -913,12 +906,19 @@ mod tests {
             error.to_string(),
             "semantic index is empty; run graph_index or tool index to build embeddings"
         );
-        let ids = store.file_fqn_ids("src/lib.rs").await.unwrap();
+        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
+        let foo_id = nodes
+            .iter()
+            .find(|node| node.fqn == "src/lib.rs::Foo")
+            .unwrap()
+            .id;
+        let new_id = nodes
+            .iter()
+            .find(|node| node.fqn == "src/lib.rs::Foo::new")
+            .unwrap()
+            .id;
         store
-            .insert_embeddings(vec![
-                (*ids.get("src/lib.rs::Foo").unwrap(), vec![1.0, 0.0]),
-                (*ids.get("src/lib.rs::Foo::new").unwrap(), vec![0.0, 1.0]),
-            ])
+            .insert_embeddings(vec![(foo_id, vec![1.0, 0.0]), (new_id, vec![0.0, 1.0])])
             .await
             .unwrap();
 
@@ -1096,11 +1096,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_sites_persist_cascade_and_reindex() {
+        let (store, _dir) = sample_store().await;
+        let sites = store.persisted_call_sites().await.unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].1, "src/lib.rs::Foo::new");
+        assert_eq!(sites[0].2, "Foo");
+        assert_eq!(sites[0].3, Language::Rust);
+
+        let mut updated = sample_result();
+        updated.call_sites = vec![("src/lib.rs::Foo::new".into(), "new".into())];
+        store
+            .index_file("src/lib.rs", Language::Rust, 2, updated)
+            .await
+            .unwrap();
+        let sites = store.persisted_call_sites().await.unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].2, "new");
+
+        store.delete_file("src/lib.rs").await.unwrap();
+        assert!(store.persisted_call_sites().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn delete_files_under_prefix_removes_nested_and_exact_matches() {
         let (store, _dir) = new_store().await;
         let empty = || ParseResult {
             nodes: vec![],
             edges: vec![],
+            call_sites: vec![],
         };
         store
             .index_file("cmd/root.go", Language::Go, 1, empty())
@@ -1151,6 +1175,7 @@ mod tests {
                 to_fqn: "src/lib.rs::bar".into(),
                 kind: EdgeKind::Contains,
             }],
+            call_sites: vec![],
         };
         store
             .index_file("src/lib.rs", Language::Rust, 2, updated)
@@ -1211,24 +1236,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_fqn_ids_covers_all_nodes() {
-        let (store, _dir) = sample_store().await;
-        let map = store.file_fqn_ids("src/lib.rs").await.unwrap();
-        assert!(map.contains_key("src/lib.rs"));
-        assert!(map.contains_key("src/lib.rs::Foo"));
-        assert!(map.contains_key("src/lib.rs::Foo::new"));
-    }
-
-    #[tokio::test]
-    async fn all_indexed_files_returns_indexed_path() {
-        let (store, _dir) = sample_store().await;
-        let files = store.all_indexed_files().await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].0, "src/lib.rs");
-        assert_eq!(files[0].1, Language::Rust);
-    }
-
-    #[tokio::test]
     async fn read_connection_excludes_uncommitted_writes() {
         let (store, _dir) = new_store().await;
         let conn = store.write_conn.lock().await;
@@ -1253,6 +1260,7 @@ mod tests {
         let empty = || ParseResult {
             nodes: vec![],
             edges: vec![],
+            call_sites: vec![],
         };
         store
             .index_files(vec![
@@ -1261,8 +1269,8 @@ mod tests {
             ])
             .await
             .unwrap();
-        let files = store.all_indexed_files().await.unwrap();
-        assert_eq!(files.len(), 2);
+        let mtimes = store.indexed_file_mtimes().await.unwrap();
+        assert_eq!(mtimes.len(), 2);
     }
 
     #[tokio::test]
@@ -1279,14 +1287,14 @@ mod tests {
         let result = ParseResult {
             nodes: vec![dup("pkg/foo.go::_"), dup("pkg/foo.go::_")],
             edges: vec![],
+            call_sites: vec![],
         };
         // Second identical fqn must be skipped, not error out the transaction
         store
             .index_file("pkg/foo.go", Language::Go, 1, result)
             .await
             .unwrap();
-        let map = store.file_fqn_ids("pkg/foo.go").await.unwrap();
-        assert_eq!(map.len(), 1);
+        assert_eq!(store.file_symbols("pkg/foo.go").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1298,28 +1306,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insert_and_delete_calls_edges() {
+    async fn replace_calls_edges_is_atomic() {
         let (store, _dir) = sample_store().await;
-        let map = store.file_fqn_ids("src/lib.rs").await.unwrap();
-        let from_id = *map.get("src/lib.rs::Foo::new").unwrap();
-
-        // Inserting a calls edge
-        let n = store
-            .insert_calls_edges(&[(from_id, "src/lib.rs::Foo".to_owned())])
+        let from_id = store
+            .file_symbols("src/lib.rs")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.fqn == "src/lib.rs::Foo::new")
+            .unwrap()
+            .id;
+        store
+            .replace_calls_edges(&[(from_id, "src/lib.rs::Foo".to_owned())])
             .await
             .unwrap();
-        assert_eq!(n, 1);
 
-        // Checking that the edge appears in callees
+        let failed = store
+            .replace_calls_edges(&[
+                (from_id, "src/lib.rs::Foo::new".to_owned()),
+                (i64::MAX, "src/lib.rs::Foo".to_owned()),
+            ])
+            .await;
+        assert!(failed.is_err());
+
         let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
         assert!(
             callees
                 .iter()
                 .any(|(to, kind)| to == "src/lib.rs::Foo" && *kind == EdgeKind::Calls)
         );
+        assert!(
+            !callees
+                .iter()
+                .any(|(to, kind)| { to == "src/lib.rs::Foo::new" && *kind == EdgeKind::Calls })
+        );
 
-        // Deleting calls edges removes it
-        store.delete_calls_edges().await.unwrap();
+        store.replace_calls_edges(&[]).await.unwrap();
         let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
         assert!(!callees.iter().any(|(_, kind)| *kind == EdgeKind::Calls));
     }

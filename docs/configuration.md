@@ -18,6 +18,7 @@ Run `graphlite-mcp --help` for Clap's own generated usage listing.
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
 | `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Disable embeddings and remove `graph_semantic_search` from MCP tools |
 | `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; see [embedding models](#embedding-models) below |
+| `--embedding-max-batch-size` | `GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE` | `128` | Requested inference batch cap; effective size also respects the model tier cap |
 | `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
 | `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
 | `--watch` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
@@ -32,10 +33,34 @@ then the current working directory.
 After changing ignore rules, run `graph_index` without a path to reconcile
 indexed files with the current rules.
 
+## Database maintenance leadership
+
+One process holds the maintenance lock for each project database. The leader
+runs startup scans, embedding refreshes, `graph_index`, and the file watcher.
+Follower servers skip startup maintenance and watcher setup while continuing
+to serve read and query tools. `graph_index` returns a normal tool error on a
+follower.
+
+Followers do not retry the election or promote themselves when the leader
+exits. Restart a follower or start a new process to acquire maintenance.
+Direct `tool index` opens the store, then acquires the same lock before writes;
+contention exits with an error. Other direct commands do not acquire the lock.
+
 ## Embedding models
 
 The default embedding model is `jina-embeddings-v2-base-code`. BGE Small,
 Base, and Large v1.5 remain available, along with multilingual `bge-m3`.
+
+`--embedding-max-batch-size` sets a user cap. The effective inference batch
+size is the smaller of that value and the selected model's tier cap:
+
+| Model | Tier cap |
+|---|---:|
+| `bge-small-en-v1.5` | 128 |
+| `bge-base-en-v1.5` | 64 |
+| `jina-embeddings-v2-base-code` | 32 |
+| `bge-large-en-v1.5` | 32 |
+| `bge-m3` | 8 |
 
 `bge-m3` provides 1024-dimensional embeddings, 100+ language support, and an
 8192-token context. Its roughly 2.3 GB download and higher runtime cost make
@@ -107,6 +132,9 @@ graphlite-mcp tool index [PATH]
 | Argument | Kind | Description |
 |---|---|---|
 | `path` | positional, optional | Source file or directory under the selected project root; omit to scan the entire project |
+
+The command exits with an error when another process owns maintenance for the
+same project database.
 
 #### `tool stats`
 

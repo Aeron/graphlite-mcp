@@ -78,6 +78,16 @@ pub struct Config {
     )]
     pub embedding_model: EmbeddingModel,
 
+    /// Maximum requested embedding inference batch size.
+    #[arg(
+        long = "embedding-max-batch-size",
+        env = "GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE",
+        default_value_t = 128,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
+        global = true
+    )]
+    pub embedding_max_batch_size: usize,
+
     /// Directory for cached embedding model files.
     #[arg(
         long = "embedding-cache-dir",
@@ -129,6 +139,18 @@ pub enum EmbeddingModel {
     /// BAAI/bge-m3 (1024 dims, about 2.3 GB; multilingual, 8192-token context)
     #[value(name = "bge-m3")]
     M3,
+}
+
+impl EmbeddingModel {
+    /// Returns the conservative inference batch limit.
+    pub(crate) const fn max_batch_size(self) -> usize {
+        match self {
+            EmbeddingModel::Small => 128,
+            EmbeddingModel::Base => 64,
+            EmbeddingModel::JinaCode | EmbeddingModel::Large => 32,
+            EmbeddingModel::M3 => 8,
+        }
+    }
 }
 
 impl std::fmt::Display for EmbeddingModel {
@@ -279,6 +301,7 @@ mod tests {
             watch: true,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
+            embedding_max_batch_size: 128,
             embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
@@ -295,9 +318,25 @@ mod tests {
             watch: true,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
+            embedding_max_batch_size: 128,
             embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
+        }
+    }
+
+    #[test]
+    fn embedding_models_have_conservative_batch_limits() {
+        let cases = [
+            (EmbeddingModel::Small, 128),
+            (EmbeddingModel::Base, 64),
+            (EmbeddingModel::JinaCode, 32),
+            (EmbeddingModel::Large, 32),
+            (EmbeddingModel::M3, 8),
+        ];
+
+        for (model, expected) in cases {
+            assert_eq!(model.max_batch_size(), expected);
         }
     }
 

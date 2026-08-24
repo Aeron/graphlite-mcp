@@ -17,10 +17,21 @@ const SAMPLE_SIZE: usize = 10;
 const MEASUREMENT_TIME: Duration = Duration::from_secs(20);
 const WARM_UP_TIME: Duration = Duration::from_secs(1);
 
+// fastembed's own unexported default (see text_embedding/mod.rs DEFAULT_BATCH_SIZE);
+// used here to reproduce the untuned baseline for comparison
+const FASTEMBED_DEFAULT_BATCH_SIZE: usize = 256;
+// Matching src/config.rs's Config::embedding_max_batch_size default_value_t
+const PRODUCTION_DEFAULT_MAX_BATCH_SIZE: usize = 128;
+// Meeting the largest production cap and exceeding the other four
+const LARGE_BATCH_SIZE: usize = 128;
+
 #[derive(Clone)]
 struct ModelSpec {
     name: &'static str,
     model: EmbeddingModel,
+    // Mirroring src/config.rs's EmbeddingModel::max_batch_size() conservative
+    // per-model tier, capped by PRODUCTION_DEFAULT_MAX_BATCH_SIZE
+    production_batch_size: usize,
 }
 
 struct Symbol {
@@ -46,22 +57,27 @@ fn model_specs() -> [ModelSpec; 5] {
         ModelSpec {
             name: "jina-embeddings-v2-base-code",
             model: EmbeddingModel::JinaEmbeddingsV2BaseCode,
+            production_batch_size: 32,
         },
         ModelSpec {
             name: "bge-small-en-v1.5",
             model: EmbeddingModel::BGESmallENV15,
+            production_batch_size: 128,
         },
         ModelSpec {
             name: "bge-base-en-v1.5",
             model: EmbeddingModel::BGEBaseENV15,
+            production_batch_size: 64,
         },
         ModelSpec {
             name: "bge-large-en-v1.5",
             model: EmbeddingModel::BGELargeENV15,
+            production_batch_size: 32,
         },
         ModelSpec {
             name: "bge-m3",
             model: EmbeddingModel::BGEM3,
+            production_batch_size: 8,
         },
     ]
 }
@@ -116,6 +132,11 @@ fn benchmark_cache_dir() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("graphlite-mcp")
         })
+}
+
+// Summing file bytes under a directory without hiding incomplete measurements
+fn dir_size_bytes(path: &Path) -> std::io::Result<u64> {
+    std::fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + entry?.metadata()?.len()))
 }
 
 fn corpus() -> Vec<Symbol> {
@@ -585,9 +606,34 @@ fn prepare_model(
         dimensions,
     );
 
+    let blob_dir = cache_dir
+        .join(format!("models--{}", info.model_code.replace('/', "--")))
+        .join("blobs");
+    let disk_bytes = dir_size_bytes(&blob_dir).unwrap_or_else(|error| {
+        panic!(
+            "failed to measure disk usage for {} at {}: {error}",
+            spec.name,
+            blob_dir.display()
+        )
+    });
+
     println!(
         "embedding_model model={} dimensions={} raw_bytes_per_vector={} raw_mib_per_100k_vectors={:.2}",
         spec.name, dimensions, bytes_per_vector, mib_per_100k
+    );
+    println!(
+        "embedding_disk_usage model={} disk_bytes={} disk_mib={:.2} blob_path={}",
+        spec.name,
+        disk_bytes,
+        disk_bytes as f64 / (1024.0 * 1024.0),
+        blob_dir.display()
+    );
+    println!(
+        "embedding_batching model={} fastembed_default_batch_size={} production_batch_size={} production_max_batch_size_cap={}",
+        spec.name,
+        FASTEMBED_DEFAULT_BATCH_SIZE,
+        spec.production_batch_size,
+        PRODUCTION_DEFAULT_MAX_BATCH_SIZE
     );
     println!(
         "embedding_timing model={} cached_init_duration_ms={:.3} initial_corpus_embedding_ms={:.3} initial_query_embedding_ms={:.3} note=first_uncached_run_may_include_download cache_dir={}",
@@ -627,18 +673,26 @@ fn benchmark_embedding_models(criterion: &mut Criterion) {
     let single_query = vec![suites[0].queries[0].text.to_owned()];
     let formatted_corpus: Vec<String> = corpus.iter().map(format_symbol).collect();
     let batch_32: Vec<String> = formatted_corpus.iter().cycle().take(32).cloned().collect();
+    // Meeting the largest cap and splitting four model batches into multiple ONNX calls
+    let batch_large: Vec<String> = formatted_corpus
+        .iter()
+        .cycle()
+        .take(LARGE_BATCH_SIZE)
+        .cloned()
+        .collect();
 
     // Loading one model at a time to keep the all-model run within practical memory limits
     for spec in selected_model_specs() {
         // Preparing quality metrics first so Criterion measures a warmed runtime
         let mut model = prepare_model(&spec, &cache_dir, &corpus, &suites);
 
-        for (group_name, benchmark_name, inputs, elements, failure) in [
+        for (group_name, benchmark_name, inputs, elements, batch_size, failure) in [
             (
                 "steady_state_single_query_embedding",
                 "raw_query",
                 single_query.as_slice(),
                 1,
+                None,
                 "single-query embedding failed",
             ),
             (
@@ -646,7 +700,24 @@ fn benchmark_embedding_models(criterion: &mut Criterion) {
                 "formatted_code_chunks",
                 batch_32.as_slice(),
                 32,
+                None,
                 "batch-32 embedding failed",
+            ),
+            (
+                "steady_state_batch_128_fastembed_default_batching",
+                "formatted_code_chunks",
+                batch_large.as_slice(),
+                LARGE_BATCH_SIZE as u64,
+                None,
+                "batch-128 default-batching embedding failed",
+            ),
+            (
+                "steady_state_batch_128_production_capped_batching",
+                "formatted_code_chunks",
+                batch_large.as_slice(),
+                LARGE_BATCH_SIZE as u64,
+                Some(spec.production_batch_size),
+                "batch-128 capped-batching embedding failed",
             ),
         ] {
             let mut group = criterion.benchmark_group(format!("{group_name}/{}", spec.name));
@@ -656,7 +727,8 @@ fn benchmark_embedding_models(criterion: &mut Criterion) {
             group.warm_up_time(WARM_UP_TIME);
             group.throughput(Throughput::Elements(elements));
             group.bench_function(benchmark_name, |bencher| {
-                bencher.iter(|| black_box(model.embed(black_box(inputs), None).expect(failure)));
+                bencher
+                    .iter(|| black_box(model.embed(black_box(inputs), batch_size).expect(failure)));
             });
             group.finish();
         }

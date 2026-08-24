@@ -22,12 +22,12 @@ use crate::{
 ///
 /// Files ignored by nested `.gitignore` rules or dot directories are skipped.
 /// Index failures for individual files are logged as warnings rather than
-/// aborting the scan.
+/// aborting the scan. Returns whether at least one file was indexed or removed.
 pub async fn scan_project(
     walk_root: &Path,
     project_root: &Path,
     store: &Arc<GraphStore>,
-) -> Result<()> {
+) -> Result<bool> {
     tracing::info!(walk_root = %walk_root.display(), project_root = %project_root.display(), "starting project scan");
     let indexed_mtimes = store.indexed_file_mtimes().await?;
     let mut indexed = 0usize;
@@ -117,7 +117,7 @@ pub async fn scan_project(
     }
 
     tracing::info!(indexed, skipped, removed, "project scan complete");
-    Ok(())
+    Ok(indexed > 0 || removed > 0)
 }
 
 fn rel_in_scan_scope(rel: &str, scope_rel: Option<&str>) -> bool {
@@ -192,11 +192,9 @@ pub async fn refresh_embeddings(
     store: &Arc<GraphStore>,
     embedding: &EmbeddingService,
 ) -> Result<usize> {
-    const BATCH_SIZE: usize = 128;
-
     let pending = store.pending_embedding_inputs().await?;
     let mut stored = 0usize;
-    for batch in pending.chunks(BATCH_SIZE) {
+    for batch in pending.chunks(embedding.batch_size()) {
         let ids: Vec<i64> = batch.iter().map(|(node_id, _)| *node_id).collect();
         let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
         let vectors = embedding.embed_batch_owned(texts).await?;
@@ -209,82 +207,35 @@ pub async fn refresh_embeddings(
     Ok(stored)
 }
 
-/// Resolves call-graph edges across all indexed files.
+/// Resolves call-graph edges from persisted call sites.
 ///
-/// Reads all indexed files from the store, re-parses each for call sites,
-/// resolves raw callee names against the project name index, and stores
-/// `calls` edges. Output reports their derived confidence as `inferred`.
-/// Clears previous `calls` edges first so repeated calls are idempotent.
-///
-/// `root` must be the project root (not a sub-directory), because relative
-/// paths from the store are joined against it to read source files.
-pub async fn resolve_call_graph(root: &Path, store: &Arc<GraphStore>) -> Result<()> {
-    tracing::info!(root = %root.display(), "resolving call graph");
+/// Resolves raw callee names against the project name index, then replaces all
+/// `calls` edges atomically. Output reports their derived confidence as `inferred`.
+pub async fn resolve_call_graph(store: &Arc<GraphStore>) -> Result<()> {
+    tracing::info!("resolving call graph");
 
     let name_idx = store.name_index().await?;
-    if name_idx.is_empty() {
-        tracing::debug!("name index empty; skipping call-graph resolution");
-        return Ok(());
-    }
-
-    store.delete_calls_edges().await?;
-
-    let files = store.all_indexed_files().await?;
-    let mut total_resolved = 0usize;
+    let call_sites = store.persisted_call_sites().await?;
+    let mut edges: HashSet<(i64, String)> = HashSet::new();
     let mut total_skipped = 0usize;
 
-    for (rel_path, lang) in &files {
-        let abs_path = root.join(rel_path);
-        let source = match std::fs::read_to_string(&abs_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // The watcher can miss a whole-directory removal (it only
-                // matches file paths with a known extension), leaving stale
-                // rows behind; self-heal here since every file gets read anyway.
-                tracing::info!(file = %rel_path, "indexed file no longer exists; removing stale entry");
-                if let Err(e) = store.delete_file(rel_path).await {
-                    tracing::warn!(file = %rel_path, error = %e, "failed to remove stale index entry");
-                }
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(file = %rel_path, error = %e, "read failed; skipping call resolution");
-                continue;
-            }
-        };
-
-        let call_sites = parser::extract_call_sites(&source, rel_path, *lang);
-        if call_sites.is_empty() {
-            continue;
-        }
-
-        let Some(lang_name_idx) = name_idx.get(lang) else {
+    for (caller_id, caller_fqn, raw_callee, language) in call_sites {
+        let Some(language_name_idx) = name_idx.get(&language) else {
+            total_skipped += 1;
             continue;
         };
-        let fqn_ids = store.file_fqn_ids(rel_path).await?;
-        let mut edges: HashSet<(i64, String)> = HashSet::new();
-
-        for (caller_fqn, raw_callee) in &call_sites {
-            let Some(&from_id) = fqn_ids.get(caller_fqn.as_str()) else {
+        match resolve_raw_callee(&raw_callee, &caller_fqn, language_name_idx) {
+            Some(target_fqn) => {
+                edges.insert((caller_id, target_fqn));
+            }
+            None => {
                 total_skipped += 1;
-                continue;
-            };
-            match resolve_raw_callee(raw_callee, caller_fqn, lang_name_idx) {
-                Some(target_fqn) => {
-                    edges.insert((from_id, target_fqn));
-                }
-                None => {
-                    total_skipped += 1;
-                }
             }
-        }
-
-        if !edges.is_empty() {
-            let batch: Vec<(i64, String)> = edges.into_iter().collect();
-            total_resolved += store.insert_calls_edges(&batch).await?;
         }
     }
 
+    let edges: Vec<(i64, String)> = edges.into_iter().collect();
+    let total_resolved = store.replace_calls_edges(&edges).await?;
     tracing::info!(
         resolved = total_resolved,
         skipped = total_skipped,
@@ -426,8 +377,11 @@ mod tests {
         sync::Arc,
     };
 
-    use super::{file_mtime, resolve_project_relative_path, resolve_raw_callee, scan_project};
-    use crate::db::GraphStore;
+    use super::{
+        file_mtime, resolve_call_graph, resolve_project_relative_path, resolve_raw_callee,
+        scan_project,
+    };
+    use crate::db::{EdgeKind, GraphStore, Language, NodeKind, ParseResult, ParsedNode};
 
     #[test]
     fn resolves_project_paths_without_crossing_into_siblings() {
@@ -490,6 +444,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_call_graph_uses_persisted_sites_without_source() {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
+        let node = |name: &str, fqn: &str| ParsedNode {
+            kind: NodeKind::Fn,
+            name: name.into(),
+            fqn: fqn.into(),
+            line: 1,
+            col: 0,
+            content: format!("fn {name}() {{}}"),
+        };
+        store
+            .index_file(
+                "src/lib.rs",
+                Language::Rust,
+                1,
+                ParseResult {
+                    nodes: vec![
+                        node("caller", "src/lib.rs::caller"),
+                        node("target", "src/lib.rs::target"),
+                    ],
+                    edges: vec![],
+                    call_sites: vec![("src/lib.rs::caller".into(), "target".into())],
+                },
+            )
+            .await
+            .unwrap();
+
+        resolve_call_graph(&store).await.unwrap();
+
+        let callees = store.callees("src/lib.rs::caller").await.unwrap();
+        assert_eq!(
+            callees,
+            vec![("src/lib.rs::target".to_owned(), EdgeKind::Calls)]
+        );
+    }
+
+    #[tokio::test]
     async fn scan_project_indexes_supported_files() {
         let workspace = tempfile::TempDir::new().unwrap();
         let project = workspace.path().join("project");
@@ -512,14 +508,14 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        scan_project(&project, &project, &store).await.unwrap();
+        assert!(scan_project(&project, &project, &store).await.unwrap());
+        assert!(!scan_project(&project, &project, &store).await.unwrap());
 
         let files: HashSet<_> = store
-            .all_indexed_files()
+            .indexed_file_mtimes()
             .await
             .unwrap()
-            .into_iter()
-            .map(|(path, _lang)| path)
+            .into_keys()
             .collect();
         assert_eq!(files, HashSet::from(["src/main.rs".to_owned()]));
         let mtimes = store.indexed_file_mtimes().await.unwrap();
@@ -548,11 +544,10 @@ mod tests {
         scan_project(&src_dir, &project, &store).await.unwrap();
 
         let files: HashSet<_> = store
-            .all_indexed_files()
+            .indexed_file_mtimes()
             .await
             .unwrap()
-            .into_iter()
-            .map(|(path, _lang)| path)
+            .into_keys()
             .collect();
         assert_eq!(files, HashSet::from(["src/main.rs".to_owned()]));
     }
@@ -576,6 +571,6 @@ mod tests {
         std::fs::remove_file(main_path).unwrap();
         scan_project(&project, &project, &store).await.unwrap();
 
-        assert!(store.all_indexed_files().await.unwrap().is_empty());
+        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
     }
 }

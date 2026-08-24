@@ -50,7 +50,7 @@ Examples:
 | `imports` | File imports module or path |
 | `calls` | Function or method directly invokes another (inferred) |
 
-`calls` edges: resolved by same-language name uniqueness. External/stdlib calls and ambiguous dispatch are dropped; polymorphic dispatch may be missed. Edge `confidence`: `extracted` = parser-derived (`contains`/`imports`); `inferred` = call-resolution-derived (`calls`).
+`calls` edges: resolved from persisted parser call sites by same-language name uniqueness. Resolution does not read or reparse source. External/stdlib calls and ambiguous dispatch are dropped; polymorphic dispatch may be missed. Edge `confidence`: `extracted` = parser-derived (`contains`/`imports`); `inferred` = call-resolution-derived (`calls`).
 
 ## Semantic search
 
@@ -60,4 +60,8 @@ No language/kind filter: ANN retrieval via vector index. Language or kind filter
 
 ## Index freshness
 
-Graph updates on file change (watcher) and server start (startup scan). Call graph and embeddings refresh after startup scans, `graph_index`, and watcher batches. Call `graph_index` to force fresh graph and embeddings. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after final write.
+Graph updates on file change (watcher) and server start (startup scan). Call resolution runs only after graph changes. Pending embeddings refresh on leader startup and every explicit `graph_index`, even when files are unchanged. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after final write.
+
+## Maintenance leadership
+
+One server owns maintenance for each database. Followers skip startup maintenance and watcher setup while read and query tools remain available. `graph_index` returns a normal tool error on followers. Followers do not promote automatically; restart the follower or start a new process after the leader exits.

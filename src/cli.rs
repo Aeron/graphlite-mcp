@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::Config,
-    db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
+    db::{EdgeKind, GraphStore, Language, LeaderGuard, NodeKind, TraverseDir},
     embedding::EmbeddingService,
     indexer,
     input::{
@@ -103,6 +103,11 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     let (root, store) = open_store(config, true)
         .await?
         .expect("create mode must open a store");
+    let project_path = config.resolve_project_path(&[])?;
+    let db_path = config.db_path_for(&project_path);
+    let _leader = LeaderGuard::try_acquire(&db_path)?.ok_or_else(|| {
+        anyhow::anyhow!("cannot index: another process owns database maintenance")
+    })?;
     let target = match args.path {
         Some(path) => root.join(indexer::resolve_project_relative_path(
             path.as_ref(),
@@ -111,9 +116,11 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
         None => root.clone(),
     };
 
-    // Updating parsed nodes first, then resolving cross-file calls
-    indexer::scan_project(&target, &root, &store).await?;
-    indexer::resolve_call_graph(&root, &store).await?;
+    // Updating parsed nodes before derived graph data
+    let changed = indexer::scan_project(&target, &root, &store).await?;
+    if changed {
+        indexer::resolve_call_graph(&store).await?;
+    }
     if !config.no_semantic_search {
         indexer::refresh_embeddings(&store, &embedding(config)).await?;
     }
@@ -251,7 +258,11 @@ async fn open_store(config: &Config, create: bool) -> Result<Option<(PathBuf, Ar
 }
 
 fn embedding(config: &Config) -> EmbeddingService {
-    EmbeddingService::new(config.embedding_model.into(), config.embedding_cache_dir())
+    EmbeddingService::new(
+        config.embedding_model,
+        config.embedding_cache_dir(),
+        config.embedding_max_batch_size,
+    )
 }
 
 fn parse_optional_arg<T>(value: Option<&str>) -> Result<Option<T>>

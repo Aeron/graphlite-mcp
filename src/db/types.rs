@@ -127,6 +127,7 @@ pub struct ParsedEdge {
 pub struct ParseResult {
     pub nodes: Vec<ParsedNode>,
     pub edges: Vec<ParsedEdge>,
+    pub call_sites: Vec<(String, String)>,
 }
 
 /// Node with its computed in/out degree counts.

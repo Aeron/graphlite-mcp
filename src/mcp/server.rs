@@ -12,7 +12,7 @@ use rmcp::{
     service::{NotificationContext, QuitReason},
     tool, tool_handler, tool_router,
 };
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Mutex, Notify, OnceCell};
 
 use super::params::{
     EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams,
@@ -20,7 +20,7 @@ use super::params::{
 };
 use crate::{
     config::Config,
-    db::{EdgeKind, GraphStore, Language, NodeKind, TraverseDir},
+    db::{EdgeKind, GraphStore, Language, LeaderGuard, NodeKind, TraverseDir},
     embedding::EmbeddingService,
     indexer::{self, watcher::FileWatcher},
     output::{
@@ -38,6 +38,8 @@ pub struct GraphServer {
     store: OnceCell<Arc<GraphStore>>,
     /// File watcher; kept alive as long as the server runs.
     _watcher: OnceLock<FileWatcher>,
+    _leader: OnceLock<Arc<LeaderGuard>>,
+    maintenance: Arc<Mutex<()>>,
     embedding: EmbeddingService,
     config: Config,
     shutdown: Arc<Notify>,
@@ -49,8 +51,11 @@ pub struct GraphServer {
 #[tool_router]
 impl GraphServer {
     pub fn new(config: Config) -> Self {
-        let embedding =
-            EmbeddingService::new(config.embedding_model.into(), config.embedding_cache_dir());
+        let embedding = EmbeddingService::new(
+            config.embedding_model,
+            config.embedding_cache_dir(),
+            config.embedding_max_batch_size,
+        );
         let mut tool_router = Self::tool_router();
         if config.no_semantic_search {
             tool_router.remove_route("graph_semantic_search");
@@ -59,6 +64,8 @@ impl GraphServer {
             project_root: OnceLock::new(),
             store: OnceCell::new(),
             _watcher: OnceLock::new(),
+            _leader: OnceLock::new(),
+            maintenance: Arc::new(Mutex::new(())),
             embedding,
             config,
             shutdown: Arc::new(Notify::new()),
@@ -110,17 +117,23 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph and semantic embeddings when enabled. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
+        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph when files changed and pending semantic embeddings whenever enabled. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Requires this server to own database maintenance; followers return a tool error. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
         Parameters(p): Parameters<IndexParams>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.store().await?;
+        if self._leader.get().is_none() {
+            return tool_err(
+                "graph index unavailable: another process owns database maintenance; restart this process after the leader exits",
+            );
+        }
         let root = self
             .project_root
             .get()
             .ok_or_else(|| tool_err_mcp("project root not resolved"))?;
+        let _maintenance = self.maintenance.lock().await;
 
         let result = async {
             let target = match p.path {
@@ -130,8 +143,10 @@ impl GraphServer {
                 )?),
                 None => root.clone(),
             };
-            indexer::scan_project(&target, root, store).await?;
-            indexer::resolve_call_graph(root, store).await?;
+            let changed = indexer::scan_project(&target, root, store).await?;
+            if changed {
+                indexer::resolve_call_graph(store).await?;
+            }
             if !self.config.no_semantic_search {
                 indexer::refresh_embeddings(store, &self.embedding).await?;
             }
@@ -416,35 +431,75 @@ impl ServerHandler for GraphServer {
                 return;
             }
         };
+        let leader = match LeaderGuard::try_acquire(&db_path) {
+            Ok(leader) => leader,
+            Err(error) => {
+                tracing::error!(
+                    db = %db_path.display(),
+                    error = %error,
+                    "failed to acquire database maintenance lock"
+                );
+                self.shutdown.notify_one();
+                return;
+            }
+        };
+        let Some(leader) = leader else {
+            let _ = self.store.set(Arc::clone(&store));
+            tracing::info!(
+                db = %db_path.display(),
+                "database maintenance owned by another process; running as follower with read-only maintenance"
+            );
+            return;
+        };
+        let leader = Arc::new(leader);
+        let _ = self._leader.set(Arc::clone(&leader));
         let _ = self.store.set(Arc::clone(&store));
+        tracing::info!(db = %db_path.display(), "database maintenance leader acquired");
 
-        // Starting the background scan if configured
-        if self.config.scan_on_start {
+        // Starting background maintenance when needed
+        let scan_on_start = self.config.scan_on_start;
+        let refresh_embeddings = !self.config.no_semantic_search;
+        if scan_on_start || refresh_embeddings {
             let root_clone = root.clone();
             let store_clone = Arc::clone(&store);
             let embedding = self.embedding.clone();
-            let refresh_embeddings = !self.config.no_semantic_search;
+            let maintenance = Arc::clone(&self.maintenance);
+            let _leader = Arc::clone(&leader);
             tokio::spawn(async move {
-                if let Err(e) = indexer::scan_project(&root_clone, &root_clone, &store_clone).await
-                {
-                    tracing::error!("background scan failed: {e}");
-                    return;
-                }
-                if let Err(e) = indexer::resolve_call_graph(&root_clone, &store_clone).await {
-                    tracing::error!("call-graph resolution failed: {e}");
+                let _maintenance = maintenance.lock().await;
+                let changed = if scan_on_start {
+                    match indexer::scan_project(&root_clone, &root_clone, &store_clone).await {
+                        Ok(changed) => changed,
+                        Err(error) => {
+                            tracing::error!("background scan failed: {error}");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if changed && let Err(error) = indexer::resolve_call_graph(&store_clone).await {
+                    tracing::error!("call-graph resolution failed: {error}");
                 }
                 if refresh_embeddings
-                    && let Err(e) = indexer::refresh_embeddings(&store_clone, &embedding).await
+                    && let Err(error) = indexer::refresh_embeddings(&store_clone, &embedding).await
                 {
-                    tracing::error!("semantic embedding refresh failed: {e}");
+                    tracing::error!("semantic embedding refresh failed: {error}");
                 }
+                drop(_leader);
             });
         }
 
         // Starting the file watcher if configured
         if self.config.watch {
             let embedding = (!self.config.no_semantic_search).then(|| self.embedding.clone());
-            match FileWatcher::spawn(root, Arc::clone(&store), embedding) {
+            match FileWatcher::spawn(
+                root,
+                Arc::clone(&store),
+                Arc::clone(&leader),
+                Arc::clone(&self.maintenance),
+                embedding,
+            ) {
                 Ok(w) => {
                     if self._watcher.set(w).is_err() {
                         tracing::warn!("watcher already set");

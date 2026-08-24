@@ -113,22 +113,6 @@ pub(super) fn synthetic_file_result(rel_path: &str) -> ParseResult {
     }
 }
 
-/// Extracts call sites from a source file for later cross-file resolution.
-///
-/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
-/// inside function or method bodies. Dispatches to the language-specific extractor.
-pub fn extract_call_sites(
-    source: &str,
-    rel_path: &str,
-    language: Language,
-) -> Vec<(String, String)> {
-    match language {
-        Language::Rust => rust::extract_call_sites(source, rel_path),
-        Language::Go => go::extract_call_sites(source, rel_path),
-        Language::Python => python::extract_call_sites(source, rel_path),
-    }
-}
-
 /// Parses a source file and returns extracted nodes and edges.
 ///
 /// Dispatches to the language-specific parser based on `language`.

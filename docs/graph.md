@@ -11,12 +11,14 @@ same underlying store.
 - **nodes**: id, kind, name, fqn, file, line, col, language, exact AST node content
 - **edges**: from_id, to_fqn, kind (cascade-deleted when the source node is removed)
   - Edge kinds: `contains`, `imports`, `calls`
+- **call_sites**: parser-extracted caller and raw callee pairs persisted with indexed nodes
 - **files**: path, language, mtime (staleness tracking)
 - **node_embeddings**: one `f32_blob` vector per semantic code chunk, keyed to its node
 
-Structural edges (`contains`, `imports`) are extracted directly from the AST
-during parsing. Call edges (`calls`) are inferred after every scan by
-resolving raw callee names against a same-language name index; see
+Structural edges (`contains`, `imports`) and call sites are extracted directly
+from the AST during parsing. Call edges (`calls`) are inferred after scans that
+change the graph by resolving persisted raw callees against a same-language
+name index; see
 [call-graph resolution](#call-graph-resolution) below.
 
 ## FQN format
@@ -44,22 +46,24 @@ nearest neighbor retrieval. Searches filtered by language or kind use an
 exact cosine scan. Both paths return cosine similarity scores, where higher
 values indicate better matches.
 
-Embeddings refresh automatically after startup scans, `graph_index`, direct
-`tool index`, and file-watcher batches unless `--no-semantic-search` is set.
-An existing database re-indexes source files during the next full startup
-scan or explicit `graph_index`; when startup scanning is disabled, run
-`graph_index` once after upgrading. See
+The maintenance leader refreshes pending embeddings on startup and after
+`graph_index` or direct `tool index`, even when a scan finds no source changes.
+Watcher batches refresh embeddings after graph changes. Set
+`--no-semantic-search` to disable this work. An existing database re-indexes
+source files during the next full startup scan or explicit `graph_index`; when
+startup scanning is disabled, run `graph_index` once after upgrading. See
 [configuration.md](configuration.md#embedding-models) for the rules around
 changing `--embedding-model` on an existing database.
 
 ## Call-graph resolution
 
-After every scan (startup, `graph_index`, file watcher batch), a resolution
-pass:
-1. Reads all indexed files from the store and re-parses each for call sites
-2. Resolves raw callee names against a same-language name index using
-   name-uniqueness heuristics
-3. Stores resolved edges as `calls` with `inferred` confidence
+After a startup or explicit scan changes the graph, or after a changed watcher
+batch, a resolution pass:
+1. Reads persisted call sites and the same-language name index from the store
+2. Resolves raw callee names using name-uniqueness heuristics
+3. Atomically replaces `calls` edges with `inferred` confidence
+
+Resolution does not read or reparse project source.
 
 External/stdlib calls and ambiguous dispatch (multiple candidates, no type
 info) are dropped. No LSP required.
@@ -69,3 +73,8 @@ info) are dropped. No LSP required.
 Incremental scans compare mtimes at Unix-second granularity. Two writes to
 the same file within one second may need explicit `graph_index` after the
 final write.
+
+One process owns database maintenance. Follower servers continue serving read
+and query tools, but skip startup maintenance and watcher setup. They do not
+promote automatically after the leader exits; restart the follower or start a
+new process. See [configuration.md](configuration.md#database-maintenance-leadership).

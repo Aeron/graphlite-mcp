@@ -75,6 +75,15 @@ const MIGRATIONS: &[&[&str]] = &[
         "alter table edges drop column confidence",
         "alter table edges drop column indexed_at",
     ],
+    // v4 to v5: persisted call sites
+    &[
+        "create table call_sites (
+            caller_id  integer not null references nodes(id) on delete cascade,
+            raw_callee text    not null
+        )",
+        "create index call_sites_caller_idx on call_sites(caller_id)",
+        "update files set mtime = -1",
+    ],
 ];
 
 /// Applies pending migrations and model metadata in one immediate transaction.
@@ -224,6 +233,58 @@ mod tests {
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
             -1
+        );
+    }
+
+    #[tokio::test]
+    async fn call_site_migration_creates_schema_and_invalidates_mtimes() {
+        let conn = mem_conn().await;
+        for statements in &MIGRATIONS[..4] {
+            for statement in *statements {
+                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
+                    .await
+                    .unwrap();
+            }
+        }
+        conn.execute("pragma user_version = 4", ()).await.unwrap();
+        conn.execute(
+            "insert into files (path, language, mtime) values ('src/lib.rs', 'rust', 123)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        run(&conn, "test-model", 2).await.unwrap();
+
+        let mut rows = conn
+            .query("select mtime from files where path = 'src/lib.rs'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            -1
+        );
+
+        let mut rows = conn
+            .query("pragma foreign_key_list(call_sites)", ())
+            .await
+            .unwrap();
+        let foreign_key = rows.next().await.unwrap().unwrap();
+        assert_eq!(foreign_key.get::<String>(2).unwrap(), "nodes");
+        assert_eq!(foreign_key.get::<String>(3).unwrap(), "caller_id");
+        assert_eq!(foreign_key.get::<String>(6).unwrap(), "CASCADE");
+
+        let mut rows = conn
+            .query(
+                "select count(*) from sqlite_master
+                 where type = 'index' and name = 'call_sites_caller_idx'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            1
         );
     }
 

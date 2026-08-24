@@ -2,6 +2,7 @@
 name = "graphlite-mcp"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Eugene \"Aeron\" Glybin"]
 description = "Local code graph MCP server and CLI for AI agents."
 categories = ["command-line-utilities", "development-tools"]

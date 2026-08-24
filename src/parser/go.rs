@@ -44,6 +44,7 @@ pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
         }
     }
 
+    result.call_sites = extract_call_sites_from_tree(src, root, rel_path);
     result
 }
 
@@ -210,6 +211,7 @@ fn push_import(src: &[u8], spec: Node<'_>, file: &str, result: &mut ParseResult)
     }
 }
 
+#[cfg(test)]
 /// Extracts call sites from a Go source file.
 ///
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
@@ -218,9 +220,15 @@ pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)>
     let Some(tree) = parse_tree(source, tree_sitter_go::LANGUAGE.into()) else {
         return vec![];
     };
+    extract_call_sites_from_tree(source.as_bytes(), tree.root_node(), rel_path)
+}
+
+fn extract_call_sites_from_tree(
+    src: &[u8],
+    root: Node<'_>,
+    rel_path: &str,
+) -> Vec<(String, String)> {
     let mut sites = Vec::new();
-    let src = source.as_bytes();
-    let root = tree.root_node();
     let mut cursor = root.walk();
 
     for child in root.named_children(&mut cursor) {
@@ -479,8 +487,8 @@ mod tests {
     #[test]
     fn simple_go_call_extracted() {
         let src = "package main\nfunc A() { B() }\nfunc B() {}";
-        let sites = extract_call_sites(src, "cmd/main.go");
-        assert!(has_site(&sites, "cmd/main.go::A", "B"));
+        let result = parse_go(src, "cmd/main.go");
+        assert!(has_site(&result.call_sites, "cmd/main.go::A", "B"));
     }
 
     #[test]
