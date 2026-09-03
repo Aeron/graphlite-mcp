@@ -1,48 +1,30 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
-};
+use std::{path::Path, sync::Arc};
 
-use anyhow::anyhow;
 use rmcp::{
-    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    ErrorData as McpError, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
-    serde_json,
-    service::{NotificationContext, QuitReason},
     tool, tool_handler, tool_router,
 };
-use tokio::sync::{Mutex, Notify, OnceCell};
 
 use super::params::{
     EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams,
     NeighborsParams, SemanticSearchParams, TraverseParams, parse_optional,
 };
 use crate::{
-    config::Config,
-    db::{EdgeKind, GraphStore, Language, LeaderGuard, NodeKind, TraverseDir},
-    embedding::EmbeddingService,
-    indexer::{self, watcher::FileWatcher},
+    db::{EdgeKind, Language, NodeKind, TraverseDir},
+    indexer,
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
         traverse_json,
     },
+    worker::ProjectHandle,
 };
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 
 pub struct GraphServer {
-    /// Resolved absolute path to the project root directory.
-    project_root: OnceLock<PathBuf>,
-    /// Graph database opened once and shared with background tasks.
-    store: OnceCell<Arc<GraphStore>>,
-    /// File watcher; kept alive as long as the server runs.
-    _watcher: OnceLock<FileWatcher>,
-    _leader: OnceLock<Arc<LeaderGuard>>,
-    maintenance: Arc<Mutex<()>>,
-    embedding: EmbeddingService,
-    config: Config,
-    shutdown: Arc<Notify>,
+    project: Arc<ProjectHandle>,
 
     #[allow(dead_code)]
     tool_router: ToolRouter<GraphServer>,
@@ -50,90 +32,32 @@ pub struct GraphServer {
 
 #[tool_router]
 impl GraphServer {
-    pub fn new(config: Config) -> Self {
-        let embedding = EmbeddingService::new(
-            config.embedding_model,
-            config.embedding_cache_dir(),
-            config.embedding_max_batch_size,
-        );
+    pub(crate) fn new(project: Arc<ProjectHandle>, no_semantic_search: bool) -> Self {
+        Self {
+            project,
+            tool_router: Self::routes(no_semantic_search),
+        }
+    }
+
+    fn routes(no_semantic_search: bool) -> ToolRouter<Self> {
         let mut tool_router = Self::tool_router();
-        if config.no_semantic_search {
+        if no_semantic_search {
             tool_router.remove_route("graph_semantic_search");
         }
-        GraphServer {
-            project_root: OnceLock::new(),
-            store: OnceCell::new(),
-            _watcher: OnceLock::new(),
-            _leader: OnceLock::new(),
-            maintenance: Arc::new(Mutex::new(())),
-            embedding,
-            config,
-            shutdown: Arc::new(Notify::new()),
-            tool_router,
-        }
-    }
-
-    /// Drives the MCP server to completion over stdio.
-    pub async fn run(self) -> anyhow::Result<()> {
-        let shutdown = Arc::clone(&self.shutdown);
-        let service = self.serve(rmcp::transport::stdio()).await?;
-        tracing::info!("graphlite-mcp listening; project root resolves on initialize");
-
-        tokio::select! {
-            result = service.waiting() => {
-                match &result {
-                    Ok(QuitReason::Closed | QuitReason::Cancelled) => {
-                        tracing::debug!(reason = ?result, "server stopped");
-                    }
-                    Ok(QuitReason::JoinError(e)) => {
-                        tracing::warn!(error = %e, "server send task failed");
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::error!(error = %e, "server loop panicked");
-                    }
-                }
-                result.map(|_| ()).map_err(anyhow::Error::from)
-            }
-            _ = shutdown.notified() => {
-                tokio::task::yield_now().await;
-                Err(anyhow!("exiting: initialization failed (see logs)"))
-            }
-        }
-    }
-
-    /// Returns the shared graph store, or an error when the project path was not
-    /// resolved or the store has not finished opening yet.
-    async fn store(&self) -> Result<&Arc<GraphStore>, McpError> {
-        if self.project_root.get().is_none() {
-            return Err(tool_err_mcp(
-                "store unavailable: project path not yet resolved",
-            ));
-        }
-        self.store.get().ok_or_else(|| {
-            tool_err_mcp("graph store not yet available; initialization still in progress")
-        })
+        tool_router
     }
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph when files changed and pending semantic embeddings whenever enabled. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Requires this server to own database maintenance; followers return a tool error. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
+        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph when files changed and pending semantic embeddings whenever enabled. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
         Parameters(p): Parameters<IndexParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.store().await?;
-        if self._leader.get().is_none() {
-            return tool_err(
-                "graph index unavailable: another process owns database maintenance; restart this process after the leader exits",
-            );
-        }
-        let root = self
-            .project_root
-            .get()
-            .ok_or_else(|| tool_err_mcp("project root not resolved"))?;
-        let _maintenance = self.maintenance.lock().await;
+        let store = self.project.store();
+        let root = self.project.root();
+        let _maintenance = self.project.maintenance().lock().await;
 
         let result = async {
             let target = match p.path {
@@ -141,14 +65,14 @@ impl GraphServer {
                     Path::new(&path),
                     root,
                 )?),
-                None => root.clone(),
+                None => root.to_path_buf(),
             };
             let changed = indexer::scan_project(&target, root, store).await?;
             if changed {
                 indexer::resolve_call_graph(store).await?;
             }
-            if !self.config.no_semantic_search {
-                indexer::refresh_embeddings(store, &self.embedding).await?;
+            if let Some(embedding) = self.project.embedding() {
+                indexer::refresh_embeddings(store, embedding).await?;
             }
             Ok::<_, anyhow::Error>(())
         }
@@ -174,7 +98,7 @@ impl GraphServer {
         &self,
         Parameters(_): Parameters<EmptyParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.store().await?;
+        let store = self.project.store();
         let stats = store
             .stats()
             .await
@@ -199,7 +123,7 @@ impl GraphServer {
             .map_err(|error| tool_err_mcp(error.to_string()))?;
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
 
-        let store = self.store().await?;
+        let store = self.project.store();
         let nodes = store
             .find_nodes(&p.name, language, kind, limit)
             .await
@@ -227,9 +151,12 @@ impl GraphServer {
             return tool_err("kind 'file' is not searchable");
         }
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
-        let store = self.store().await?;
-        let query_embedding = self
-            .embedding
+        let store = self.project.store();
+        let embedding = self
+            .project
+            .embedding()
+            .ok_or_else(|| tool_err_mcp("semantic search is disabled"))?;
+        let query_embedding = embedding
             .embed_owned(p.query)
             .await
             .map_err(|error| tool_err_mcp(error.to_string()))?;
@@ -248,11 +175,8 @@ impl GraphServer {
         &self,
         Parameters(p): Parameters<FileSymbolsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.store().await?;
-        let root = self
-            .project_root
-            .get()
-            .ok_or_else(|| tool_err_mcp("project root not resolved"))?;
+        let store = self.project.store();
+        let root = self.project.root();
         let file = match indexer::resolve_project_relative_path(Path::new(&p.file), root) {
             Ok(path) => path.to_string_lossy().replace('\\', "/"),
             Err(error) => return tool_err(error),
@@ -272,7 +196,7 @@ impl GraphServer {
         &self,
         Parameters(p): Parameters<FqnParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.store().await?;
+        let store = self.project.store();
         let callers = store
             .callers(&p.fqn)
             .await
@@ -288,7 +212,7 @@ impl GraphServer {
         &self,
         Parameters(p): Parameters<FqnParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.store().await?;
+        let store = self.project.store();
         let callees = store
             .callees(&p.fqn)
             .await
@@ -306,7 +230,7 @@ impl GraphServer {
     ) -> Result<CallToolResult, McpError> {
         let kind: Option<EdgeKind> = parse_optional::<EdgeKind>(p.kind.as_deref())
             .map_err(|error| tool_err_mcp(error.to_string()))?;
-        let store = self.store().await?;
+        let store = self.project.store();
         let neighbors = store
             .neighbors(&p.fqn, kind)
             .await
@@ -329,7 +253,7 @@ impl GraphServer {
         };
         let depth = p.depth.unwrap_or(2).clamp(1, 5) as u32;
 
-        let store = self.store().await?;
+        let store = self.project.store();
         let result = store
             .traverse(&p.fqn, direction, depth)
             .await
@@ -347,7 +271,7 @@ impl GraphServer {
         Parameters(p): Parameters<HubsParams>,
     ) -> Result<CallToolResult, McpError> {
         let top_n = p.top_n.unwrap_or(10).clamp(1, 50);
-        let store = self.store().await?;
+        let store = self.project.store();
         let hubs = store
             .hubs(top_n)
             .await
@@ -359,160 +283,17 @@ impl GraphServer {
 #[tool_handler]
 impl ServerHandler for GraphServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "graphlite-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(INSTRUCTIONS.to_string())
+        server_info()
     }
+}
 
-    #[allow(deprecated)]
-    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        // Guarding against double-initialization; project_root is set as soon as the
-        // path resolves, so it remains the correct sentinel even when DB open fails
-        if self.project_root.get().is_some() {
-            return;
-        }
-
-        let peer = context.peer.peer_info();
-        let supports_roots = peer.is_some_and(|info| info.capabilities.roots.is_some());
-        const LIST_ROOTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-        let root_uris = if supports_roots {
-            match tokio::time::timeout(LIST_ROOTS_TIMEOUT, context.peer.list_roots()).await {
-                Ok(Ok(result)) => result.roots.into_iter().map(|r| r.uri).collect::<Vec<_>>(),
-                Ok(Err(e)) => {
-                    tracing::warn!("list_roots failed: {e}");
-                    vec![]
-                }
-                Err(_) => {
-                    tracing::warn!("list_roots timed out; falling back to CWD");
-                    vec![]
-                }
-            }
-        } else {
-            vec![]
-        };
-
-        let project_path = match self.config.resolve_project_path(&root_uris) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!("fatal: {e}");
-                let _ = context
-                    .peer
-                    .notify_logging_message(LoggingMessageNotificationParam::new(
-                        LoggingLevel::Error,
-                        serde_json::json!(e.to_string()),
-                    ))
-                    .await;
-                self.shutdown.notify_one();
-                return;
-            }
-        };
-
-        let root = PathBuf::from(&project_path);
-        let db_path = self.config.db_path_for(&project_path);
-        tracing::info!(root = %root.display(), db = ?db_path, "resolved paths");
-
-        let _ = self.project_root.set(root.clone());
-
-        // Opening the database (creates it if absent)
-        let model = self.config.embedding_model;
-        let fastembed_model = model.into();
-        let dimensions = fastembed::TextEmbedding::get_model_info(&fastembed_model)
-            .expect("configured embedding model must be supported")
-            .dim;
-        let store = match GraphStore::open(&db_path, &model.to_string(), dimensions).await {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                tracing::error!("failed to open graph store: {e}");
-                self.shutdown.notify_one();
-                return;
-            }
-        };
-        let leader = match LeaderGuard::try_acquire(&db_path) {
-            Ok(leader) => leader,
-            Err(error) => {
-                tracing::error!(
-                    db = %db_path.display(),
-                    error = %error,
-                    "failed to acquire database maintenance lock"
-                );
-                self.shutdown.notify_one();
-                return;
-            }
-        };
-        let Some(leader) = leader else {
-            let _ = self.store.set(Arc::clone(&store));
-            tracing::info!(
-                db = %db_path.display(),
-                "database maintenance owned by another process; running as follower with read-only maintenance"
-            );
-            return;
-        };
-        let leader = Arc::new(leader);
-        let _ = self._leader.set(Arc::clone(&leader));
-        let _ = self.store.set(Arc::clone(&store));
-        tracing::info!(db = %db_path.display(), "database maintenance leader acquired");
-
-        // Starting background maintenance when needed
-        let scan_on_start = self.config.scan_on_start;
-        let refresh_embeddings = !self.config.no_semantic_search;
-        if scan_on_start || refresh_embeddings {
-            let root_clone = root.clone();
-            let store_clone = Arc::clone(&store);
-            let embedding = self.embedding.clone();
-            let maintenance = Arc::clone(&self.maintenance);
-            let _leader = Arc::clone(&leader);
-            tokio::spawn(async move {
-                let _maintenance = maintenance.lock().await;
-                let changed = if scan_on_start {
-                    match indexer::scan_project(&root_clone, &root_clone, &store_clone).await {
-                        Ok(changed) => changed,
-                        Err(error) => {
-                            tracing::error!("background scan failed: {error}");
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-                if changed && let Err(error) = indexer::resolve_call_graph(&store_clone).await {
-                    tracing::error!("call-graph resolution failed: {error}");
-                }
-                if refresh_embeddings
-                    && let Err(error) = indexer::refresh_embeddings(&store_clone, &embedding).await
-                {
-                    tracing::error!("semantic embedding refresh failed: {error}");
-                }
-                drop(_leader);
-            });
-        }
-
-        // Starting the file watcher if configured
-        if self.config.watch {
-            let embedding = (!self.config.no_semantic_search).then(|| self.embedding.clone());
-            match FileWatcher::spawn(
-                root,
-                Arc::clone(&store),
-                Arc::clone(&leader),
-                Arc::clone(&self.maintenance),
-                embedding,
-            ) {
-                Ok(w) => {
-                    if self._watcher.set(w).is_err() {
-                        tracing::warn!("watcher already set");
-                    } else {
-                        tracing::info!("file watcher started");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("file watcher failed to start: {e}");
-                }
-            }
-        }
-    }
+pub(crate) fn server_info() -> ServerInfo {
+    ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        .with_server_info(Implementation::new(
+            "graphlite-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(INSTRUCTIONS.to_string())
 }
 
 /// Encodes uniform structured output as TOON text.
@@ -532,21 +313,12 @@ fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
 
 #[cfg(test)]
 mod server_tests {
-    use clap::Parser;
-
     use super::*;
 
     #[test]
     fn no_semantic_search_removes_mcp_tool() {
-        let enabled = crate::cli::Cli::try_parse_from(["graphlite-mcp", "serve"]).unwrap();
-        let enabled = GraphServer::new(enabled.config);
-        assert!(enabled.tool_router.has_route("graph_semantic_search"));
-
-        let disabled =
-            crate::cli::Cli::try_parse_from(["graphlite-mcp", "serve", "--no-semantic-search"])
-                .unwrap();
-        let disabled = GraphServer::new(disabled.config);
-        assert!(!disabled.tool_router.has_route("graph_semantic_search"));
+        assert!(GraphServer::routes(false).has_route("graph_semantic_search"));
+        assert!(!GraphServer::routes(true).has_route("graph_semantic_search"));
     }
 }
 

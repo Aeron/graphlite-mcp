@@ -29,13 +29,14 @@ For the code graph schema and FQN format, see [docs/graph.md](docs/graph.md).
 - **Three languages**: Rust, Go, Python (via tree-sitter)
 - **Semantic code search**: symbol language, kind, FQN, and up to 2,000 characters of exact AST node source are embedded locally
 - **Incremental indexing**: re-indexes only files whose mtime changed
-- **File watching**: the maintenance leader automatically re-indexes changed files (opt-out with `--no-watch`)
-- **Scan on start**: the maintenance leader indexes the project on server startup (opt-out with `--no-scan-on-start`)
+- **File watching**: the shared worker automatically re-indexes changed files (opt-out with `--no-watch`)
+- **Scan on start**: the shared worker indexes the project on first use (opt-out with `--no-scan-on-start`)
 - **On-demand indexing**: `graph_index` or `tool index` triggers a scan at any time when maintenance ownership is available
-- **Automatic embedding refresh**: the leader recovers pending work on startup and after every explicit index, even when source files are unchanged
+- **Automatic embedding refresh**: the shared worker recovers pending work on startup and after every explicit index, even when source files are unchanged
 - **Direct CLI access**: runs every graph tool without an MCP client
 - **Call-graph resolution**: scans persist call sites; changed scans and watcher batches infer `calls` edges without reparsing source during resolution
-- **Maintenance leadership**: one process per database owns scans, indexing, embedding refresh, and watcher writes; followers continue serving read and query tools
+- **Shared worker election**: ordinary `serve` processes elect one worker per database directory; the rest become lightweight proxies and promote automatically if the worker exits
+- **Resource sharing**: active projects keep one database handle and one watcher each; embedding models load lazily once per selected model across all projects in the worker
 - **Graph traversal**: BFS, callers, callees, neighbors, hub detection
 - **Compact graph output**: structured tool results use TOON objects and tables
 - **FQN-based addressing**: every symbol has a stable `file::container::name` key
@@ -70,10 +71,13 @@ The server exposes 10 `graph_*` tools: indexing, symbol lookup, semantic
 search, file outline, callers/callees, neighbors, traversal, and hub
 detection. See [docs/tools.md](docs/tools.md) for the full reference.
 
-Each project database elects one maintenance leader. Followers skip startup
-scans and watcher setup, keep read and query tools available, and return a
-normal tool error from `graph_index`. Followers do not promote themselves;
-restart a follower or start a new process after the leader exits.
+All `serve` processes are peers. The first process for a database directory
+elects itself as the shared worker; later processes keep their MCP sessions
+local and proxy graph operations to it. One worker can host many projects,
+with one database and watcher per active project and one lazy embedding model
+instance per selected model. If the worker exits, a proxy promotes itself and
+the others reconnect automatically. A request active during failover can fail
+once and should be retried.
 
 ## Direct CLI
 

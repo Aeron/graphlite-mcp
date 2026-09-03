@@ -100,14 +100,15 @@ pub(crate) async fn run(config: &Config, args: ToolArgs) -> Result<()> {
 }
 
 async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Result<()> {
-    let (root, store) = open_store(config, true)
-        .await?
-        .expect("create mode must open a store");
     let project_path = config.resolve_project_path(&[])?;
+    config.prepare_db_dir()?;
     let db_path = config.db_path_for(&project_path);
     let _leader = LeaderGuard::try_acquire(&db_path)?.ok_or_else(|| {
         anyhow::anyhow!("cannot index: another process owns database maintenance")
     })?;
+    let (root, store) = open_store(config, true)
+        .await?
+        .expect("create mode must open a store");
     let target = match args.path {
         Some(path) => root.join(indexer::resolve_project_relative_path(
             path.as_ref(),

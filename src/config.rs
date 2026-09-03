@@ -2,6 +2,7 @@ use std::{fs::OpenOptions, path::PathBuf, sync::Mutex};
 
 use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use strum::Display;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -122,7 +123,7 @@ pub enum LogLevel {
 }
 
 /// Selects a supported local embedding model.
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize, ValueEnum)]
 pub enum EmbeddingModel {
     /// jinaai/jina-embeddings-v2-base-code (768 dims; default)
     #[value(name = "jina-embeddings-v2-base-code")]
@@ -177,12 +178,13 @@ impl From<EmbeddingModel> for fastembed::EmbeddingModel {
 impl Config {
     /// Returns the resolved embedding model cache directory.
     pub fn embedding_cache_dir(&self) -> PathBuf {
-        match &self.embedding_cache_dir {
+        let path = match &self.embedding_cache_dir {
             Some(path) => path.clone(),
             None => dirs::cache_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("graphlite-mcp"),
-        }
+        };
+        absolute_path(path)
     }
 
     /// Returns the raw CLI/env project path, if provided explicitly.
@@ -190,15 +192,28 @@ impl Config {
         self.project_path.as_deref()
     }
 
-    /// Returns the DB file path for the given project path.
-    pub fn db_path_for(&self, project_path: &str) -> PathBuf {
-        let db_dir = self.db_dir.clone().unwrap_or_else(|| {
+    /// Returns the absolute shared database directory.
+    pub fn db_dir(&self) -> PathBuf {
+        let path = self.db_dir.clone().unwrap_or_else(|| {
             dirs::data_local_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("graphlite-mcp")
         });
+        let path = absolute_path(path);
+        std::fs::canonicalize(&path).unwrap_or(path)
+    }
+
+    /// Creates and returns the canonical shared database directory.
+    pub fn prepare_db_dir(&self) -> Result<PathBuf> {
+        let path = self.db_dir();
+        std::fs::create_dir_all(&path)?;
+        Ok(std::fs::canonicalize(path)?)
+    }
+
+    /// Returns the DB file path for the given project path.
+    pub fn db_path_for(&self, project_path: &str) -> PathBuf {
         let hash = Sha256::digest(project_path.as_bytes());
-        db_dir.join(format!("{hash:x}.db"))
+        self.db_dir().join(format!("{hash:x}.db"))
     }
 
     /// Resolves the effective project path from the explicit override or MCP roots.
@@ -227,6 +242,9 @@ impl Config {
                     )
                 })?
         };
+
+        let path = std::path::absolute(path)?;
+        let path = path.to_string_lossy().into_owned();
 
         if !self.allow_root && path == "/" {
             return Err(anyhow!(
@@ -279,6 +297,10 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn absolute_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn is_home_path(path: &str) -> bool {

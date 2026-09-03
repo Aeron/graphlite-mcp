@@ -10,9 +10,10 @@ mod input;
 mod mcp;
 mod output;
 mod parser;
+mod worker;
 
 use cli::{Cli, Command};
-use mcp::GraphServer;
+use mcp::ProxyServer;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -30,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
                 watch = config.watch,
                 "starting graphlite-mcp"
             );
-            GraphServer::new(config).run().await
+            ProxyServer::new(config).run().await
         }
         Command::Tool(args) => cli::run(&config, *args).await,
     }

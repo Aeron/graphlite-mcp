@@ -1,4 +1,5 @@
 mod params;
+mod proxy;
 pub(crate) mod server;
 
-pub use server::GraphServer;
+pub use proxy::ProxyServer;

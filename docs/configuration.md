@@ -33,18 +33,32 @@ then the current working directory.
 After changing ignore rules, run `graph_index` without a path to reconcile
 indexed files with the current rules.
 
-## Database maintenance leadership
+## Shared worker election
 
-One process holds the maintenance lock for each project database. The leader
-runs startup scans, embedding refreshes, `graph_index`, and the file watcher.
-Follower servers skip startup maintenance and watcher setup while continuing
-to serve read and query tools. `graph_index` returns a normal tool error on a
-follower.
+Every `serve` process starts as a peer. The first process for a database
+directory takes the worker lock and hosts graph operations for all connected
+MCP sessions. Later processes keep their editor-facing MCP session local and
+proxy graph operations over a private Unix socket. There is no separate daemon
+command or detached process.
 
-Followers do not retry the election or promote themselves when the leader
-exits. Restart a follower or start a new process to acquire maintenance.
-Direct `tool index` opens the store, then acquires the same lock before writes;
-contention exits with an error. Other direct commands do not acquire the lock.
+The worker opens one database and starts one watcher per active project.
+Embedding models load lazily and are shared by model across projects. Projects
+using different models remain in the same worker; each model loads only if a
+session uses semantic search. The existing database metadata check still
+rejects a different model for the same project database. Sessions sharing one
+project must use the same scan, watch, semantic-search, cache, and batch
+settings; conflicting settings fail during initialization instead of loading
+duplicate resources.
+
+When the worker exits, its OS lock is released automatically. Connected
+proxies re-elect immediately; one promotes and the others reconnect. Client
+MCP sessions remain open. A request active during failover can return a
+transport error once and should be retried.
+
+A per-project maintenance lock remains separate from worker election. It
+prevents direct `tool index` from writing while the shared worker owns that
+project. Direct `tool index` acquires this lock before opening the store;
+contention exits with an error. Other direct commands do not acquire it.
 
 ## Embedding models
 

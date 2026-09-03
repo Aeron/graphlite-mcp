@@ -30,11 +30,9 @@ Pending semantic embeddings refresh whenever semantic search is enabled, even
 when the scan is unchanged. Use after the final write when multiple writes may
 share a Unix-second mtime. Returns updated counts as a compact TOON object.
 
-Only the maintenance leader can run this tool. Follower servers return a
-normal tool error and continue serving read and query tools. Followers do not
-promote automatically; restart the follower or start a new process after the
-leader exits. Direct `tool index` exits with an error when the same maintenance
-lock is held by another process.
+Every MCP session can run this tool; proxy sessions forward it to the shared
+worker that owns project maintenance. Direct `tool index` exits with an error
+when the same per-project maintenance lock is held by the worker.
 
 | Parameter | Required | Description |
 |---|---|---|

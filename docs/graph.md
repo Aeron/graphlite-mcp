@@ -46,7 +46,7 @@ nearest neighbor retrieval. Searches filtered by language or kind use an
 exact cosine scan. Both paths return cosine similarity scores, where higher
 values indicate better matches.
 
-The maintenance leader refreshes pending embeddings on startup and after
+The shared worker refreshes pending embeddings on startup and after
 `graph_index` or direct `tool index`, even when a scan finds no source changes.
 Watcher batches refresh embeddings after graph changes. Set
 `--no-semantic-search` to disable this work. An existing database re-indexes
@@ -74,7 +74,7 @@ Incremental scans compare mtimes at Unix-second granularity. Two writes to
 the same file within one second may need explicit `graph_index` after the
 final write.
 
-One process owns database maintenance. Follower servers continue serving read
-and query tools, but skip startup maintenance and watcher setup. They do not
-promote automatically after the leader exits; restart the follower or start a
-new process. See [configuration.md](configuration.md#database-maintenance-leadership).
+One elected worker owns project maintenance and shares each project database,
+watcher, and lazy embedding model with lightweight MCP proxies. Proxies elect
+a replacement automatically when the worker exits. See
+[configuration.md](configuration.md#shared-worker-election).

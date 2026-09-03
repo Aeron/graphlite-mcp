@@ -60,8 +60,8 @@ No language/kind filter: ANN retrieval via vector index. Language or kind filter
 
 ## Index freshness
 
-Graph updates on file change (watcher) and server start (startup scan). Call resolution runs only after graph changes. Pending embeddings refresh on leader startup and every explicit `graph_index`, even when files are unchanged. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after final write.
+Graph updates on file change (watcher) and first project use (startup scan). Call resolution runs only after graph changes. Pending embeddings refresh when the shared worker opens a project and after every explicit `graph_index`, even when files are unchanged. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after final write.
 
-## Maintenance leadership
+## Shared worker
 
-One server owns maintenance for each database. Followers skip startup maintenance and watcher setup while read and query tools remain available. `graph_index` returns a normal tool error on followers. Followers do not promote automatically; restart the follower or start a new process after the leader exits.
+Ordinary server processes elect one shared worker per database directory. Other processes proxy graph operations while keeping their client MCP sessions local. The worker holds one database and watcher per active project and loads each selected embedding model lazily once across projects. If it exits, one proxy promotes automatically and the others reconnect. Retry a request that overlaps failover.
