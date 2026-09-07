@@ -29,6 +29,7 @@ use crate::{
 const WORKER_PROTOCOL: u32 = 1;
 const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 
 /// Describes one project session without serializing unrelated process config.
@@ -64,6 +65,12 @@ impl ProjectSpec {
 struct Handshake {
     protocol: u32,
     project: ProjectSpec,
+}
+
+#[derive(Debug, Deserialize)]
+struct HandshakeEnvelope {
+    protocol: u32,
+    project: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -297,6 +304,11 @@ impl WorkerGuard {
 
 type ClientService = RunningService<RoleClient, ()>;
 
+enum ConnectAttempt {
+    Connected(ClientService),
+    Rejected(String),
+}
+
 /// Maintains one reconnecting MCP client to the elected worker.
 pub(crate) struct Remote {
     paths: WorkerPaths,
@@ -377,36 +389,21 @@ impl Remote {
         let mut last_error: String;
 
         loop {
-            match UnixStream::connect(&self.paths.socket).await {
-                Ok(mut stream) => {
-                    match write_frame(
-                        &mut stream,
-                        &Handshake {
-                            protocol: WORKER_PROTOCOL,
-                            project: self.project.clone(),
-                        },
-                    )
-                    .await
-                    {
-                        Ok(()) => match read_frame::<HandshakeResponse>(&mut stream).await {
-                            Ok(response) => {
-                                if let Some(error) = response.error {
-                                    bail!("shared worker rejected project: {error}");
-                                }
-                                match ().serve(stream).await {
-                                    Ok(service) => {
-                                        tracing::info!(project = %self.project.project_path, "connected to shared worker");
-                                        return Ok(service);
-                                    }
-                                    Err(error) => last_error = error.to_string(),
-                                }
-                            }
-                            Err(error) => last_error = error.to_string(),
-                        },
-                        Err(error) => last_error = error.to_string(),
-                    }
+            match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, self.connect_once()).await {
+                Ok(Ok(ConnectAttempt::Connected(service))) => {
+                    tracing::info!(
+                        project = %self.project.project_path,
+                        "connected to shared worker"
+                    );
+                    return Ok(service);
                 }
-                Err(error) => last_error = error.to_string(),
+                Ok(Ok(ConnectAttempt::Rejected(error))) => {
+                    bail!("shared worker rejected project: {error}");
+                }
+                Ok(Err(error)) => last_error = error.to_string(),
+                Err(_) => {
+                    last_error = format!("connection attempt exceeded {CONNECT_ATTEMPT_TIMEOUT:?}");
+                }
             }
 
             if let Some(guard) = WorkerGuard::try_acquire(&self.paths.lock)? {
@@ -422,6 +419,23 @@ impl Remote {
             }
             tokio::time::sleep(RECONNECT_DELAY).await;
         }
+    }
+
+    async fn connect_once(&self) -> Result<ConnectAttempt> {
+        let mut stream = UnixStream::connect(&self.paths.socket).await?;
+        write_frame(
+            &mut stream,
+            &Handshake {
+                protocol: WORKER_PROTOCOL,
+                project: self.project.clone(),
+            },
+        )
+        .await?;
+        let response: HandshakeResponse = read_frame(&mut stream).await?;
+        if let Some(error) = response.error {
+            return Ok(ConnectAttempt::Rejected(error));
+        }
+        Ok(ConnectAttempt::Connected(().serve(stream).await?))
     }
 }
 
@@ -465,7 +479,7 @@ async fn start_worker(paths: &WorkerPaths, guard: WorkerGuard) -> Result<()> {
 }
 
 async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Result<()> {
-    let handshake: Handshake = read_frame(&mut stream).await?;
+    let handshake: HandshakeEnvelope = read_frame(&mut stream).await?;
     if handshake.protocol != WORKER_PROTOCOL {
         write_frame(
             &mut stream,
@@ -480,7 +494,9 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
         return Ok(());
     }
 
-    let project = match registry.project(&handshake.project).await {
+    let project_spec: ProjectSpec = serde_json::from_value(handshake.project)?;
+    let no_semantic_search = project_spec.no_semantic_search;
+    let project = match registry.project(&project_spec).await {
         Ok(project) => project,
         Err(error) => {
             write_frame(
@@ -495,7 +511,7 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
     };
     write_frame(&mut stream, &HandshakeResponse { error: None }).await?;
 
-    let service = GraphServer::new(project, handshake.project.no_semantic_search)
+    let service = GraphServer::new(project, no_semantic_search)
         .serve(stream)
         .await?;
     let result = service.waiting().await;
@@ -541,6 +557,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previous_protocol_without_batch_field_gets_mismatch_response() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let mut request = serde_json::to_value(Handshake {
+            protocol: WORKER_PROTOCOL - 1,
+            project: spec(project.path(), db_dir.path()),
+        })
+        .unwrap();
+        request["project"]
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding_max_batch_size");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let registry = Arc::new(Registry::default());
+        let serving = tokio::spawn(serve_connection(server, registry));
+
+        write_frame(&mut client, &request).await.unwrap();
+        let response: HandshakeResponse = read_frame(&mut client).await.unwrap();
+        let expected = format!(
+            "protocol mismatch: worker {WORKER_PROTOCOL}, client {}",
+            WORKER_PROTOCOL - 1
+        );
+
+        assert_eq!(response.error.as_deref(), Some(expected.as_str()));
+        serving.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn registry_reuses_project_handle() {
         let project = tempdir().unwrap();
         let db_dir = tempdir().unwrap();
@@ -549,6 +593,33 @@ mod tests {
         let first = registry.project(&spec).await.unwrap();
         let second = registry.project(&spec).await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn election_replaces_unresponsive_socket_when_lock_is_available() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let paths = WorkerPaths::new(db_dir.path().to_path_buf());
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let stalled = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let remote = tokio::time::timeout(
+            Duration::from_secs(5),
+            Remote::connect(
+                db_dir.path().to_path_buf(),
+                spec(project.path(), db_dir.path()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(remote.peer().await.is_ok());
+        stalled.abort();
+        std::fs::remove_file(paths.socket).unwrap();
     }
 
     #[test]

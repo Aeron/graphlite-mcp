@@ -64,7 +64,7 @@ impl EmbeddingService {
             .map(Arc::clone)
     }
 
-    /// Embeds owned strings in one ONNX inference pass.
+    /// Embeds owned strings through one batched FastEmbed call.
     pub async fn embed_batch_owned(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let expected = texts.len();
         let batch_size = self.batch_size;
