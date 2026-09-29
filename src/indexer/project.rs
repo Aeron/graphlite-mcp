@@ -148,7 +148,7 @@ pub async fn index_one(
     Ok((node_count, edge_count))
 }
 
-/// Returns the file's mtime as Unix seconds.
+/// Returns the file's mtime as Unix nanoseconds.
 pub fn file_mtime(path: &Path) -> Result<i64> {
     metadata_mtime(std::fs::metadata(path)?)
 }
@@ -162,7 +162,8 @@ fn metadata_mtime(meta: Metadata) -> Result<i64> {
         .modified()?
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64;
+        .as_nanos()
+        .try_into()?;
     Ok(mtime)
 }
 
@@ -249,12 +250,9 @@ pub async fn resolve_call_graph(store: &Arc<GraphStore>) -> Result<()> {
 ///
 /// Resolution strategy:
 /// 1. Extract the short name (last segment after "::" or ".").
-/// 2. If exactly one project symbol has that name: return it (Inferred).
-/// 3. If multiple: try container-hint narrowing for scoped calls (e.g.
-///    "Type::method" -> filter candidates containing "::Type::method").
-/// 4. Fall back to same-file preference: prefer a candidate in the caller's
-///    file if it is the only one.
-/// 5. Else: ambiguous, return None (not stored).
+/// 2. For explicitly scoped Rust calls, match inline or file-backed module paths.
+/// 3. Otherwise, use a unique same-name symbol when available.
+/// 4. Fall back to a unique same-file candidate; reject ambiguous names.
 fn resolve_raw_callee(
     raw: &str,
     caller_fqn: &str,
@@ -270,24 +268,28 @@ fn resolve_raw_callee(
         return None;
     }
 
-    if candidates.len() == 1 {
-        return Some(candidates[0].clone());
+    // Matching explicit Rust scopes before name uniqueness to avoid linking
+    // external calls such as std::fs::read to a local function named read
+    if let Some(path) = raw.strip_prefix("crate::") {
+        let mut matches = candidates
+            .iter()
+            .filter(|fqn| rust_module_path(fqn).is_some_and(|candidate| candidate == path));
+        let hit = matches.next()?;
+        return matches.next().is_none().then(|| hit.clone());
+    }
+    if raw.contains("::") && !raw.starts_with("self::") && !raw.starts_with("super::") {
+        let suffix = format!("::{raw}");
+        let mut matches = candidates.iter().filter(|fqn| {
+            fqn.ends_with(&suffix)
+                || rust_module_path(fqn)
+                    .is_some_and(|candidate| candidate == raw || candidate.ends_with(&suffix))
+        });
+        let hit = matches.next()?;
+        return matches.next().is_none().then(|| hit.clone());
     }
 
-    // Container hint: "Type::method" -> filter candidates where FQN contains "::Type::method"
-    if raw.contains("::") {
-        let segs: Vec<&str> = raw.split("::").collect();
-        if segs.len() >= 2 {
-            let container = segs[segs.len() - 2];
-            let suffix = format!("::{container}::{short}");
-            let hit: Vec<_> = candidates
-                .iter()
-                .filter(|fqn| fqn.contains(&suffix))
-                .collect();
-            if hit.len() == 1 {
-                return Some(hit[0].clone());
-            }
-        }
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
     }
 
     // Same-file preference: pick the unique candidate that lives in the caller's file
@@ -307,6 +309,27 @@ fn resolve_raw_callee(
     }
 
     None
+}
+
+/// Builds a Rust module path from a file-backed or inline symbol FQN.
+fn rust_module_path(fqn: &str) -> Option<String> {
+    let (file, symbol) = fqn.split_once("::")?;
+    let file = file
+        .strip_prefix("src/")
+        .unwrap_or(file)
+        .strip_suffix(".rs")?;
+    let file = file.strip_suffix("/mod").unwrap_or(file);
+    let file = if file == "lib" || file == "main" {
+        ""
+    } else {
+        file
+    };
+    let module = file.replace('/', "::");
+    Some(if module.is_empty() {
+        symbol.to_owned()
+    } else {
+        format!("{module}::{symbol}")
+    })
 }
 
 /// Extracts the short name (last path segment) from a raw callee expression.
@@ -373,8 +396,10 @@ pub fn to_rel(absolute: &Path, root: &Path) -> Option<String> {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
+        fs::{File, FileTimes},
         path::{Path, PathBuf},
         sync::Arc,
+        time::{Duration, SystemTime},
     };
 
     use super::{
@@ -440,6 +465,71 @@ mod tests {
         assert_eq!(
             resolve_raw_callee("Display::fmt", "src/lib.rs::bar", &name_idx),
             Some("src/lib.rs::Foo::Display::fmt".to_owned())
+        );
+    }
+
+    #[test]
+    fn sibling_module_call_resolves_across_files() {
+        let name_idx = HashMap::from([(
+            "run".to_owned(),
+            vec![
+                "src/lib.rs::Foo::run".to_owned(),
+                "src/worker.rs::run".to_owned(),
+            ],
+        )]);
+        assert_eq!(
+            resolve_raw_callee("worker::run", "src/lib.rs::caller", &name_idx),
+            Some("src/worker.rs::run".to_owned())
+        );
+    }
+
+    #[test]
+    fn crate_scoped_call_requires_matching_module_and_type() {
+        let mut name_idx =
+            HashMap::from([("run".to_owned(), vec!["src/lib.rs::Bar::run".to_owned()])]);
+        assert_eq!(
+            resolve_raw_callee("crate::foo::Foo::run", "src/lib.rs::caller", &name_idx),
+            None
+        );
+        name_idx
+            .get_mut("run")
+            .unwrap()
+            .push("src/foo.rs::Foo::run".to_owned());
+        assert_eq!(
+            resolve_raw_callee("crate::foo::Foo::run", "src/lib.rs::caller", &name_idx),
+            Some("src/foo.rs::Foo::run".to_owned())
+        );
+        assert_eq!(
+            resolve_raw_callee("foo::Foo::run", "src/lib.rs::caller", &name_idx),
+            Some("src/foo.rs::Foo::run".to_owned())
+        );
+    }
+
+    #[test]
+    fn qualified_external_calls_do_not_resolve_to_unrelated_project_symbols() {
+        let mut name_idx = HashMap::from([
+            ("read".to_owned(), vec!["src/lib.rs::read".to_owned()]),
+            ("run".to_owned(), vec!["src/lib.rs::Foo::run".to_owned()]),
+        ]);
+        assert_eq!(
+            resolve_raw_callee("std::fs::read", "src/lib.rs::caller", &name_idx),
+            None
+        );
+        name_idx
+            .get_mut("read")
+            .unwrap()
+            .push("src/fs.rs::read".to_owned());
+        assert_eq!(
+            resolve_raw_callee("std::fs::read", "src/lib.rs::caller", &name_idx),
+            None
+        );
+        assert_eq!(
+            resolve_raw_callee("Foo::run", "src/lib.rs::caller", &name_idx),
+            Some("src/lib.rs::Foo::run".to_owned())
+        );
+        assert_eq!(
+            resolve_raw_callee("crate::read", "src/lib.rs::caller", &name_idx),
+            Some("src/lib.rs::read".to_owned())
         );
     }
 
@@ -523,6 +613,46 @@ mod tests {
             mtimes.get("src/main.rs"),
             Some(&file_mtime(&main_path).unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn scan_project_reindexes_same_second_edits() {
+        let project = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let source = project.path().join("lib.rs");
+        let set_mtime = |nanos| {
+            File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(
+                    FileTimes::new()
+                        .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, nanos)),
+                )
+                .unwrap();
+        };
+        std::fs::write(&source, "fn before() {}\n").unwrap();
+        set_mtime(100);
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
+        assert!(
+            scan_project(project.path(), project.path(), &store)
+                .await
+                .unwrap()
+        );
+        std::fs::write(&source, "fn after() {}\n").unwrap();
+        set_mtime(200);
+        assert!(
+            scan_project(project.path(), project.path(), &store)
+                .await
+                .unwrap()
+        );
+        let symbols = store.file_symbols("lib.rs").await.unwrap();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].fqn, "lib.rs::after");
     }
 
     #[tokio::test]

@@ -188,9 +188,9 @@ impl GraphServer {
         tool_ok(nodes_json(&nodes))
     }
 
-    /// Returns nodes that have an edge pointing to the given FQN.
+    /// Returns nodes that have an edge pointing to the given target.
     #[tool(
-        description = "Finds nodes with edges pointing to an exact FQN: callers ('calls'), importers ('imports'), or parent containers ('contains'). Returns flat TOON rows with fqn, node kind, line, edge kind as via, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
+        description = "Finds nodes with edges pointing to an exact target: callers ('calls'), importers ('imports'), or parent containers ('contains'). Import targets are raw language-specific paths, not node FQNs; pass the raw path to find importers. Returns flat TOON rows with fqn, node kind, line, edge kind as via, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
     )]
     async fn graph_callers(
         &self,

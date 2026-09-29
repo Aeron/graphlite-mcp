@@ -233,10 +233,10 @@ impl GraphStore {
     /// the number of file rows removed.
     pub async fn delete_files_under_prefix(&self, rel_prefix: &str) -> Result<usize> {
         let conn = self.write_conn.lock().await;
-        let nested = format!("{rel_prefix}/%");
+        let nested = format!("{rel_prefix}/");
         let mut rows = conn
             .query(
-                "select path from files where path = ? or path like ?",
+                "select path from files where path = ? or instr(path, ?) = 1",
                 libsql::params_from_iter([
                     Value::Text(rel_prefix.to_owned()),
                     Value::Text(nested.clone()),
@@ -248,7 +248,7 @@ impl GraphStore {
             removed += 1;
         }
         conn.execute(
-            "delete from nodes where file = ? or file like ?",
+            "delete from nodes where file = ? or instr(file, ?) = 1",
             libsql::params_from_iter([
                 Value::Text(rel_prefix.to_owned()),
                 Value::Text(nested.clone()),
@@ -256,7 +256,7 @@ impl GraphStore {
         )
         .await?;
         conn.execute(
-            "delete from files where path = ? or path like ?",
+            "delete from files where path = ? or instr(path, ?) = 1",
             libsql::params_from_iter([Value::Text(rel_prefix.to_owned()), Value::Text(nested)]),
         )
         .await?;
@@ -275,8 +275,8 @@ impl GraphStore {
         limit: i64,
     ) -> Result<Vec<Node>> {
         let conn = &self.read_conn;
-        let mut clauses: Vec<String> = vec!["name like ?".to_owned()];
-        let mut params: Vec<Value> = vec![Value::Text(format!("{prefix}%"))];
+        let mut clauses: Vec<String> = vec!["instr(name, ?) = 1".to_owned()];
+        let mut params: Vec<Value> = vec![Value::Text(prefix.to_owned())];
 
         // Hiding file nodes from general queries unless explicitly requested
         if kind.map(|k| k != NodeKind::File).unwrap_or(true) {
@@ -940,6 +940,99 @@ mod tests {
         let (store, _dir) = sample_store().await;
         let results = store.find_nodes("Fo", None, None, 10).await.unwrap();
         assert!(results.iter().any(|n| n.fqn == "src/lib.rs::Foo"));
+    }
+
+    #[tokio::test]
+    async fn find_nodes_prefix_is_case_sensitive_and_literal() {
+        let (store, _dir) = new_store().await;
+        for (path, name) in [
+            ("src/a.rs", "A_b%"),
+            ("src/b.rs", "a_b%"),
+            ("src/c.rs", "Axb%"),
+        ] {
+            store
+                .index_file(
+                    path,
+                    Language::Rust,
+                    1,
+                    ParseResult {
+                        nodes: vec![ParsedNode {
+                            kind: NodeKind::Fn,
+                            name: name.into(),
+                            fqn: format!("{path}::{name}"),
+                            line: 1,
+                            col: 0,
+                            content: String::new(),
+                        }],
+                        edges: vec![],
+                        call_sites: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let found = store.find_nodes("A_b%", None, None, 10).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].fqn, "src/a.rs::A_b%");
+        assert!(
+            store
+                .find_nodes("a_b", None, None, 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|node| node.fqn == "src/b.rs::a_b%")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_files_under_prefix_matches_literal_directory() {
+        let (store, _dir) = new_store().await;
+        for (path, name) in [
+            ("src/a_b%/one.rs", "one"),
+            ("src/a_b%/sub/two.rs", "two"),
+            ("src/axb%/keep.rs", "keep"),
+            ("src/a_bX/keep.rs", "also_keep"),
+            ("src/a_b%more/keep.rs", "third_keep"),
+        ] {
+            store
+                .index_file(
+                    path,
+                    Language::Rust,
+                    1,
+                    ParseResult {
+                        nodes: vec![ParsedNode {
+                            kind: NodeKind::Fn,
+                            name: name.into(),
+                            fqn: format!("{path}::{name}"),
+                            line: 1,
+                            col: 0,
+                            content: String::new(),
+                        }],
+                        edges: vec![],
+                        call_sites: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.delete_files_under_prefix("src/a_b%").await.unwrap(),
+            2
+        );
+        let files = store.indexed_file_mtimes().await.unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files.keys().all(|path| path.contains("keep.rs")));
+        assert!(
+            store
+                .file_symbols("src/a_b%/one.rs")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.file_symbols("src/axb%/keep.rs").await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

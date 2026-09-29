@@ -58,7 +58,7 @@ fn walk_block(
                 handle_mod(src, child, file, container_fqn, result);
             }
             "impl_item" => {
-                handle_impl(src, child, file, result);
+                handle_impl(src, child, container_fqn, result);
             }
             "use_declaration" => {
                 handle_use(src, child, file, result);
@@ -100,7 +100,7 @@ fn handle_named_item(
 fn handle_mod(
     src: &[u8],
     node: Node<'_>,
-    file: &str, // passing through to walk_block and handle_impl
+    file: &str,
     container_fqn: &str,
     result: &mut ParseResult,
 ) {
@@ -130,15 +130,13 @@ fn handle_mod(
     }
 }
 
-fn handle_impl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
-    let type_name = strip_generics(&field_text(node, "type", src));
-    if type_name.is_empty() {
+fn handle_impl(src: &[u8], node: Node<'_>, container_fqn: &str, result: &mut ParseResult) {
+    let Some(type_fqn) = impl_type_fqn(src, node, container_fqn) else {
         return;
-    }
-    let type_fqn = make_fqn(file, &type_name);
+    };
     // Trait impls qualify method FQNs by trait so methods sharing a name across
     // impls of one type (e.g. Display::fmt vs Debug::fmt on Foo) stay distinct;
-    // inherent impls keep the plain file::Type::method form
+    // inherent impls keep the plain container::Type::method form
     let trait_name = strip_generics(&field_text(node, "trait", src));
     let method_prefix = if trait_name.is_empty() {
         type_fqn.clone()
@@ -175,6 +173,42 @@ fn handle_impl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult)
             });
         }
     }
+}
+
+fn impl_type_fqn(src: &[u8], node: Node<'_>, container_fqn: &str) -> Option<String> {
+    let type_name = strip_generics(&field_text(node, "type", src));
+    if type_name.is_empty() {
+        return None;
+    }
+    let parent = node.parent()?;
+    let mut cursor = parent.walk();
+    let mut imported_scope = None;
+    // Checking every sibling so forward local declarations outrank parent imports
+    for child in parent.named_children(&mut cursor) {
+        if matches!(child.kind(), "struct_item" | "enum_item" | "type_item")
+            && field_text(child, "name", src) == type_name
+        {
+            return Some(make_fqn(container_fqn, &type_name));
+        }
+        if child.kind() == "use_declaration"
+            && let Some(path) = child.child_by_field_name("argument")
+            && path.kind() == "scoped_identifier"
+            && field_text(path, "name", src) == type_name
+        {
+            let scope = field_text(path, "path", src);
+            if scope == "super" || scope == "crate" {
+                imported_scope = Some(scope);
+            }
+        }
+    }
+    let container = match imported_scope.as_deref() {
+        Some("super") => container_fqn
+            .rsplit_once("::")
+            .map_or(container_fqn, |(parent, _)| parent),
+        Some("crate") => container_fqn.split("::").next().unwrap_or(container_fqn),
+        _ => container_fqn,
+    };
+    Some(make_fqn(container, &type_name))
 }
 
 fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
@@ -215,7 +249,7 @@ fn extract_call_sites_from_tree(
     rel_path: &str,
 ) -> Vec<(String, String)> {
     let mut sites = Vec::new();
-    walk_for_calls(src, root, rel_path, rel_path, &mut sites);
+    walk_for_calls(src, root, rel_path, &mut sites);
     sites
 }
 
@@ -223,7 +257,6 @@ fn extract_call_sites_from_tree(
 fn walk_for_calls(
     src: &[u8],
     parent: Node<'_>,
-    file: &str,
     container_fqn: &str,
     sites: &mut Vec<(String, String)>,
 ) {
@@ -241,20 +274,19 @@ fn walk_for_calls(
                 }
             }
             "impl_item" => {
-                let type_name = strip_generics(&field_text(child, "type", src));
-                if type_name.is_empty() {
+                let Some(type_fqn) = impl_type_fqn(src, child, container_fqn) else {
                     continue;
-                }
+                };
                 // Mirroring handle_impl's trait-qualified prefix so a caller
                 // inside a trait method matches its node FQN
                 let trait_name = strip_generics(&field_text(child, "trait", src));
                 let impl_fqn = if trait_name.is_empty() {
-                    format!("{file}::{type_name}")
+                    type_fqn
                 } else {
-                    format!("{file}::{type_name}::{trait_name}")
+                    make_fqn(&type_fqn, &trait_name)
                 };
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_for_calls(src, body, file, &impl_fqn, sites);
+                    walk_for_calls(src, body, &impl_fqn, sites);
                 }
             }
             "mod_item" => {
@@ -264,7 +296,7 @@ fn walk_for_calls(
                 }
                 let mod_fqn = format!("{container_fqn}::{name}");
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_for_calls(src, body, file, &mod_fqn, sites);
+                    walk_for_calls(src, body, &mod_fqn, sites);
                 }
             }
             _ => {}
@@ -582,6 +614,94 @@ mod tests {
             "src/lib.rs::inner::inside",
             EdgeKind::Contains
         ));
+    }
+
+    #[test]
+    fn inline_mod_impl_methods_and_calls_keep_module_container() {
+        let src = "mod inner { struct Foo; impl Foo { fn run(&self) { self.helper(); outer(); } fn helper(&self) {} } fn outer() {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert_eq!(find_fqn(&r, "Foo"), Some("src/lib.rs::inner::Foo"));
+        assert_eq!(find_fqn(&r, "run"), Some("src/lib.rs::inner::Foo::run"));
+        assert_eq!(
+            find_fqn(&r, "helper"),
+            Some("src/lib.rs::inner::Foo::helper")
+        );
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::inner",
+            "src/lib.rs::inner::Foo",
+            EdgeKind::Contains
+        ));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::inner::Foo",
+            "src/lib.rs::inner::Foo::run",
+            EdgeKind::Contains
+        ));
+        assert!(has_site(
+            &r.call_sites,
+            "src/lib.rs::inner::Foo::run",
+            "helper"
+        ));
+        assert!(has_site(
+            &r.call_sites,
+            "src/lib.rs::inner::Foo::run",
+            "outer"
+        ));
+        assert_eq!(extract_call_sites(src, "src/lib.rs"), r.call_sites);
+    }
+
+    #[test]
+    fn nested_mod_impl_uses_forward_local_type() {
+        let src = "mod outer { mod inner { impl Foo { fn run() { helper(); } } struct Foo; fn helper() {} } }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert_eq!(find_fqn(&r, "Foo"), Some("src/lib.rs::outer::inner::Foo"));
+        assert_eq!(
+            find_fqn(&r, "run"),
+            Some("src/lib.rs::outer::inner::Foo::run")
+        );
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::outer::inner::Foo",
+            "src/lib.rs::outer::inner::Foo::run",
+            EdgeKind::Contains
+        ));
+        assert!(has_site(
+            &r.call_sites,
+            "src/lib.rs::outer::inner::Foo::run",
+            "helper"
+        ));
+        assert_eq!(extract_call_sites(src, "src/lib.rs"), r.call_sites);
+    }
+
+    #[test]
+    fn inline_mod_impl_uses_imported_crate_type() {
+        let src = "struct Foo; mod inner { use crate::Foo; impl Foo { fn run() { helper(); } } fn helper() {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert_eq!(find_fqn(&r, "run"), Some("src/lib.rs::Foo::run"));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::Foo",
+            "src/lib.rs::Foo::run",
+            EdgeKind::Contains
+        ));
+        assert!(has_site(&r.call_sites, "src/lib.rs::Foo::run", "helper"));
+    }
+
+    #[test]
+    fn inline_mod_impl_uses_imported_parent_type() {
+        let src = "struct Foo; mod inner { use super::Foo; impl Foo { fn run() { helper(); } } fn helper() {} }";
+        let r = parse_rust(src, "src/lib.rs");
+        assert_eq!(find_fqn(&r, "Foo"), Some("src/lib.rs::Foo"));
+        assert_eq!(find_fqn(&r, "run"), Some("src/lib.rs::Foo::run"));
+        assert!(has_edge(
+            &r,
+            "src/lib.rs::Foo",
+            "src/lib.rs::Foo::run",
+            EdgeKind::Contains
+        ));
+        assert!(has_site(&r.call_sites, "src/lib.rs::Foo::run", "helper"));
+        assert_eq!(extract_call_sites(src, "src/lib.rs"), r.call_sites);
     }
 
     #[test]

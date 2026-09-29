@@ -16,7 +16,8 @@ same underlying store.
 - **node_embeddings**: one `f32_blob` vector per semantic code chunk, keyed to its node
 
 Structural edges (`contains`, `imports`) and call sites are extracted directly
-from the AST during parsing. Call edges (`calls`) are inferred after scans that
+from the AST during parsing. Import targets are raw language-specific paths,
+not resolved node FQNs. Call edges (`calls`) are inferred after scans that
 change the graph by resolving persisted raw callees against a same-language
 name index; see
 [call-graph resolution](#call-graph-resolution) below.
@@ -65,14 +66,16 @@ batch, a resolution pass:
 
 Resolution does not read or reparse project source.
 
-External/stdlib calls and ambiguous dispatch (multiple candidates, no type
-info) are dropped. No LSP required.
+Unmatched external calls and ambiguous dispatch (multiple candidates, no type
+info) are dropped. Explicitly scoped Rust calls require a matching FQN suffix.
+Receiver-based calls in all languages remain heuristic and may still match a
+same-named but unrelated project symbol. No LSP required.
 
 ## Index freshness
 
-Incremental scans compare mtimes at Unix-second granularity. Two writes to
-the same file within one second may need explicit `graph_index` after the
-final write.
+Incremental scans compare nanosecond-resolution mtimes. Existing databases
+invalidate their stored mtimes once on upgrade, so the next full scan
+re-indexes source files.
 
 One elected worker owns project maintenance and shares each project database,
 watcher, and lazy embedding model with lightweight MCP proxies. Proxies elect

@@ -9,7 +9,7 @@ use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
 };
 
-/// Matches project ignore rules with process-lifetime `.gitignore` cache.
+/// Matches project ignore rules with cached `.gitignore` matchers.
 pub struct IgnoreMatcher {
     root: PathBuf,
     cache: RwLock<HashMap<PathBuf, Gitignore>>,
@@ -25,6 +25,11 @@ impl IgnoreMatcher {
 
     pub fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         has_dot_dir_component(&self.root, path, is_dir) || self.is_gitignored(path, is_dir)
+    }
+
+    /// Drops cached rules before processing a new watcher batch.
+    pub(super) fn clear(&self) {
+        self.cache.write().expect("ignore cache poisoned").clear();
     }
 
     fn is_gitignored(&self, path: &Path, is_dir: bool) -> bool {
@@ -132,6 +137,31 @@ mod tests {
         assert!(matcher.is_ignored(&root.join("target/main.rs"), false));
         assert!(matcher.is_ignored(&root.join("src/gen/main.rs"), false));
         assert!(!matcher.is_ignored(&root.join("src/main.rs"), false));
+    }
+
+    #[test]
+    fn clear_refreshes_created_modified_and_deleted_rules() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let path = root.join("src/generated.rs");
+        let matcher = IgnoreMatcher::new(root);
+
+        assert!(!matcher.is_ignored(&path, false));
+        std::fs::write(root.join("src/.gitignore"), "generated.rs\n").unwrap();
+        matcher.clear();
+        assert!(matcher.is_ignored(&path, false));
+
+        std::fs::write(root.join("src/.gitignore"), "other.rs\n").unwrap();
+        matcher.clear();
+        assert!(!matcher.is_ignored(&path, false));
+
+        std::fs::write(root.join("src/.gitignore"), "generated.rs\n").unwrap();
+        matcher.clear();
+        assert!(matcher.is_ignored(&path, false));
+        std::fs::remove_file(root.join("src/.gitignore")).unwrap();
+        matcher.clear();
+        assert!(!matcher.is_ignored(&path, false));
     }
 
     #[test]

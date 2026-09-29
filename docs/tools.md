@@ -27,8 +27,8 @@ full command and flag reference.
 Forces a fresh scan of the project or a source path under the selected
 project root. Call-graph resolution runs only when the scan changes the graph.
 Pending semantic embeddings refresh whenever semantic search is enabled, even
-when the scan is unchanged. Use after the final write when multiple writes may
-share a Unix-second mtime. Returns updated counts as a compact TOON object.
+when the scan is unchanged. Incremental scans use nanosecond mtimes. Returns
+updated counts as a compact TOON object.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
 worker that owns project maintenance. Direct `tool index` exits with an error
@@ -84,15 +84,16 @@ flat TOON rows with `fqn`, `kind`, and `line`.
 
 ## graph_callers
 
-Finds nodes with edges pointing to an exact FQN: callers (`calls`),
-importers (`imports`), or parent containers (`contains`). Returns flat TOON
-rows with `fqn`, node `kind`, `line`, edge kind as `via`, and `confidence`.
+Finds nodes with edges pointing to an exact target: callers (`calls`),
+importers (`imports`), or parent containers (`contains`). Import edges retain
+raw language-specific paths, not node FQNs; pass that path to find importers.
+Returns flat TOON rows with `fqn`, node `kind`, `line`, edge kind as `via`, and `confidence`.
 `extracted` is parser-derived; `inferred` is call-resolution-derived and may
 miss polymorphic dispatch.
 
 | Parameter | Required | Description |
 |---|---|---|
-| `fqn` | yes | Exact FQN returned by another graph tool; see [FQN format](graph.md#fqn-format) |
+| `fqn` | yes | Exact node FQN for calls/contains, or raw import path for imports |
 
 ## graph_callees
 

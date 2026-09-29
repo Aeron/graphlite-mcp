@@ -23,7 +23,7 @@ Graph tools for structural and intent questions. grep for exact text.
 - Find code by intent: `graph_semantic_search` when available
 - Locate known symbol: `graph_find`
 - All symbols in file: `graph_file_symbols`
-- Who imports/calls something: `graph_callers`
+- Who imports/calls something: `graph_callers`; use raw import path for importers
 - What something depends on/calls: `graph_callees`
 - Navigate architecture: `graph_hubs` -> `graph_traverse`
 
@@ -50,7 +50,7 @@ Examples:
 | `imports` | File imports module or path |
 | `calls` | Function or method directly invokes another (inferred) |
 
-`calls` edges: resolved from persisted parser call sites by same-language name uniqueness. Resolution does not read or reparse source. External/stdlib calls and ambiguous dispatch are dropped; polymorphic dispatch may be missed. Edge `confidence`: `extracted` = parser-derived (`contains`/`imports`); `inferred` = call-resolution-derived (`calls`).
+`imports` targets are raw language-specific paths, not resolved node FQNs. `calls` edges: resolved from persisted parser call sites by same-language name and scope hints. Resolution does not read or reparse source. Unmatched external calls and ambiguous dispatch are dropped; receiver-based calls may still be misattributed. Edge `confidence`: `extracted` = parser-derived (`contains`/`imports`); `inferred` = call-resolution-derived (`calls`).
 
 ## Semantic search
 
@@ -60,7 +60,7 @@ No language/kind filter: ANN retrieval via vector index. Language or kind filter
 
 ## Index freshness
 
-Graph updates on file change (watcher) and first project use (startup scan). Call resolution runs only after graph changes. Pending embeddings refresh when the shared worker opens a project and after every explicit `graph_index`, even when files are unchanged. Incremental scans compare mtimes at Unix-second granularity; two writes within one second may need `graph_index` after final write.
+Graph updates on file change (watcher) and first project use (startup scan). Call resolution runs only after graph changes. Pending embeddings refresh when the shared worker opens a project and after every explicit `graph_index`, even when files are unchanged. Incremental scans compare nanosecond mtimes; an upgrade invalidates stored mtimes once for re-indexing.
 
 ## Shared worker
 

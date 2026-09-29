@@ -84,6 +84,8 @@ const MIGRATIONS: &[&[&str]] = &[
         "create index call_sites_caller_idx on call_sites(caller_id)",
         "update files set mtime = -1",
     ],
+    // v5 to v6: nanosecond mtimes and corrected Rust inline-module method FQNs
+    &["update files set mtime = -1"],
 ];
 
 /// Applies pending migrations and model metadata in one immediate transaction.
@@ -285,6 +287,34 @@ mod tests {
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn nanosecond_mtime_migration_invalidates_indexed_files() {
+        let conn = mem_conn().await;
+        for statements in &MIGRATIONS[..5] {
+            for statement in *statements {
+                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
+                    .await
+                    .unwrap();
+            }
+        }
+        conn.execute("pragma user_version = 5", ()).await.unwrap();
+        conn.execute(
+            "insert into files (path, language, mtime) values ('src/lib.rs', 'rust', 123)",
+            (),
+        )
+        .await
+        .unwrap();
+        run(&conn, "test-model", 2).await.unwrap();
+        let mut rows = conn
+            .query("select mtime from files where path = 'src/lib.rs'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            -1
         );
     }
 

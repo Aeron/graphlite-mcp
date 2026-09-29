@@ -218,18 +218,14 @@ impl Config {
 
     /// Resolves the effective project path from the explicit override or MCP roots.
     ///
-    /// Priority: explicit arg > first non-empty file:// root URI > CWD.
+    /// Priority: explicit arg > first local file:// root URI > CWD.
     pub fn resolve_project_path(&self, root_uris: &[String]) -> Result<String> {
         let path = if let Some(p) = self.project_path.as_deref() {
             p.to_owned()
         } else {
             root_uris
                 .iter()
-                .filter_map(|uri| {
-                    let p = uri.strip_prefix("file://").unwrap_or(uri.as_str());
-                    (!p.is_empty()).then_some(p.to_owned())
-                })
-                .next()
+                .find_map(|uri| local_file_uri_path(uri))
                 .or_else(|| {
                     std::env::current_dir()
                         .ok()
@@ -297,6 +293,31 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn local_file_uri_path(uri: &str) -> Option<String> {
+    let path = uri.strip_prefix("file://")?;
+    let path = path
+        .get(..9)
+        .filter(|host| host.eq_ignore_ascii_case("localhost"))
+        .map_or(path, |_| &path[9..]);
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return None;
+    }
+
+    // Decoding percent escapes as bytes to preserve UTF-8 file names
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = (bytes.next()? as char).to_digit(16)? as u8;
+            let low = (bytes.next()? as char).to_digit(16)? as u8;
+            decoded.push((high << 4) | low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn absolute_path(path: PathBuf) -> PathBuf {
@@ -415,6 +436,58 @@ mod tests {
         let c = config_no_path();
         let uris = vec!["file:///first".to_string(), "file:///second".to_string()];
         assert_eq!(c.resolve_project_path(&uris).unwrap(), "/first");
+    }
+
+    #[test]
+    fn resolve_decodes_file_root_uri() {
+        let c = config_no_path();
+        assert_eq!(
+            c.resolve_project_path(&["file:///first%20project/caf%C3%A9%20%23%25".into()])
+                .unwrap(),
+            "/first project/café #%"
+        );
+    }
+
+    #[test]
+    fn resolve_accepts_localhost_file_root_uri() {
+        let c = config_no_path();
+        assert_eq!(
+            c.resolve_project_path(&["file://LOCALHOST/first%20project".into()])
+                .unwrap(),
+            "/first project"
+        );
+    }
+
+    #[test]
+    fn resolve_skips_non_file_root_uri() {
+        let c = config_no_path();
+        let uris = vec![
+            "https://example.com/project".into(),
+            "file:///project".into(),
+        ];
+        assert_eq!(c.resolve_project_path(&uris).unwrap(), "/project");
+    }
+
+    #[test]
+    fn resolve_skips_unusable_file_root_uris() {
+        let c = config_no_path();
+        let uris = vec![
+            "file://remote.example.com/project".into(),
+            "file:///bad%GG".into(),
+            "file:///project".into(),
+        ];
+        assert_eq!(c.resolve_project_path(&uris).unwrap(), "/project");
+    }
+
+    #[test]
+    fn resolve_falls_back_to_cwd_for_non_file_roots() {
+        let c = config_no_path();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            c.resolve_project_path(&["https://example.com/project".into()])
+                .unwrap(),
+            cwd.to_string_lossy()
+        );
     }
 
     #[test]

@@ -28,7 +28,9 @@ Run `graphlite-mcp --help` for Clap's own generated usage listing.
 | `--log-level` | `GRAPHLITE_LOG_LEVEL` | `info` | Minimum log level |
 
 Direct commands resolve `--project-path`, then `GRAPHLITE_PROJECT_PATH`,
-then the current working directory.
+then the current working directory. For MCP sessions, local `file://` workspace
+roots are decoded before selecting a project; unsupported root schemes are
+skipped.
 
 After changing ignore rules, run `graph_index` without a path to reconcile
 indexed files with the current rules.
@@ -215,7 +217,7 @@ graphlite-mcp tool callers <FQN>
 
 | Argument | Kind | Description |
 |---|---|---|
-| `fqn` | positional, required | Exact FQN returned by another graph tool |
+| `fqn` | positional, required | Exact node FQN, or raw language-specific import path for importers |
 
 #### `tool callees`
 
