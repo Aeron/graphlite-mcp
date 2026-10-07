@@ -214,7 +214,7 @@ impl Registry {
                     {
                         Ok(changed) => changed,
                         Err(error) => {
-                            tracing::error!(%error, "background scan failed");
+                            tracing::error!(error = %format_args!("{error:#}"), "background scan failed");
                             false
                         }
                     }
@@ -222,12 +222,12 @@ impl Registry {
                     false
                 };
                 if changed && let Err(error) = indexer::resolve_call_graph(&project.store).await {
-                    tracing::error!(%error, "call-graph resolution failed");
+                    tracing::error!(error = %format_args!("{error:#}"), "call-graph resolution failed");
                 }
                 if let Some(embedding) = project.embedding()
                     && let Err(error) = indexer::refresh_embeddings(&project.store, embedding).await
                 {
-                    tracing::error!(%error, "semantic embedding refresh failed");
+                    tracing::error!(error = %format_args!("{error:#}"), "semantic embedding refresh failed");
                 }
             });
         }

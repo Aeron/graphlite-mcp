@@ -141,7 +141,7 @@ async fn watch_loop(
                     if let Some(embedding) = &embedding
                         && let Err(e) = project::refresh_embeddings(&store, embedding).await
                     {
-                        tracing::warn!(error = %e, "semantic embedding refresh failed after file batch");
+                        tracing::warn!(error = %format_args!("{e:#}"), "semantic embedding refresh failed after file batch");
                     }
                     resolve_dirty = false;
                 }

@@ -181,7 +181,7 @@ impl ProxyServer {
 }
 
 fn internal_error(error: anyhow::Error) -> McpError {
-    McpError::internal_error(error.to_string(), None)
+    McpError::internal_error(format!("{error:#}"), None)
 }
 
 fn forward_error(error: ServiceError) -> McpError {

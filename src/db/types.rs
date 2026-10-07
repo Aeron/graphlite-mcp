@@ -1,12 +1,27 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use clap::ValueEnum;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 
 /// Kind of a code symbol node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, EnumString)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    Display,
+    EnumString,
+    JsonSchema,
+    ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[value(rename_all = "snake_case")]
 pub enum NodeKind {
     /// Synthetic node representing a source file.
     File,
@@ -37,9 +52,22 @@ pub enum NodeKind {
 }
 
 /// Kind of a directed edge between two nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, EnumString)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    Display,
+    EnumString,
+    JsonSchema,
+    ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
+#[value(rename_all = "snake_case")]
 pub enum EdgeKind {
     /// Parent scope contains a child symbol (file -> top-level, struct -> method).
     Contains,
@@ -60,8 +88,12 @@ impl EdgeKind {
 }
 
 /// Source language of a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Display, EnumString, JsonSchema, ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[value(rename_all = "lowercase")]
 pub enum Language {
     Rust,
     Go,
@@ -160,27 +192,17 @@ pub struct Neighbors {
 }
 
 /// Direction to follow during BFS traversal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lowercase")]
 pub enum TraverseDir {
     /// Follow outgoing edges only.
+    #[default]
     Out,
     /// Follow incoming edges only.
     In,
     /// Follow both directions.
     Both,
-}
-
-impl TraverseDir {
-    pub fn parse(s: Option<&str>) -> Result<Self, String> {
-        match s {
-            None | Some("out") => Ok(TraverseDir::Out),
-            Some("in") => Ok(TraverseDir::In),
-            Some("both") => Ok(TraverseDir::Both),
-            Some(other) => Err(format!(
-                "invalid direction '{other}'; expected 'out', 'in', or 'both'"
-            )),
-        }
-    }
 }
 
 /// A single node discovered during BFS traversal.

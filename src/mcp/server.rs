@@ -9,10 +9,10 @@ use rmcp::{
 
 use super::params::{
     EmptyParams, FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams,
-    NeighborsParams, SemanticSearchParams, TraverseParams, parse_optional,
+    NeighborsParams, SemanticSearchParams, TraverseParams,
 };
 use crate::{
-    db::{EdgeKind, Language, NodeKind, TraverseDir},
+    db::NodeKind,
     indexer,
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
@@ -80,10 +80,7 @@ impl GraphServer {
 
         match result {
             Ok(()) => {
-                let stats = store
-                    .stats()
-                    .await
-                    .map_err(|e| tool_err_mcp(e.to_string()))?;
+                let stats = store.stats().await.map_err(tool_err_mcp)?;
                 tool_ok(stats)
             }
             Err(e) => tool_err(e),
@@ -99,10 +96,7 @@ impl GraphServer {
         Parameters(_): Parameters<EmptyParams>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.project.store();
-        let stats = store
-            .stats()
-            .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let stats = store.stats().await.map_err(tool_err_mcp)?;
         tool_ok(stats)
     }
 
@@ -117,17 +111,13 @@ impl GraphServer {
         if p.name.trim().is_empty() {
             return tool_err("name must not be blank");
         }
-        let language: Option<Language> = parse_optional::<Language>(p.language.as_deref())
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
-        let kind: Option<NodeKind> = parse_optional::<NodeKind>(p.kind.as_deref())
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
 
         let store = self.project.store();
         let nodes = store
-            .find_nodes(&p.name, language, kind, limit)
+            .find_nodes(&p.name, p.language, p.kind, limit)
             .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+            .map_err(tool_err_mcp)?;
 
         tool_ok(nodes_json(&nodes))
     }
@@ -143,11 +133,7 @@ impl GraphServer {
         if p.query.trim().is_empty() {
             return tool_err("query must not be blank");
         }
-        let language: Option<Language> = parse_optional::<Language>(p.language.as_deref())
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
-        let kind: Option<NodeKind> = parse_optional::<NodeKind>(p.kind.as_deref())
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
-        if kind == Some(NodeKind::File) {
+        if p.kind == Some(NodeKind::File) {
             return tool_err("kind 'file' is not searchable");
         }
         let limit = p.limit.unwrap_or(20).clamp(1, 100);
@@ -156,14 +142,11 @@ impl GraphServer {
             .project
             .embedding()
             .ok_or_else(|| tool_err_mcp("semantic search is disabled"))?;
-        let query_embedding = embedding
-            .embed_owned(p.query)
-            .await
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
+        let query_embedding = embedding.embed_owned(p.query).await.map_err(tool_err_mcp)?;
         let results = store
-            .semantic_search(&query_embedding, language, kind, limit)
+            .semantic_search(&query_embedding, p.language, p.kind, limit)
             .await
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
+            .map_err(tool_err_mcp)?;
         tool_ok(semantic_json(&results))
     }
 
@@ -181,10 +164,7 @@ impl GraphServer {
             Ok(path) => path.to_string_lossy().replace('\\', "/"),
             Err(error) => return tool_err(error),
         };
-        let nodes = store
-            .file_symbols(&file)
-            .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let nodes = store.file_symbols(&file).await.map_err(tool_err_mcp)?;
         tool_ok(nodes_json(&nodes))
     }
 
@@ -197,10 +177,7 @@ impl GraphServer {
         Parameters(p): Parameters<FqnParams>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.project.store();
-        let callers = store
-            .callers(&p.fqn)
-            .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let callers = store.callers(&p.fqn).await.map_err(tool_err_mcp)?;
         tool_ok(callers_json(&callers))
     }
 
@@ -213,10 +190,7 @@ impl GraphServer {
         Parameters(p): Parameters<FqnParams>,
     ) -> Result<CallToolResult, McpError> {
         let store = self.project.store();
-        let callees = store
-            .callees(&p.fqn)
-            .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let callees = store.callees(&p.fqn).await.map_err(tool_err_mcp)?;
         tool_ok(callees_json(&callees))
     }
 
@@ -228,13 +202,11 @@ impl GraphServer {
         &self,
         Parameters(p): Parameters<NeighborsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let kind: Option<EdgeKind> = parse_optional::<EdgeKind>(p.kind.as_deref())
-            .map_err(|error| tool_err_mcp(error.to_string()))?;
         let store = self.project.store();
         let neighbors = store
-            .neighbors(&p.fqn, kind)
+            .neighbors(&p.fqn, p.kind)
             .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+            .map_err(tool_err_mcp)?;
 
         tool_ok(neighbors_json(&neighbors))
     }
@@ -247,17 +219,14 @@ impl GraphServer {
         &self,
         Parameters(p): Parameters<TraverseParams>,
     ) -> Result<CallToolResult, McpError> {
-        let direction = match TraverseDir::parse(p.direction.as_deref()) {
-            Ok(direction) => direction,
-            Err(e) => return tool_err(e),
-        };
+        let direction = p.direction.unwrap_or_default();
         let depth = p.depth.unwrap_or(2).clamp(1, 5) as u32;
 
         let store = self.project.store();
         let result = store
             .traverse(&p.fqn, direction, depth)
             .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+            .map_err(tool_err_mcp)?;
 
         tool_ok(traverse_json(&result))
     }
@@ -272,10 +241,7 @@ impl GraphServer {
     ) -> Result<CallToolResult, McpError> {
         let top_n = p.top_n.unwrap_or(10).clamp(1, 50);
         let store = self.project.store();
-        let hubs = store
-            .hubs(top_n)
-            .await
-            .map_err(|e| tool_err_mcp(e.to_string()))?;
+        let hubs = store.hubs(top_n).await.map_err(tool_err_mcp)?;
         tool_ok(hubs_json(&hubs))
     }
 }
@@ -304,16 +270,27 @@ fn tool_ok(value: impl serde::Serialize) -> Result<CallToolResult, McpError> {
 }
 
 fn tool_err(msg: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::error(vec![Content::text(msg.to_string())]))
+    Ok(CallToolResult::error(vec![Content::text(format!(
+        "{msg:#}"
+    ))]))
 }
 
 fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
-    McpError::internal_error(msg.to_string(), None)
+    McpError::internal_error(format!("{msg:#}"), None)
 }
 
 #[cfg(test)]
 mod server_tests {
     use super::*;
+
+    #[test]
+    fn tool_errors_preserve_source_chains() {
+        let error = || anyhow::anyhow!("missing model").context("embedding inference failed");
+        let expected = "embedding inference failed: missing model";
+        assert_eq!(tool_err_mcp(error()).message, expected);
+        let result = serde_json::to_value(tool_err(error()).unwrap()).unwrap();
+        assert_eq!(result["content"][0]["text"], expected);
+    }
 
     #[test]
     fn no_semantic_search_removes_mcp_tool() {
@@ -326,7 +303,10 @@ mod server_tests {
 mod output_tests {
     use super::*;
 
-    use crate::{db::types::Node, output::node_json};
+    use crate::{
+        db::types::{EdgeKind, Node},
+        output::node_json,
+    };
 
     fn node() -> Node {
         Node {

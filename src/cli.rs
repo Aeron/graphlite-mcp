@@ -1,4 +1,4 @@
-use std::{fmt::Display, io::Write, path::PathBuf, str::FromStr, sync::Arc};
+use std::{io::Write, path::PathBuf, sync::Arc};
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -7,12 +7,12 @@ use serde_json::{Value, json};
 
 use crate::{
     config::Config,
-    db::{EdgeKind, GraphStore, Language, LeaderGuard, NodeKind, TraverseDir},
+    db::{GraphStore, LeaderGuard, NodeKind},
     embedding::EmbeddingService,
     indexer,
     input::{
         FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
-        SemanticSearchParams, TraverseParams, parse_optional,
+        SemanticSearchParams, TraverseParams,
     },
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
@@ -139,15 +139,17 @@ async fn find(config: &Config, format: OutputFormat, args: FindParams) -> Result
     if args.name.trim().is_empty() {
         bail!("name must not be blank");
     }
-    let language: Option<Language> = parse_optional_arg(args.language.as_deref())?;
-    let kind: Option<NodeKind> = parse_optional_arg(args.kind.as_deref())?;
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!([]));
     };
     write_value(
         format,
-        nodes_json(&store.find_nodes(&args.name, language, kind, limit).await?),
+        nodes_json(
+            &store
+                .find_nodes(&args.name, args.language, args.kind, limit)
+                .await?,
+        ),
     )
 }
 
@@ -162,9 +164,7 @@ async fn semantic_search(
     if args.query.trim().is_empty() {
         bail!("query must not be blank");
     }
-    let language: Option<Language> = parse_optional_arg(args.language.as_deref())?;
-    let kind: Option<NodeKind> = parse_optional_arg(args.kind.as_deref())?;
-    if kind == Some(NodeKind::File) {
+    if args.kind == Some(NodeKind::File) {
         bail!("kind 'file' is not searchable");
     }
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
@@ -176,7 +176,7 @@ async fn semantic_search(
         format,
         semantic_json(
             &store
-                .semantic_search(&query_embedding, language, kind, limit)
+                .semantic_search(&query_embedding, args.language, args.kind, limit)
                 .await?,
         ),
     )
@@ -211,18 +211,17 @@ async fn callees(config: &Config, format: OutputFormat, args: FqnParams) -> Resu
 }
 
 async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams) -> Result<()> {
-    let kind: Option<EdgeKind> = parse_optional_arg(args.kind.as_deref())?;
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!({ "outgoing": [], "incoming": [] }));
     };
     write_value(
         format,
-        neighbors_json(&store.neighbors(&args.fqn, kind).await?),
+        neighbors_json(&store.neighbors(&args.fqn, args.kind).await?),
     )
 }
 
 async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -> Result<()> {
-    let direction = TraverseDir::parse(args.direction.as_deref()).map_err(anyhow::Error::msg)?;
+    let direction = args.direction.unwrap_or_default();
     let depth = args.depth.unwrap_or(2).clamp(1, 5) as u32;
     let Some((_, store)) = open_store(config, false).await? else {
         return write_value(format, json!({ "nodes": [], "edges": [] }));
@@ -264,14 +263,6 @@ fn embedding(config: &Config) -> EmbeddingService {
         config.embedding_cache_dir(),
         config.embedding_max_batch_size,
     )
-}
-
-fn parse_optional_arg<T>(value: Option<&str>) -> Result<Option<T>>
-where
-    T: FromStr,
-    T::Err: Display,
-{
-    parse_optional::<T>(value).map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
 fn empty_stats() -> Value {
@@ -331,6 +322,51 @@ mod tests {
     fn parses_no_semantic_search() {
         let cli = Cli::try_parse_from(["graphlite-mcp", "serve", "--no-semantic-search"]).unwrap();
         assert!(cli.config.no_semantic_search);
+    }
+
+    #[test]
+    fn tool_filters_use_exact_enum_values() {
+        let cli = Cli::try_parse_from([
+            "graphlite-mcp",
+            "tool",
+            "find",
+            "run",
+            "--language",
+            "rust",
+            "--kind",
+            "fn",
+        ])
+        .unwrap();
+        let Command::Tool(args) = cli.command else {
+            panic!("expected tool command")
+        };
+        let ToolCommand::Find(args) = args.command else {
+            panic!("expected find command")
+        };
+        assert_eq!(args.language, Some(crate::db::Language::Rust));
+        assert_eq!(args.kind, Some(NodeKind::Fn));
+        assert!(
+            Cli::try_parse_from([
+                "graphlite-mcp",
+                "tool",
+                "semantic-search",
+                "run",
+                "--kind",
+                "file"
+            ])
+            .is_err()
+        );
+        for (command, option) in [
+            ("find", "--language"),
+            ("find", "--kind"),
+            ("neighbors", "--kind"),
+            ("traverse", "--direction"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["graphlite-mcp", "tool", command, "run", option, "invalid"])
+                    .is_err()
+            );
+        }
     }
 
     #[test]
