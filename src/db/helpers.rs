@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use libsql::Value;
 
 use super::types::{EdgeKind, Node, NodeKind};
@@ -28,8 +28,11 @@ pub(super) fn parse_node_row(row: &libsql::Row) -> Result<Node> {
     })
 }
 
-pub(super) fn parse_edge_kind(value: String) -> EdgeKind {
-    value.parse::<EdgeKind>().unwrap_or(EdgeKind::Contains)
+/// Parses a stored edge kind, rejecting unknown values.
+pub(super) fn parse_edge_kind(value: &str) -> Result<EdgeKind> {
+    value
+        .parse::<EdgeKind>()
+        .with_context(|| format!("unknown edge kind stored in database: {value:?}"))
 }
 
 /// Fetches a single node by FQN, returning None when not found.
@@ -79,7 +82,7 @@ pub(super) async fn get_edges_from(
     while let Some(row) = rows.next().await? {
         let to_fqn: String = row.get(0)?;
         let kind_str: String = row.get(1)?;
-        out.push((to_fqn, parse_edge_kind(kind_str)));
+        out.push((to_fqn, parse_edge_kind(&kind_str)?));
     }
     Ok(out)
 }
@@ -104,7 +107,7 @@ pub(super) async fn get_edges_to(
         let from_id: i64 = row.get(0)?;
         let from_fqn: String = row.get(1)?;
         let kind_str: String = row.get(2)?;
-        out.push((from_id, from_fqn, parse_edge_kind(kind_str)));
+        out.push((from_id, from_fqn, parse_edge_kind(&kind_str)?));
     }
     Ok(out)
 }

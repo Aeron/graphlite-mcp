@@ -82,7 +82,7 @@ impl GraphStore {
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        Self::write_file_in_tx(&tx, rel_path, language, mtime, &result).await?;
+        Self::write_file_in_tx(&tx, rel_path, language, mtime, result).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -102,8 +102,8 @@ impl GraphStore {
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        for (rel_path, language, mtime, result) in &batch {
-            Self::write_file_in_tx(&tx, rel_path, *language, *mtime, result).await?;
+        for (rel_path, language, mtime, result) in batch {
+            Self::write_file_in_tx(&tx, &rel_path, language, mtime, result).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -117,7 +117,7 @@ impl GraphStore {
         rel_path: &str,
         language: Language,
         mtime: i64,
-        result: &ParseResult,
+        result: ParseResult,
     ) -> Result<()> {
         // Removing stale data for this file before reinserting
         tx.execute(
@@ -133,7 +133,7 @@ impl GraphStore {
 
         // Inserting nodes; building fqn -> id map for subsequent edge insertion
         let mut fqn_to_id: HashMap<String, i64> = HashMap::new();
-        for node in &result.nodes {
+        for node in result.nodes {
             // Skipping duplicate FQNs within one file; the unique index would
             // otherwise abort the whole transaction (e.g. Go `var _` idioms)
             if fqn_to_id.contains_key(&node.fqn) {
@@ -146,24 +146,24 @@ impl GraphStore {
                      returning id",
                     libsql::params_from_iter(vec![
                         Value::Text(node.kind.to_string()),
-                        Value::Text(node.name.clone()),
+                        Value::Text(node.name),
                         Value::Text(node.fqn.clone()),
                         Value::Text(rel_path.to_owned()),
                         Value::Integer(node.line as i64),
                         Value::Integer(node.col as i64),
                         Value::Text(language.to_string()),
-                        Value::Text(node.content.clone()),
+                        Value::Text(node.content),
                     ]),
                 )
                 .await?;
             if let Some(row) = rows.next().await? {
                 let id: i64 = row.get(0)?;
-                fqn_to_id.insert(node.fqn.clone(), id);
+                fqn_to_id.insert(node.fqn, id);
             }
         }
 
         // Inserting edges; skipping any whose from_fqn could not be resolved to an id
-        for edge in &result.edges {
+        for edge in result.edges {
             let Some(&from_id) = fqn_to_id.get(&edge.from_fqn) else {
                 continue;
             };
@@ -172,7 +172,7 @@ impl GraphStore {
                  values (?, ?, ?)",
                 libsql::params_from_iter(vec![
                     Value::Integer(from_id),
-                    Value::Text(edge.to_fqn.clone()),
+                    Value::Text(edge.to_fqn),
                     Value::Text(edge.kind.to_string()),
                 ]),
             )
@@ -180,16 +180,13 @@ impl GraphStore {
         }
 
         // Persisting call sites with their database caller identifiers
-        for (caller_fqn, raw_callee) in &result.call_sites {
-            let Some(&caller_id) = fqn_to_id.get(caller_fqn) else {
+        for (caller_fqn, raw_callee) in result.call_sites {
+            let Some(&caller_id) = fqn_to_id.get(&caller_fqn) else {
                 continue;
             };
             tx.execute(
                 "insert into call_sites (caller_id, raw_callee) values (?, ?)",
-                libsql::params_from_iter(vec![
-                    Value::Integer(caller_id),
-                    Value::Text(raw_callee.clone()),
-                ]),
+                libsql::params_from_iter(vec![Value::Integer(caller_id), Value::Text(raw_callee)]),
             )
             .await?;
         }
@@ -212,16 +209,20 @@ impl GraphStore {
     /// Removes all indexed data for a source file.
     pub async fn delete_file(&self, rel_path: &str) -> Result<()> {
         let conn = self.write_conn.lock().await;
-        conn.execute(
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        tx.execute(
             "delete from nodes where file = ?",
             libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
         )
         .await?;
-        conn.execute(
+        tx.execute(
             "delete from files where path = ?",
             libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
         )
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -233,21 +234,11 @@ impl GraphStore {
     /// the number of file rows removed.
     pub async fn delete_files_under_prefix(&self, rel_prefix: &str) -> Result<usize> {
         let conn = self.write_conn.lock().await;
-        let nested = format!("{rel_prefix}/");
-        let mut rows = conn
-            .query(
-                "select path from files where path = ? or instr(path, ?) = 1",
-                libsql::params_from_iter([
-                    Value::Text(rel_prefix.to_owned()),
-                    Value::Text(nested.clone()),
-                ]),
-            )
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        let mut removed = 0usize;
-        while rows.next().await?.is_some() {
-            removed += 1;
-        }
-        conn.execute(
+        let nested = format!("{rel_prefix}/");
+        tx.execute(
             "delete from nodes where file = ? or instr(file, ?) = 1",
             libsql::params_from_iter([
                 Value::Text(rel_prefix.to_owned()),
@@ -255,11 +246,14 @@ impl GraphStore {
             ]),
         )
         .await?;
-        conn.execute(
-            "delete from files where path = ? or instr(path, ?) = 1",
-            libsql::params_from_iter([Value::Text(rel_prefix.to_owned()), Value::Text(nested)]),
-        )
-        .await?;
+        let removed = tx
+            .execute(
+                "delete from files where path = ? or instr(path, ?) = 1",
+                libsql::params_from_iter([Value::Text(rel_prefix.to_owned()), Value::Text(nested)]),
+            )
+            .await?;
+        let removed = usize::try_from(removed)?;
+        tx.commit().await?;
         Ok(removed)
     }
 
@@ -469,7 +463,7 @@ impl GraphStore {
             let kind_str: String = row.get(5)?;
             out.push(EdgeWithNode {
                 from_node,
-                kind: parse_edge_kind(kind_str),
+                kind: parse_edge_kind(&kind_str)?,
             });
         }
         Ok(out)
@@ -492,7 +486,7 @@ impl GraphStore {
         while let Some(row) = rows.next().await? {
             let to_fqn: String = row.get(0)?;
             let kind_str: String = row.get(1)?;
-            out.push((to_fqn, parse_edge_kind(kind_str)));
+            out.push((to_fqn, parse_edge_kind(&kind_str)?));
         }
         Ok(out)
     }
@@ -520,7 +514,7 @@ impl GraphStore {
         while let Some(row) = rows.next().await? {
             let to_fqn: String = row.get(0)?;
             let kind_str: String = row.get(1)?;
-            outgoing.push((to_fqn, parse_edge_kind(kind_str)));
+            outgoing.push((to_fqn, parse_edge_kind(&kind_str)?));
         }
 
         // Collecting incoming edges (only from nodes in our graph)
@@ -544,7 +538,7 @@ impl GraphStore {
         while let Some(row) = rows.next().await? {
             let node = parse_node_row(&row)?;
             let kind_str: String = row.get(5)?;
-            incoming.push((node, parse_edge_kind(kind_str)));
+            incoming.push((node, parse_edge_kind(&kind_str)?));
         }
 
         Ok(Neighbors { outgoing, incoming })
@@ -570,15 +564,15 @@ impl GraphStore {
         };
 
         let mut visited: HashSet<i64> = HashSet::new();
+        let mut queue: VecDeque<(i64, String, u32)> = VecDeque::new();
+        visited.insert(start.id);
+        queue.push_back((start.id, start.fqn.clone(), 0));
+
         let mut result_nodes: Vec<TraverseNode> = vec![TraverseNode {
-            node: start.clone(),
+            node: start,
             depth: 0,
         }];
         let mut result_edges: Vec<(String, String, EdgeKind)> = vec![];
-        let mut queue: VecDeque<(i64, String, u32)> = VecDeque::new();
-
-        visited.insert(start.id);
-        queue.push_back((start.id, start.fqn.clone(), 0));
 
         while let Some((id, fqn, depth)) = queue.pop_front() {
             if depth >= max_depth {
@@ -592,11 +586,11 @@ impl GraphStore {
                     if let Some(target) = get_node_by_fqn(conn, &to_fqn).await?
                         && visited.insert(target.id)
                     {
+                        queue.push_back((target.id, to_fqn, depth + 1));
                         result_nodes.push(TraverseNode {
-                            node: target.clone(),
+                            node: target,
                             depth: depth + 1,
                         });
-                        queue.push_back((target.id, target.fqn, depth + 1));
                     }
                 }
             }
@@ -608,11 +602,11 @@ impl GraphStore {
                     if let Some(caller) = get_node_by_id(conn, caller_id).await?
                         && visited.insert(caller.id)
                     {
+                        queue.push_back((caller.id, caller_fqn, depth + 1));
                         result_nodes.push(TraverseNode {
-                            node: caller.clone(),
+                            node: caller,
                             depth: depth + 1,
                         });
-                        queue.push_back((caller.id, caller_fqn, depth + 1));
                     }
                 }
             }
@@ -785,18 +779,23 @@ impl GraphStore {
 
 async fn count(conn: &libsql::Connection, sql: &str) -> Result<i64> {
     let mut rows = conn.query(sql, ()).await?;
-    Ok(rows
+    let row = rows
         .next()
         .await?
-        .map(|r| r.get(0).unwrap_or(0))
-        .unwrap_or(0))
+        .ok_or_else(|| anyhow!("count query returned no rows: {sql}"))?;
+    match row.get_value(0)? {
+        Value::Integer(value) => Ok(value),
+        value => Err(anyhow!(
+            "count query returned non-integer value {value:?}: {sql}"
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
-    use super::GraphStore;
+    use super::{GraphStore, count};
     use crate::db::{
         EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
     };
@@ -1098,6 +1097,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_unknown_edge_kind_is_rejected() {
+        let (store, _dir) = sample_store().await;
+        store
+            .write_conn
+            .lock()
+            .await
+            .execute("update edges set kind = 'invalid'", ())
+            .await
+            .unwrap();
+
+        // Checking every edge reader against the corrupted stored kind
+        for error in [
+            store.callers("src/lib.rs::Foo::new").await.unwrap_err(),
+            store.callees("src/lib.rs::Foo").await.unwrap_err(),
+            store.neighbors("src/lib.rs", None).await.unwrap_err(),
+            store
+                .neighbors("src/lib.rs::Foo::new", None)
+                .await
+                .unwrap_err(),
+            store
+                .traverse("src/lib.rs", TraverseDir::Out, 1)
+                .await
+                .unwrap_err(),
+            store
+                .traverse("src/lib.rs::Foo::new", TraverseDir::In, 1)
+                .await
+                .unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("unknown edge kind"), "{message}");
+            assert!(message.contains("invalid"), "{message}");
+        }
+    }
+
+    #[tokio::test]
     async fn neighbors_outgoing() {
         let (store, _dir) = sample_store().await;
         let n = store.neighbors("src/lib.rs::Foo", None).await.unwrap();
@@ -1186,6 +1220,41 @@ mod tests {
         store.delete_file("src/lib.rs").await.unwrap();
         assert!(store.file_symbols("src/lib.rs").await.unwrap().is_empty());
         assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deletions_roll_back_when_file_metadata_delete_fails() {
+        let (store, _dir) = sample_store().await;
+        store
+            .write_conn
+            .lock()
+            .await
+            .execute(
+                "create trigger fail_file_delete before delete on files
+                 begin select raise(abort, 'blocked file deletion'); end",
+                (),
+            )
+            .await
+            .unwrap();
+
+        // Checking rollback after node deletion and its cascades have run
+        for prefix in [None, Some("src"), Some("src/lib.rs")] {
+            let result = match prefix {
+                Some(prefix) => store.delete_files_under_prefix(prefix).await.map(|_| ()),
+                None => store.delete_file("src/lib.rs").await,
+            };
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("blocked file deletion"));
+            let stats = store.stats().await.unwrap();
+            assert_eq!(stats.total_nodes, 3);
+            assert_eq!(stats.total_edges, 2);
+            assert_eq!(stats.total_files, 1);
+            assert_eq!(
+                store.indexed_file_mtimes().await.unwrap().get("src/lib.rs"),
+                Some(&1)
+            );
+            assert_eq!(store.persisted_call_sites().await.unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -1314,6 +1383,15 @@ mod tests {
         assert_eq!(stats.total_edges, 0);
         assert!(stats.nodes_by_language.is_empty());
         assert!(stats.nodes_by_kind.is_empty());
+    }
+
+    #[tokio::test]
+    async fn count_rejects_missing_rows_and_invalid_columns() {
+        let (store, _dir) = new_store().await;
+        assert_eq!(count(&store.read_conn, "select 0").await.unwrap(), 0);
+        for sql in ["select 1 where 0", "select 'not a count'", "select null"] {
+            assert!(count(&store.read_conn, sql).await.is_err(), "{sql}");
+        }
     }
 
     #[tokio::test]
