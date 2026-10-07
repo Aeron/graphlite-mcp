@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use ignore::{DirEntry, WalkBuilder};
 use tokio::task::JoinSet;
 
@@ -22,7 +22,8 @@ use crate::{
 ///
 /// Files ignored by nested `.gitignore` rules or dot directories are skipped.
 /// Index failures for individual files are logged as warnings rather than
-/// aborting the scan. Returns whether at least one file was indexed or removed.
+/// aborting the scan. Retains unseen indexed files when traversal is incomplete.
+/// Returns whether at least one file was indexed or removed.
 pub async fn scan_project(
     walk_root: &Path,
     project_root: &Path,
@@ -30,68 +31,90 @@ pub async fn scan_project(
 ) -> Result<bool> {
     tracing::info!(walk_root = %walk_root.display(), project_root = %project_root.display(), "starting project scan");
     let indexed_mtimes = store.indexed_file_mtimes().await?;
+    let scan_root = walk_root.to_path_buf();
+    let root = project_root.to_path_buf();
+
+    // ponytail: Collecting metadata before bounded indexing; streaming if path memory becomes limiting
+    let (files, skipped, unseen, walk_complete) = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        let mut skipped = 0usize;
+        let mut walk_complete = true;
+        let filter_root = root.clone();
+        let mut walk = WalkBuilder::new(&scan_root);
+        walk.follow_links(false)
+            .hidden(false)
+            .parents(true)
+            .ignore(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
+            .require_git(false)
+            .filter_entry(move |e| {
+                !has_dot_dir_component(
+                    &filter_root,
+                    e.path(),
+                    e.file_type().is_some_and(|file_type| file_type.is_dir()),
+                )
+            });
+
+        for entry in walk.build() {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    walk_complete = false;
+                    tracing::warn!(error = %e, "walk error; skipping entry");
+                    continue;
+                }
+            };
+            if let Some(error) = entry.error() {
+                walk_complete = false;
+                tracing::warn!(file = %entry.path().display(), %error, "walk entry error; ignore rules may be incomplete");
+            }
+            if !entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_file())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Some(lang) = parser::language_from_path(path) else {
+                continue;
+            };
+            let Some(rel) = to_rel(path, &root) else {
+                continue;
+            };
+            seen.insert(rel.clone());
+            let mtime = match entry_mtime(&entry) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(file = %rel, error = %e, "mtime read failed; skipping");
+                    continue;
+                }
+            };
+            if indexed_mtimes.get(&rel) == Some(&mtime) {
+                skipped += 1;
+                continue;
+            }
+            files.push((path.to_path_buf(), rel, lang, mtime));
+        }
+
+        let scope_rel = to_rel(&scan_root, &root);
+        let unseen: Vec<_> = indexed_mtimes
+            .into_keys()
+            .filter(|rel| rel_in_scan_scope(rel, scope_rel.as_deref()) && !seen.contains(rel))
+            .collect();
+        (files, skipped, unseen, walk_complete)
+    })
+    .await
+    .context("project traversal task failed; unseen indexed files retained")?;
+
     let mut indexed = 0usize;
-    let mut skipped = 0usize;
     let mut tasks = JoinSet::new();
-    let mut seen = HashSet::new();
     let max_in_flight = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-
-    let filter_root = project_root.to_path_buf();
-    let mut walk = WalkBuilder::new(walk_root);
-    walk.follow_links(false)
-        .hidden(false)
-        .parents(true)
-        .ignore(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(false)
-        .require_git(false)
-        .filter_entry(move |e| {
-            !has_dot_dir_component(
-                &filter_root,
-                e.path(),
-                e.file_type().is_some_and(|file_type| file_type.is_dir()),
-            )
-        });
-
-    for entry in walk.build() {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::warn!(error = %e, "walk error; skipping entry");
-                continue;
-            }
-        };
-        if !entry
-            .file_type()
-            .is_some_and(|file_type| file_type.is_file())
-        {
-            continue;
-        }
-        let path = entry.path();
-        let Some(lang) = parser::language_from_path(path) else {
-            continue;
-        };
-        let Some(rel) = to_rel(path, project_root) else {
-            continue;
-        };
-        seen.insert(rel.clone());
-        let mtime = match entry_mtime(&entry) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(file = %rel, error = %e, "mtime read failed; skipping");
-                continue;
-            }
-        };
-
-        if indexed_mtimes.get(&rel) == Some(&mtime) {
-            skipped += 1;
-            continue;
-        }
-
-        let path = path.to_path_buf();
+    for (path, rel, lang, mtime) in files {
         let store = Arc::clone(store);
         tasks.spawn(async move {
             let result = index_one(&path, &rel, lang, mtime, &store).await;
@@ -106,17 +129,24 @@ pub async fn scan_project(
         collect_scan_task(&mut tasks, &mut indexed).await;
     }
 
-    // Removing indexed files no longer present in scan scope
-    let scope_rel = to_rel(walk_root, project_root);
+    // Removing unseen indexed files only after complete traversal
     let mut removed = 0usize;
-    for rel in indexed_mtimes.keys() {
-        if rel_in_scan_scope(rel, scope_rel.as_deref()) && !seen.contains(rel) {
-            store.delete_file(rel).await?;
+    if walk_complete {
+        for rel in unseen {
+            store.delete_file(&rel).await?;
             removed += 1;
         }
+    } else {
+        tracing::warn!(walk_root = %walk_root.display(), "skipping index pruning because traversal was incomplete; unseen indexed files retained");
     }
 
-    tracing::info!(indexed, skipped, removed, "project scan complete");
+    tracing::info!(
+        indexed,
+        skipped,
+        removed,
+        walk_complete,
+        "project scan finished"
+    );
     Ok(indexed > 0 || removed > 0)
 }
 
@@ -193,15 +223,15 @@ pub async fn refresh_embeddings(
     store: &Arc<GraphStore>,
     embedding: &EmbeddingService,
 ) -> Result<usize> {
-    let pending = store.pending_embedding_inputs().await?;
+    let mut pending = store.pending_embedding_inputs().await?.into_iter();
     let mut stored = 0usize;
-    for batch in pending.chunks(embedding.batch_size()) {
-        let ids: Vec<i64> = batch.iter().map(|(node_id, _)| *node_id).collect();
-        let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
+    while pending.len() > 0 {
+        let (node_ids, texts): (Vec<_>, Vec<_>) =
+            pending.by_ref().take(embedding.batch_size()).unzip();
         let vectors = embedding.embed_batch_owned(texts).await?;
         stored += vectors.len();
         store
-            .insert_embeddings(ids.into_iter().zip(vectors).collect())
+            .insert_embeddings(node_ids.into_iter().zip(vectors).collect())
             .await?;
     }
     tracing::info!(stored, "semantic embedding refresh complete");
@@ -683,6 +713,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_project_retains_indexed_files_after_walk_error() {
+        let project = tempfile::TempDir::new().unwrap();
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let src_dir = project.path().join("src");
+        std::fs::create_dir(&src_dir).unwrap();
+        std::fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
+        assert!(
+            scan_project(&src_dir, project.path(), &store)
+                .await
+                .unwrap()
+        );
+        let indexed = store.indexed_file_mtimes().await.unwrap();
+
+        // Triggering a deterministic walk error without permission or process changes
+        std::fs::remove_dir_all(&src_dir).unwrap();
+        assert!(
+            !scan_project(&src_dir, project.path(), &store)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.indexed_file_mtimes().await.unwrap(), indexed);
+        assert!(!store.file_symbols("src/main.rs").await.unwrap().is_empty());
+
+        // Restoring complete traversal before pruning the deleted file
+        std::fs::create_dir(&src_dir).unwrap();
+        assert!(
+            scan_project(&src_dir, project.path(), &store)
+                .await
+                .unwrap()
+        );
+        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn scan_project_removes_deleted_files_in_scope() {
         let workspace = tempfile::TempDir::new().unwrap();
         let project = workspace.path().join("project");
@@ -691,16 +760,24 @@ mod tests {
         std::fs::create_dir_all(&src_dir).unwrap();
         let main_path = src_dir.join("main.rs");
         std::fs::write(&main_path, "fn main() {}\n").unwrap();
+        std::fs::write(project.join("outside.rs"), "fn outside() {}\n").unwrap();
 
         let store = Arc::new(
             GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
                 .await
                 .unwrap(),
         );
-        scan_project(&project, &project, &store).await.unwrap();
+        assert!(scan_project(&project, &project, &store).await.unwrap());
         std::fs::remove_file(main_path).unwrap();
-        scan_project(&project, &project, &store).await.unwrap();
+        assert!(scan_project(&src_dir, &project, &store).await.unwrap());
 
-        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+        let files: HashSet<_> = store
+            .indexed_file_mtimes()
+            .await
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(files, HashSet::from(["outside.rs".to_owned()]));
+        assert!(!scan_project(&project, &project, &store).await.unwrap());
     }
 }

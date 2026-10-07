@@ -158,55 +158,77 @@ async fn watch_loop(
 async fn process_batch(
     root: &Path,
     store: &Arc<GraphStore>,
-    ignores: &IgnoreMatcher,
+    ignores: &Arc<IgnoreMatcher>,
     paths: Vec<PathBuf>,
 ) -> bool {
-    let mut jobs: Vec<(String, Language, i64, ParseResult)> = Vec::new();
-    let mut changed = false;
-
-    for path in paths {
-        let Some(rel) = project::to_rel(&path, root) else {
-            continue;
-        };
-        // Skipping events under ignore rules; the initial scan prunes these,
-        // but notify events do not.
-        if ignores.is_ignored(&path, false) {
-            continue;
-        }
-        let Some(lang) = parser::language_from_path(&path) else {
-            continue;
-        };
-
-        if !path.exists() {
-            // File removed: deleting its index entry
-            match store.delete_file(&rel).await {
-                Ok(()) => {
-                    tracing::debug!(file = %rel, "removed from index");
-                    changed = true;
+    let root = root.to_path_buf();
+    let ignores = Arc::clone(ignores);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let mut jobs: Vec<(String, Language, i64, ParseResult)> = Vec::new();
+        let mut removed = Vec::new();
+        for path in paths {
+            let Some(rel) = project::to_rel(&path, &root) else {
+                continue;
+            };
+            let Some(lang) = parser::language_from_path(&path) else {
+                continue;
+            };
+            let exists = match path.try_exists() {
+                Ok(exists) => exists,
+                Err(error) => {
+                    tracing::warn!(file = %rel, %error, "existence check failed; skipping watcher path and retaining index entries");
+                    continue;
                 }
-                Err(e) => tracing::warn!(file = %rel, error = %e, "delete_file failed"),
+            };
+            // Skipping ignored events while scans reconcile changed ignore rules
+            if ignores.is_ignored(&path, false) {
+                continue;
             }
-            continue;
+            if !exists {
+                removed.push(rel);
+                continue;
+            }
+
+            let mtime = match project::file_mtime(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(file = %rel, error = %e, "mtime read failed");
+                    continue;
+                }
+            };
+            let source = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(file = %rel, error = %e, "read failed");
+                    continue;
+                }
+            };
+
+            // Preparing parsed files before the indexing transaction
+            let result = parser::parse_file(&source, &rel, lang);
+            jobs.push((rel, lang, mtime, result));
         }
+        (jobs, removed)
+    })
+    .await;
+    let (jobs, removed) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::warn!(%error, "watcher batch preparation task failed; retaining index entries");
+            return false;
+        }
+    };
 
-        let mtime = match project::file_mtime(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(file = %rel, error = %e, "mtime read failed");
-                continue;
+    // Applying confirmed removals outside the blocking preparation task
+    let mut changed = false;
+    for rel in removed {
+        match store.delete_file(&rel).await {
+            Ok(()) => {
+                tracing::debug!(file = %rel, "removed from index");
+                changed = true;
             }
-        };
-        let source = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(file = %rel, error = %e, "read failed");
-                continue;
-            }
-        };
-
-        // Parsing off the DB path; the write itself happens once below
-        let result = parser::parse_file(&source, &rel, lang);
-        jobs.push((rel, lang, mtime, result));
+            Err(e) => tracing::warn!(file = %rel, error = %e, "delete_file failed"),
+        }
     }
 
     if !jobs.is_empty() {
@@ -232,17 +254,43 @@ async fn process_batch(
 async fn process_removed_dirs(
     root: &Path,
     store: &Arc<GraphStore>,
-    ignores: &IgnoreMatcher,
+    ignores: &Arc<IgnoreMatcher>,
     paths: Vec<PathBuf>,
 ) -> bool {
-    let mut changed = false;
-    for path in paths {
-        if path.exists() || ignores.is_ignored(&path, true) {
-            continue;
+    let root = root.to_path_buf();
+    let ignores = Arc::clone(ignores);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let mut removed = Vec::new();
+        for path in paths {
+            let Some(rel) = project::to_rel(&path, &root) else {
+                continue;
+            };
+            match path.try_exists() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(dir = %rel, %error, "existence check failed; skipping watcher directory and retaining index entries");
+                    continue;
+                }
+            }
+            if !ignores.is_ignored(&path, true) {
+                removed.push(rel);
+            }
         }
-        let Some(rel) = project::to_rel(&path, root) else {
-            continue;
-        };
+        removed
+    })
+    .await;
+    let removed = match prepared {
+        Ok(removed) => removed,
+        Err(error) => {
+            tracing::warn!(%error, "watcher directory preparation task failed; retaining index entries");
+            return false;
+        }
+    };
+
+    // Removing confirmed directory prefixes outside the blocking preparation task
+    let mut changed = false;
+    for rel in removed {
         match store.delete_files_under_prefix(&rel).await {
             Ok(0) => {}
             Ok(removed) => {
@@ -265,7 +313,7 @@ mod tests {
     };
     use tokio::sync::{Mutex, mpsc};
 
-    use super::{IgnoreMatcher, watch_loop};
+    use super::{IgnoreMatcher, process_batch, process_removed_dirs, watch_loop};
     use crate::{
         db::{GraphStore, LeaderGuard},
         indexer::project,
@@ -318,6 +366,63 @@ mod tests {
             rx,
         ));
         (store, ignores, tx)
+    }
+
+    #[tokio::test]
+    async fn missing_files_and_directories_remove_index_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        let removed_dir = root.join("nested");
+        let source = root.join("source.rs");
+        std::fs::create_dir_all(&removed_dir).unwrap();
+        std::fs::write(&source, "fn source() {}\n").unwrap();
+        std::fs::write(removed_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
+        let store = Arc::new(
+            GraphStore::open(&dir.path().join("graph.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
+        let ignores = Arc::new(IgnoreMatcher::new(&root));
+        assert!(project::scan_project(&root, &root, &store).await.unwrap());
+
+        std::fs::remove_file(&source).unwrap();
+        std::fs::remove_dir_all(&removed_dir).unwrap();
+        assert!(process_batch(&root, &store, &ignores, vec![source]).await);
+        assert!(process_removed_dirs(&root, &store, &ignores, vec![removed_dir]).await);
+        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_errors_retain_file_and_directory_index_entries() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        let removed_dir = root.join("nested");
+        let source = root.join("source.rs");
+        std::fs::create_dir_all(&removed_dir).unwrap();
+        std::fs::write(&source, "fn source() {}\n").unwrap();
+        std::fs::write(removed_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
+        let store = Arc::new(
+            GraphStore::open(&dir.path().join("graph.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
+        let ignores = Arc::new(IgnoreMatcher::new(&root));
+        assert!(project::scan_project(&root, &root, &store).await.unwrap());
+        let indexed = store.indexed_file_mtimes().await.unwrap();
+
+        // Triggering filesystem errors with local symlink loops instead of permission changes
+        std::fs::remove_file(&source).unwrap();
+        symlink("source.rs", &source).unwrap();
+        std::fs::remove_dir_all(&removed_dir).unwrap();
+        symlink("nested", &removed_dir).unwrap();
+        assert!(source.try_exists().is_err());
+        assert!(removed_dir.try_exists().is_err());
+        assert!(!process_batch(&root, &store, &ignores, vec![source]).await);
+        assert!(!process_removed_dirs(&root, &store, &ignores, vec![removed_dir]).await);
+        assert_eq!(store.indexed_file_mtimes().await.unwrap(), indexed);
     }
 
     #[tokio::test]
