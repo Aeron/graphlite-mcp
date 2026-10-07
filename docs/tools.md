@@ -28,7 +28,12 @@ Forces a fresh scan of the project or a source path under the selected
 project root. Call-graph resolution runs only when the scan changes the graph.
 Pending semantic embeddings refresh whenever semantic search is enabled, even
 when the scan is unchanged. Incremental scans use nanosecond mtimes. Returns
-updated counts as a compact TOON object.
+updated counts as a compact TOON object. Incomplete walks retain unseen indexed
+files instead of treating filesystem errors as deletions. The next complete scan
+reconciles removed and ignored files.
+
+Existing databases invalidate Rust file mtimes once to refresh corrected public
+and multiline import targets on the next scan. Go and Python files remain current.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
 worker that owns project maintenance. Direct `tool index` exits with an error

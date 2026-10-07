@@ -86,6 +86,8 @@ const MIGRATIONS: &[&[&str]] = &[
     ],
     // v5 to v6: nanosecond mtimes and corrected Rust inline-module method FQNs
     &["update files set mtime = -1"],
+    // v6 to v7: corrected Rust public and multiline import targets
+    &["update files set mtime = -1 where language = 'rust'"],
 ];
 
 /// Applies pending migrations and model metadata in one immediate transaction.
@@ -315,6 +317,45 @@ mod tests {
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
             -1
+        );
+    }
+
+    #[tokio::test]
+    async fn rust_import_migration_invalidates_only_rust_files_once() {
+        let conn = mem_conn().await;
+        for statements in &MIGRATIONS[..6] {
+            for statement in *statements {
+                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
+                    .await
+                    .unwrap();
+            }
+        }
+        conn.execute("pragma user_version = 6", ()).await.unwrap();
+        conn.execute("insert into files (path, language, mtime) values ('lib.rs', 'rust', 123), ('lib.go', 'go', 123), ('lib.py', 'python', 123)", ()).await.unwrap();
+        run(&conn, "test-model", 2).await.unwrap();
+        let mut rows = conn
+            .query("select language, mtime from files order by language", ())
+            .await
+            .unwrap();
+        for (language, mtime) in [("go", 123), ("python", 123), ("rust", -1)] {
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), language);
+            assert_eq!(row.get::<i64>(1).unwrap(), mtime);
+        }
+        drop(rows);
+
+        // Retaining fresh index state when the migration has already run
+        conn.execute("update files set mtime = 456 where language = 'rust'", ())
+            .await
+            .unwrap();
+        run(&conn, "test-model", 2).await.unwrap();
+        let mut rows = conn
+            .query("select mtime from files where language = 'rust'", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            456
         );
     }
 
