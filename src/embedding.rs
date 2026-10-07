@@ -1,10 +1,13 @@
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::{
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use fastembed::{EmbeddingModel as FastEmbeddingModel, TextEmbedding, TextInitOptions};
 use tokio::sync::OnceCell;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
 use crate::config::EmbeddingModel;
 
@@ -22,11 +25,11 @@ pub struct EmbeddingService {
 
 impl EmbeddingService {
     /// Creates a lazy service with a model-aware batch cap.
-    pub fn new(model: EmbeddingModel, cache_dir: PathBuf, max_batch_size: usize) -> Self {
+    pub fn new(model: EmbeddingModel, cache_dir: PathBuf, max_batch_size: NonZeroUsize) -> Self {
         EmbeddingService {
             model_kind: model.into(),
             cache_dir,
-            batch_size: model.max_batch_size().min(max_batch_size),
+            batch_size: model.max_batch_size().min(max_batch_size.get()),
             cell: Arc::new(OnceCell::new()),
         }
     }
@@ -54,10 +57,10 @@ impl EmbeddingService {
                             .with_show_download_progress(false);
                         TextEmbedding::try_new(opts)
                             .map(|m| Arc::new(Mutex::new(m)))
-                            .map_err(|e| anyhow!("embedding: {e}"))
+                            .context("embedding model initialization failed")
                     })
                     .await
-                    .map_err(|e| anyhow!("embedding join: {e}"))?
+                    .context("embedding initialization task failed")?
                 }
             })
             .await
@@ -73,7 +76,7 @@ impl EmbeddingService {
             let mut guard = model.lock().expect("embedding mutex poisoned");
             let embeddings = guard
                 .embed(&texts, Some(batch_size))
-                .map_err(|e| anyhow!("embedding: {e}"))?;
+                .context("embedding inference failed")?;
             if embeddings.len() != expected {
                 return Err(anyhow!(
                     "embedding returned {} vectors for {} inputs",
@@ -84,7 +87,7 @@ impl EmbeddingService {
             Ok(embeddings)
         })
         .await
-        .map_err(|e| anyhow!("embedding join: {e}"))?
+        .context("embedding inference task failed")?
     }
 
     /// Embeds one owned string and returns its raw float vector.
@@ -102,13 +105,21 @@ mod tests {
 
     #[test]
     fn effective_batch_size_uses_model_tier() {
-        let service = EmbeddingService::new(EmbeddingModel::M3, PathBuf::new(), 128);
+        let service = EmbeddingService::new(
+            EmbeddingModel::M3,
+            PathBuf::new(),
+            NonZeroUsize::new(128).unwrap(),
+        );
         assert_eq!(service.batch_size(), 8);
     }
 
     #[test]
     fn effective_batch_size_uses_user_cap() {
-        let service = EmbeddingService::new(EmbeddingModel::Small, PathBuf::new(), 16);
+        let service = EmbeddingService::new(
+            EmbeddingModel::Small,
+            PathBuf::new(),
+            NonZeroUsize::new(16).unwrap(),
+        );
         assert_eq!(service.batch_size(), 16);
     }
 }

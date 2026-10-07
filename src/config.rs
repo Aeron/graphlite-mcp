@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, path::PathBuf, sync::Mutex};
+use std::{fs::OpenOptions, num::NonZeroUsize, path::PathBuf, sync::Mutex};
 
 use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -83,11 +83,10 @@ pub struct Config {
     #[arg(
         long = "embedding-max-batch-size",
         env = "GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE",
-        default_value_t = 128,
-        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
+        default_value = "128",
         global = true
     )]
-    pub embedding_max_batch_size: usize,
+    pub embedding_max_batch_size: NonZeroUsize,
 
     /// Directory for cached embedding model files.
     #[arg(
@@ -344,7 +343,7 @@ mod tests {
             watch: true,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
-            embedding_max_batch_size: 128,
+            embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
             embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
@@ -361,7 +360,7 @@ mod tests {
             watch: true,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
-            embedding_max_batch_size: 128,
+            embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
             embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,

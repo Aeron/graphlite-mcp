@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::ErrorKind,
+    num::NonZeroUsize,
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -41,7 +42,7 @@ pub(crate) struct ProjectSpec {
     watch: bool,
     no_semantic_search: bool,
     embedding_model: EmbeddingModel,
-    embedding_max_batch_size: usize,
+    embedding_max_batch_size: NonZeroUsize,
     embedding_cache_dir: PathBuf,
 }
 
@@ -127,9 +128,14 @@ struct SharedEmbedding {
 }
 
 impl SharedEmbedding {
-    fn compatible(&self, cache_dir: &Path, model: EmbeddingModel, batch_size: usize) -> bool {
+    fn compatible(
+        &self,
+        cache_dir: &Path,
+        model: EmbeddingModel,
+        batch_size: NonZeroUsize,
+    ) -> bool {
         self.cache_dir == cache_dir
-            && self.service.batch_size() == model.max_batch_size().min(batch_size)
+            && self.service.batch_size() == model.max_batch_size().min(batch_size.get())
     }
 }
 
@@ -407,7 +413,7 @@ impl Remote {
             }
 
             if let Some(guard) = WorkerGuard::try_acquire(&self.paths.lock)? {
-                start_worker(&self.paths, guard).await?;
+                start_worker(&self.paths, guard)?;
                 continue;
             }
             if started.elapsed() >= CONNECT_TIMEOUT {
@@ -439,7 +445,7 @@ impl Remote {
     }
 }
 
-async fn start_worker(paths: &WorkerPaths, guard: WorkerGuard) -> Result<()> {
+fn start_worker(paths: &WorkerPaths, guard: WorkerGuard) -> Result<()> {
     match std::fs::symlink_metadata(&paths.socket) {
         Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&paths.socket)?,
         Ok(_) => bail!(
@@ -584,6 +590,16 @@ mod tests {
         serving.await.unwrap().unwrap();
     }
 
+    #[test]
+    fn project_spec_rejects_zero_embedding_batch_size() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let mut value = serde_json::to_value(spec(project.path(), db_dir.path())).unwrap();
+        assert_eq!(value["embedding_max_batch_size"], 128);
+        value["embedding_max_batch_size"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<ProjectSpec>(value).is_err());
+    }
+
     #[tokio::test]
     async fn registry_reuses_project_handle() {
         let project = tempdir().unwrap();
@@ -647,7 +663,7 @@ mod tests {
             watch: false,
             no_semantic_search: true,
             embedding_model: EmbeddingModel::JinaCode,
-            embedding_max_batch_size: 128,
+            embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
             embedding_cache_dir: db_dir.join("cache"),
         }
     }

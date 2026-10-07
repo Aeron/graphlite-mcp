@@ -334,6 +334,18 @@ mod tests {
     }
 
     #[test]
+    fn embedding_batch_size_requires_positive_value() {
+        let cli =
+            Cli::try_parse_from(["graphlite-mcp", "serve", "--embedding-max-batch-size", "1"])
+                .unwrap();
+        assert_eq!(cli.config.embedding_max_batch_size.get(), 1);
+        assert!(
+            Cli::try_parse_from(["graphlite-mcp", "serve", "--embedding-max-batch-size", "0"])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn parses_global_options_after_nested_subcommands() {
         let cli = Cli::try_parse_from([
             "graphlite-mcp",
