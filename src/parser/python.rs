@@ -39,7 +39,7 @@ fn walk_module(
             }
             "decorated_definition" => {
                 // Peeling off decorators to reach the actual definition
-                handle_decorated(src, child, file, container_fqn, result);
+                handle_decorated(src, child, file, container_fqn, NodeKind::Fn, result);
             }
             "import_statement" => {
                 handle_import(src, child, file, result);
@@ -68,7 +68,7 @@ fn handle_function(
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind,
-        name,
+        name: name.to_owned(),
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
@@ -97,7 +97,7 @@ fn handle_class(
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Class,
-        name: name.clone(),
+        name: name.to_owned(),
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
@@ -118,7 +118,7 @@ fn handle_class(
                     handle_function(src, child, &fqn, NodeKind::Method, result);
                 }
                 "decorated_definition" => {
-                    handle_decorated(src, child, file, &fqn, result);
+                    handle_decorated(src, child, file, &fqn, NodeKind::Method, result);
                 }
                 _ => {}
             }
@@ -131,6 +131,7 @@ fn handle_decorated(
     node: Node<'_>,
     file: &str,
     container_fqn: &str,
+    kind: NodeKind,
     result: &mut ParseResult,
 ) {
     // decorated_definition has field "definition" pointing to the inner fn/class
@@ -138,17 +139,6 @@ fn handle_decorated(
         let first_new_node = result.nodes.len();
         match inner.kind() {
             "function_definition" => {
-                // Using Method if inside a class container, Fn otherwise
-                let is_in_class = container_fqn != file
-                    && result
-                        .nodes
-                        .iter()
-                        .any(|n| n.fqn == container_fqn && n.kind == NodeKind::Class);
-                let kind = if is_in_class {
-                    NodeKind::Method
-                } else {
-                    NodeKind::Fn
-                };
                 handle_function(src, inner, container_fqn, kind, result);
             }
             "class_definition" => {

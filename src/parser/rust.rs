@@ -80,11 +80,11 @@ fn handle_named_item(
     if name.is_empty() || name == "_" {
         return;
     }
-    let fqn = make_fqn(container_fqn, &name);
+    let fqn = make_fqn(container_fqn, name);
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind,
-        name,
+        name: name.to_owned(),
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
@@ -108,11 +108,11 @@ fn handle_mod(
     if name.is_empty() {
         return;
     }
-    let fqn = make_fqn(container_fqn, &name);
+    let fqn = make_fqn(container_fqn, name);
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Mod,
-        name: name.clone(),
+        name: name.to_owned(),
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
@@ -137,7 +137,7 @@ fn handle_impl(src: &[u8], node: Node<'_>, container_fqn: &str, result: &mut Par
     // Trait impls qualify method FQNs by trait so methods sharing a name across
     // impls of one type (e.g. Display::fmt vs Debug::fmt on Foo) stay distinct;
     // inherent impls keep the plain container::Type::method form
-    let trait_name = strip_generics(&field_text(node, "trait", src));
+    let trait_name = strip_generics(field_text(node, "trait", src));
     let method_prefix = if trait_name.is_empty() {
         type_fqn.clone()
     } else {
@@ -155,11 +155,11 @@ fn handle_impl(src: &[u8], node: Node<'_>, container_fqn: &str, result: &mut Par
             if name.is_empty() || name == "_" {
                 continue;
             }
-            let fqn = make_fqn(&method_prefix, &name);
+            let fqn = make_fqn(&method_prefix, name);
             let pos = child.start_position();
             result.nodes.push(ParsedNode {
                 kind: NodeKind::Method,
-                name,
+                name: name.to_owned(),
                 fqn: fqn.clone(),
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
@@ -176,7 +176,7 @@ fn handle_impl(src: &[u8], node: Node<'_>, container_fqn: &str, result: &mut Par
 }
 
 fn impl_type_fqn(src: &[u8], node: Node<'_>, container_fqn: &str) -> Option<String> {
-    let type_name = strip_generics(&field_text(node, "type", src));
+    let type_name = strip_generics(field_text(node, "type", src));
     if type_name.is_empty() {
         return None;
     }
@@ -201,7 +201,7 @@ fn impl_type_fqn(src: &[u8], node: Node<'_>, container_fqn: &str) -> Option<Stri
             }
         }
     }
-    let container = match imported_scope.as_deref() {
+    let container = match imported_scope {
         Some("super") => container_fqn
             .rsplit_once("::")
             .map_or(container_fqn, |(parent, _)| parent),
@@ -212,20 +212,14 @@ fn impl_type_fqn(src: &[u8], node: Node<'_>, container_fqn: &str) -> Option<Stri
 }
 
 fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
-    // Capturing the full use path text for the import edge target
-    let raw = node_text(node, src);
-    // Stripping "use " prefix, trailing ";", whitespace, and optional "{...}" wildcards
-    let path = raw
-        .trim_start_matches("use ")
-        .trim_end_matches(';')
-        .trim()
-        .to_owned();
+    // Capturing the argument without visibility, the use keyword, or the semicolon
+    let path = field_text(node, "argument", src);
     if path.is_empty() {
         return;
     }
     result.edges.push(ParsedEdge {
         from_fqn: file.to_owned(),
-        to_fqn: path,
+        to_fqn: path.to_owned(),
         kind: EdgeKind::Imports,
     });
 }
@@ -279,7 +273,7 @@ fn walk_for_calls(
                 };
                 // Mirroring handle_impl's trait-qualified prefix so a caller
                 // inside a trait method matches its node FQN
-                let trait_name = strip_generics(&field_text(child, "trait", src));
+                let trait_name = strip_generics(field_text(child, "trait", src));
                 let impl_fqn = if trait_name.is_empty() {
                     type_fqn
                 } else {
@@ -473,6 +467,18 @@ mod tests {
     }
 
     #[test]
+    fn leading_comment_cap_preserves_multibyte_boundaries_and_order() {
+        for (count, suffix) in [(495, "\n/"), (496, "\n"), (497, ""), (498, "")] {
+            let src = format!("// {}\n// Last\nfn run() {{}}", "\u{e9}".repeat(count));
+            let r = parse_rust(&src, "src/lib.rs");
+            let node = r.nodes.iter().find(|n| n.name == "run").unwrap();
+            let expected = format!("// {}{suffix}", "\u{e9}".repeat(count.min(497)));
+            assert_eq!(expected.chars().count(), 500);
+            assert_eq!(node.content, format!("{expected}\nfn run() {{}}"));
+        }
+    }
+
+    #[test]
     fn impl_method_content_includes_leading_comments() {
         let src = "struct Task;\nimpl Task {\n    /// Runs one task\n    fn run(&self) {}\n}";
         let r = parse_rust(src, "src/lib.rs");
@@ -591,7 +597,43 @@ mod tests {
             .find(|e| e.kind == EdgeKind::Imports)
             .unwrap();
         assert_eq!(import.from_fqn, "src/lib.rs");
-        assert!(import.to_fqn.contains("HashMap"));
+        assert_eq!(import.to_fqn, "std::collections::HashMap");
+    }
+
+    #[test]
+    fn public_and_multiline_use_declarations_preserve_exact_targets() {
+        for (source, target) in [
+            (
+                "pub use std::collections::HashMap;",
+                "std::collections::HashMap",
+            ),
+            (
+                "pub(crate) use std::collections::HashMap;",
+                "std::collections::HashMap",
+            ),
+            (
+                "use\n    std::collections::HashMap\n;",
+                "std::collections::HashMap",
+            ),
+            (
+                "pub use\n    std::collections::HashMap\n;",
+                "std::collections::HashMap",
+            ),
+            (
+                "pub use std::{\n    fmt,\n    io,\n};",
+                "std::{\n    fmt,\n    io,\n}",
+            ),
+        ] {
+            let r = parse_rust(source, "src/lib.rs");
+            let imports: Vec<_> = r
+                .edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Imports)
+                .collect();
+            assert_eq!(imports.len(), 1, "{source}");
+            assert_eq!(imports[0].from_fqn, "src/lib.rs");
+            assert_eq!(imports[0].to_fqn, target, "{source}");
+        }
     }
 
     #[test]

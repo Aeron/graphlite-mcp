@@ -37,11 +37,10 @@ pub(super) fn parse_tree(
 }
 
 /// Extracts the text of a named child field from a tree-sitter node.
-pub(super) fn field_text(node: Node<'_>, field: &str, src: &[u8]) -> String {
+pub(super) fn field_text<'a>(node: Node<'_>, field: &str, src: &'a [u8]) -> &'a str {
     node.child_by_field_name(field)
         .and_then(|n| n.utf8_text(src).ok())
         .unwrap_or("")
-        .to_owned()
 }
 
 /// Returns the UTF-8 text slice for a node.
@@ -81,12 +80,15 @@ pub(super) fn node_text_with_leading_comments(
     }
 
     // Keeping opening prose because documentation summaries usually lead
-    let leading: String = comments
-        .join("\n")
-        .chars()
+    let mut content: String = comments
+        .into_iter()
+        .flat_map(|comment| std::iter::once('\n').chain(comment.chars()))
+        .skip(1)
         .take(MAX_LEADING_COMMENT_CHARS)
         .collect();
-    format!("{leading}\n{}", node_text(node, src))
+    content.push('\n');
+    content.push_str(node_text(node, src));
+    content
 }
 
 /// Returns the file stem (base name without extension) from a relative path.
@@ -123,5 +125,23 @@ pub fn parse_file(source: &str, rel_path: &str, language: Language) -> ParseResu
         Language::Rust => parse_rust(source, rel_path),
         Language::Go => parse_go(source, rel_path),
         Language::Python => parse_python(source, rel_path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{field_text, parse_tree};
+
+    #[test]
+    fn field_text_borrows_source_independently_of_tree() {
+        let source = "fn run() {}";
+        let name: &str = {
+            let tree = parse_tree(source, tree_sitter_rust::LANGUAGE.into()).unwrap();
+            let node = tree.root_node().named_child(0).unwrap();
+            assert_eq!(field_text(node, "missing", source.as_bytes()), "");
+            field_text(node, "name", source.as_bytes())
+        };
+        assert_eq!(name, "run");
+        assert_eq!(name.as_ptr(), source[3..].as_ptr());
     }
 }

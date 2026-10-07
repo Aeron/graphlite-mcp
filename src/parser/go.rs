@@ -58,7 +58,7 @@ fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRes
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Fn,
-        name,
+        name: name.to_owned(),
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
@@ -87,7 +87,7 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Method,
-        name,
+        name: name.to_owned(),
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
@@ -125,7 +125,7 @@ fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseRe
         let pos = spec.start_position();
         result.nodes.push(ParsedNode {
             kind,
-            name,
+            name: name.to_owned(),
             fqn: fqn.clone(),
             line: pos.row as u32 + 1,
             col: pos.column as u32,
