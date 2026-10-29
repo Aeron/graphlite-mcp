@@ -27,13 +27,29 @@ Run `graphlite-mcp --help` for Clap's own generated usage listing.
 | `--log-file` | `GRAPHLITE_LOG_FILE` | - | Write logs to file instead of stderr |
 | `--log-level` | `GRAPHLITE_LOG_LEVEL` | `info` | Minimum log level |
 
-Direct commands resolve `--project-path`, then `GRAPHLITE_PROJECT_PATH`,
-then the current working directory. For MCP sessions, local `file://` workspace
-roots are decoded before selecting a project; unsupported root schemes are
-skipped.
-
 After changing ignore rules, run `graph_index` without a path to reconcile
 indexed files with the current rules.
+
+## Project identity
+
+GraphLite and MemLite use the same resolution order: explicit CLI flag or env
+var, then the first usable local `file://` MCP root, then the current working
+directory. An explicit project path skips the MCP roots request entirely.
+Localhost authorities and percent-encoded UTF-8 names are supported; remote
+hosts, other schemes, malformed escapes, and URI queries or fragments are skipped.
+
+Relative paths become absolute before database hashing. Parent segments such
+as `/..` are resolved before hashing and validation, using filesystem resolution
+when possible and lexical normalization otherwise. Filesystem-root and home
+directory aliases, including symlinks, require `--allow-root true` or
+`--allow-home true`. Other symlink paths retain their existing database identity.
+Existing GraphLite databases keyed by a path containing `..` are not migrated;
+re-index the resolved project if needed.
+
+Both servers select one project, not an entire MCP root set. In multi-root
+workspaces, set a stable absolute `GRAPHLITE_PROJECT_PATH` to the repository
+GraphLite should index. Automatic selection can vary with the host's roots or
+working directory; changing the selected path selects a different database.
 
 ## Shared worker election
 

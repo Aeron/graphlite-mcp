@@ -1,4 +1,9 @@
-use std::{fs::OpenOptions, num::NonZeroUsize, path::PathBuf, sync::Mutex};
+use std::{
+    fs::OpenOptions,
+    num::NonZeroUsize,
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
 
 use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -239,9 +244,30 @@ impl Config {
         };
 
         let path = std::path::absolute(path)?;
+        // Resolving parent segments before validation to keep project identities stable
+        let path = if path.components().any(|part| part == Component::ParentDir) {
+            std::fs::canonicalize(&path).unwrap_or_else(|_| {
+                let mut normalized = PathBuf::new();
+                for component in path.components() {
+                    if component == Component::ParentDir {
+                        normalized.pop();
+                    } else {
+                        normalized.push(component);
+                    }
+                }
+                normalized
+            })
+        } else {
+            path
+        };
         let path = path.to_string_lossy().into_owned();
 
-        if !self.allow_root && path == "/" {
+        if !self.allow_root
+            && (path == "/"
+                || Path::new(&path)
+                    .canonicalize()
+                    .is_ok_and(|p| p == Path::new("/")))
+        {
             return Err(anyhow!(
                 "project path '/' is the filesystem root; \
                  use --allow-root to opt in, or set a real project directory \
@@ -316,6 +342,9 @@ fn local_file_uri_path(uri: &str) -> Option<String> {
             decoded.push(byte);
         }
     }
+    if decoded.contains(&0) {
+        return None;
+    }
     String::from_utf8(decoded).ok()
 }
 
@@ -324,9 +353,17 @@ fn absolute_path(path: PathBuf) -> PathBuf {
 }
 
 fn is_home_path(path: &str) -> bool {
-    dirs::home_dir()
-        .and_then(|h| h.to_str().map(|s| s == path))
-        .unwrap_or(false)
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let candidate = Path::new(path);
+    if candidate == home {
+        return true;
+    }
+    match (candidate.canonicalize(), home.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -470,11 +507,22 @@ mod tests {
     #[test]
     fn resolve_skips_unusable_file_root_uris() {
         let c = config_no_path();
-        let uris = vec![
-            "file://remote.example.com/project".into(),
-            "file:///bad%GG".into(),
-            "file:///project".into(),
-        ];
+        let uris = [
+            "",
+            "https://example.com/project",
+            "relative-project",
+            "file://",
+            "file://remote.example.com/project",
+            "file://localhost",
+            "file:///bad%",
+            "file:///bad%GG",
+            "file:///bad%FF",
+            "file:///bad%00",
+            "file:///project?query",
+            "file:///project#fragment",
+            "file:///project",
+        ]
+        .map(str::to_owned);
         assert_eq!(c.resolve_project_path(&uris).unwrap(), "/project");
     }
 
@@ -486,6 +534,80 @@ mod tests {
             c.resolve_project_path(&["https://example.com/project".into()])
                 .unwrap(),
             cwd.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_broad_path_aliases() {
+        for path in ["/", "/..", "/../..", "/missing-project/../.."] {
+            assert!(config(path).resolve_project_path(&[]).is_err(), "{path}");
+        }
+        let home = dirs::home_dir().unwrap();
+        for path in [
+            home.clone(),
+            home.join("."),
+            home.join("missing-project/.."),
+        ] {
+            assert!(
+                config(path.to_str().unwrap())
+                    .resolve_project_path(&[])
+                    .is_err(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rejects_broad_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        for target in [PathBuf::from("/"), dirs::home_dir().unwrap()] {
+            let link = tmp.path().join("broad");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(
+                config(link.to_str().unwrap())
+                    .resolve_project_path(&[])
+                    .is_err()
+            );
+            std::fs::remove_file(link).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_parent_aliases_share_database_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let direct = config(root.to_str().unwrap())
+            .resolve_project_path(&[])
+            .unwrap();
+        let alias = config(root.join("missing-project/..").to_str().unwrap())
+            .resolve_project_path(&[])
+            .unwrap();
+        assert_eq!(alias, direct);
+        assert_eq!(
+            config_no_path().db_path_for(&alias),
+            config_no_path().db_path_for(&direct)
+        );
+        let mut c = config("/..");
+        c.allow_root = true;
+        assert_eq!(c.resolve_project_path(&[]).unwrap(), "/");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_preserves_existing_symlink_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let target = root.join("project");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.join("alias");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert_eq!(
+            config(link.to_str().unwrap())
+                .resolve_project_path(&[])
+                .unwrap(),
+            link.to_str().unwrap()
         );
     }
 
