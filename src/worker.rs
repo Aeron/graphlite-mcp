@@ -379,9 +379,9 @@ impl Remote {
                         break;
                     }
                     Err(error) => {
-                        *self.failure.write().await = Some(error.to_string());
+                        *self.failure.write().await = Some(format!("{error:#}"));
                         self.changed.notify_waiters();
-                        tracing::warn!(%error, "shared worker reconnect failed");
+                        tracing::warn!(error = %format_args!("{error:#}"), "shared worker reconnect failed");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -406,7 +406,7 @@ impl Remote {
                 Ok(Ok(ConnectAttempt::Rejected(error))) => {
                     bail!("shared worker rejected project: {error}");
                 }
-                Ok(Err(error)) => last_error = error.to_string(),
+                Ok(Err(error)) => last_error = format!("{error:#}"),
                 Err(_) => {
                     last_error = format!("connection attempt exceeded {CONNECT_ATTEMPT_TIMEOUT:?}");
                 }
@@ -470,7 +470,7 @@ fn start_worker(paths: &WorkerPaths, guard: WorkerGuard) -> Result<()> {
                     let registry = Arc::clone(&registry);
                     tokio::spawn(async move {
                         if let Err(error) = serve_connection(stream, registry).await {
-                            tracing::warn!(%error, "shared worker session failed");
+                            tracing::warn!(error = %format_args!("{error:#}"), "shared worker session failed");
                         }
                     });
                 }
@@ -508,7 +508,7 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
             write_frame(
                 &mut stream,
                 &HandshakeResponse {
-                    error: Some(error.to_string()),
+                    error: Some(format!("{error:#}")),
                 },
             )
             .await?;
@@ -587,6 +587,38 @@ mod tests {
         );
 
         assert_eq!(response.error.as_deref(), Some(expected.as_str()));
+        serving.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_rejection_preserves_error_chain() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let project_spec = spec(project.path(), db_dir.path());
+        drop(
+            GraphStore::open(&project_spec.db_path, "other-model", 2)
+                .await
+                .unwrap(),
+        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let registry = Arc::new(Registry::default());
+        let serving = tokio::spawn(serve_connection(server, registry));
+
+        write_frame(
+            &mut client,
+            &Handshake {
+                protocol: WORKER_PROTOCOL,
+                project: project_spec,
+            },
+        )
+        .await
+        .unwrap();
+        let response: HandshakeResponse = read_frame(&mut client).await.unwrap();
+        let error = response.error.expect("expected project rejection");
+
+        assert!(error.contains("opening graph store"), "{error}");
+        assert!(error.contains("embedding model mismatch"), "{error}");
+        assert!(error.contains("other-model"), "{error}");
         serving.await.unwrap().unwrap();
     }
 
