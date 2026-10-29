@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use libsql::{Builder, Connection, Value};
+use libsql::{Builder, Connection, Database, Value};
 use tokio::sync::Mutex;
 
 use super::{
@@ -28,6 +28,7 @@ const VECTOR_INDEX_NAME: &str = "node_embeddings_embedding_idx";
 const MAX_EMBEDDING_CHARS: usize = 2_000;
 
 pub struct GraphStore {
+    db: Database,
     read_conn: Connection,
     write_conn: Mutex<Connection>,
 }
@@ -55,6 +56,7 @@ impl GraphStore {
         Self::configure_conn(&read_conn).await?;
 
         Ok(Self {
+            db,
             read_conn,
             write_conn: Mutex::new(write_conn),
         })
@@ -65,6 +67,15 @@ impl GraphStore {
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
         conn.execute("pragma foreign_keys = on", ()).await?;
         Ok(())
+    }
+
+    /// Opens an isolated deferred transaction for multi-query reads.
+    async fn read_transaction(&self) -> Result<libsql::Transaction> {
+        let conn = self.db.connect()?;
+        Self::configure_conn(&conn).await?;
+        Ok(conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Deferred)
+            .await?)
     }
 
     /// Replaces all nodes, edges, and call sites for `rel_path` with the parsed result.
@@ -380,13 +391,10 @@ impl GraphStore {
         if limit <= 0 {
             return Ok(Vec::new());
         }
-        if count(&self.read_conn, "select count(*) from node_embeddings").await? == 0
-            && count(
-                &self.read_conn,
-                "select count(*) from nodes where kind != 'file'",
-            )
-            .await?
-                > 0
+        let tx = self.read_transaction().await?;
+        let conn = &tx;
+        if count(conn, "select count(*) from node_embeddings").await? == 0
+            && count(conn, "select count(*) from nodes where kind != 'file'").await? > 0
         {
             return Err(anyhow!(
                 "semantic index is empty; run graph_index or tool index to build embeddings"
@@ -433,10 +441,7 @@ impl GraphStore {
             )
         };
 
-        let mut rows = self
-            .read_conn
-            .query(&sql, libsql::params_from_iter(params))
-            .await?;
+        let mut rows = conn.query(&sql, libsql::params_from_iter(params)).await?;
         let mut results = Vec::new();
         while let Some(row) = rows.next().await? {
             results.push((parse_node_row(&row)?, row.get(5)?));
@@ -493,7 +498,8 @@ impl GraphStore {
 
     /// Returns immediate in/out neighbors of the node identified by `fqn`.
     pub async fn neighbors(&self, fqn: &str, kind_filter: Option<EdgeKind>) -> Result<Neighbors> {
-        let conn = &self.read_conn;
+        let tx = self.read_transaction().await?;
+        let conn = &tx;
 
         // Collecting outgoing edges (to_fqn may be unresolved/external)
         let mut out_params = vec![Value::Text(fqn.to_owned())];
@@ -553,7 +559,8 @@ impl GraphStore {
         direction: TraverseDir,
         max_depth: u32,
     ) -> Result<TraverseResult> {
-        let conn = &self.read_conn;
+        let tx = self.read_transaction().await?;
+        let conn = &tx;
         let max_depth = max_depth.min(5);
 
         let Some(start) = get_node_by_fqn(conn, start_fqn).await? else {
@@ -649,7 +656,8 @@ impl GraphStore {
 
     /// Returns aggregate statistics for the code graph.
     pub async fn stats(&self) -> Result<GraphStats> {
-        let conn = &self.read_conn;
+        let tx = self.read_transaction().await?;
+        let conn = &tx;
 
         let total_nodes = count(conn, "select count(*) from nodes").await?;
         let total_edges = count(conn, "select count(*) from edges").await?;
@@ -1422,6 +1430,55 @@ mod tests {
         .unwrap();
 
         assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn graph_read_snapshot_survives_writer_commit_without_leaking() {
+        let (store, _dir) = sample_store().await;
+
+        // Establishing the snapshot before committing a deletion on the writer connection
+        let tx = store.read_transaction().await.unwrap();
+        let start = super::get_node_by_fqn(&tx, "src/lib.rs::Foo")
+            .await
+            .unwrap()
+            .unwrap();
+        store.delete_file("src/lib.rs").await.unwrap();
+
+        // Checking that overlapping public reads use independent current snapshots
+        assert!(store.read_conn.is_autocommit());
+        let (neighbors, traversal, stats, semantic) = tokio::join!(
+            store.neighbors("src/lib.rs::Foo", None),
+            store.traverse("src/lib.rs::Foo", TraverseDir::Both, 2),
+            store.stats(),
+            store.semantic_search(&[1.0, 0.0], Some(Language::Rust), None, 1),
+        );
+        let neighbors = neighbors.unwrap();
+        assert!(neighbors.outgoing.is_empty());
+        assert!(neighbors.incoming.is_empty());
+        let traversal = traversal.unwrap();
+        assert!(traversal.nodes.is_empty());
+        assert!(traversal.edges.is_empty());
+        let stats = stats.unwrap();
+        assert_eq!(
+            (stats.total_nodes, stats.total_edges, stats.total_files),
+            (0, 0, 0)
+        );
+        assert!(semantic.unwrap().is_empty());
+
+        // Hydrating discovered nodes and counts from the unchanged snapshot after the commit
+        let edges = super::get_edges_from(&tx, start.id).await.unwrap();
+        assert_eq!(
+            edges,
+            vec![("src/lib.rs::Foo::new".to_owned(), EdgeKind::Contains)]
+        );
+        let target = super::get_node_by_fqn(&tx, &edges[0].0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.kind, NodeKind::Method);
+        assert_eq!(count(&tx, "select count(*) from nodes").await.unwrap(), 3);
+        assert_eq!(count(&tx, "select count(*) from edges").await.unwrap(), 2);
         tx.rollback().await.unwrap();
     }
 
