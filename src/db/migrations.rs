@@ -1,94 +1,51 @@
 use anyhow::{Result, anyhow};
 
-// Each entry migrates version N to N+1 as a list of SQL statements
-// Existing entries stay immutable; new migrations append to the list
-const MIGRATIONS: &[&[&str]] = &[
-    // v0 -> v1: initial schema
-    &[
-        // Tracking indexed source files for staleness detection
-        "create table if not exists files (
-            path       text    primary key,
-            language   text    not null,
-            mtime      integer not null,
-            indexed_at integer not null,
-            node_count integer not null default 0,
-            edge_count integer not null default 0
-        )",
-        // Code symbol nodes: functions, types, modules, etc.
-        "create table if not exists nodes (
-            id         integer primary key autoincrement,
-            kind       text    not null,
-            name       text    not null,
-            fqn        text    not null,
-            file       text    not null,
-            line       integer not null,
-            col        integer not null default 0,
-            language   text    not null,
-            confidence text    not null default 'extracted',
-            indexed_at integer not null
-        )",
-        // Unique FQN constraint: each symbol appears once per project
-        "create unique index if not exists nodes_fqn_uq on nodes(fqn)",
-        // Supporting find-by-name lookups (prefix search)
-        "create index if not exists nodes_name_idx on nodes(name)",
-        // Supporting file_symbols queries
-        "create index if not exists nodes_file_idx on nodes(file)",
-        // Directed edges between nodes or to unresolved external FQNs
-        "create table if not exists edges (
-            id         integer primary key autoincrement,
-            from_id    integer not null references nodes(id) on delete cascade,
-            to_fqn     text    not null,
-            kind       text    not null,
-            confidence text    not null default 'extracted',
-            indexed_at integer not null
-        )",
-        // Supporting callers/callees and neighbor queries
-        "create index if not exists edges_from_idx on edges(from_id)",
-        // Supporting reverse lookups (who imports/calls this FQN?)
-        "create index if not exists edges_to_idx on edges(to_fqn)",
-    ],
-    // v1 -> v2: semantic code chunks and vector retrieval
-    &[
-        "alter table nodes add column content text not null default ''",
-        "create table node_embeddings (
-            node_id   integer primary key references nodes(id) on delete cascade,
-            embedding f32_blob({embedding_dimensions}) not null
-        )",
-        "create index node_embeddings_embedding_idx on node_embeddings (
-            libsql_vector_idx(embedding, 'metric=cosine')
-        )",
-        "create table meta (
-            key   text primary key,
-            value text not null
-        )",
-        "update files set mtime = -1",
-    ],
-    // v2 -> v3: comment-enriched semantic chunks
-    &["update files set mtime = -1"],
-    // v3 -> v4: remove derivable and unused index metadata
-    &[
-        "alter table files drop column indexed_at",
-        "alter table files drop column node_count",
-        "alter table files drop column edge_count",
-        "alter table nodes drop column confidence",
-        "alter table nodes drop column indexed_at",
-        "alter table edges drop column confidence",
-        "alter table edges drop column indexed_at",
-    ],
-    // v4 to v5: persisted call sites
-    &[
-        "create table call_sites (
-            caller_id  integer not null references nodes(id) on delete cascade,
-            raw_callee text    not null
-        )",
-        "create index call_sites_caller_idx on call_sites(caller_id)",
-        "update files set mtime = -1",
-    ],
-    // v5 to v6: nanosecond mtimes and corrected Rust inline-module method FQNs
-    &["update files set mtime = -1"],
-    // v6 to v7: corrected Rust public and multiline import targets
-    &["update files set mtime = -1 where language = 'rust'"],
-];
+/// SQL statements grouped by source schema version
+const MIGRATIONS: &[&[&str]] = &[&[
+    "create table files (
+        path     text    primary key,
+        language text    not null,
+        mtime    integer not null
+    )",
+    "create table nodes (
+        id       integer primary key autoincrement,
+        kind     text    not null,
+        name     text    not null,
+        fqn      text    not null,
+        file     text    not null,
+        line     integer not null,
+        col      integer not null default 0,
+        language text    not null,
+        content  text    not null default ''
+    )",
+    "create unique index nodes_fqn_uq on nodes(fqn)",
+    "create index nodes_name_idx on nodes(name)",
+    "create index nodes_file_idx on nodes(file)",
+    "create table edges (
+        id      integer primary key autoincrement,
+        from_id integer not null references nodes(id) on delete cascade,
+        to_fqn  text    not null,
+        kind    text    not null
+    )",
+    "create index edges_from_idx on edges(from_id)",
+    "create index edges_to_idx on edges(to_fqn)",
+    "create table node_embeddings (
+        node_id   integer primary key references nodes(id) on delete cascade,
+        embedding f32_blob({embedding_dimensions}) not null
+    )",
+    "create index node_embeddings_embedding_idx on node_embeddings (
+        libsql_vector_idx(embedding, 'metric=cosine')
+    )",
+    "create table meta (
+        key   text primary key,
+        value text not null
+    )",
+    "create table call_sites (
+        caller_id  integer not null references nodes(id) on delete cascade,
+        raw_callee text    not null
+    )",
+    "create index call_sites_caller_idx on call_sites(caller_id)",
+]];
 
 /// Applies pending migrations and model metadata in one immediate transaction.
 pub async fn run(
@@ -195,62 +152,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_bumps_version_to_migration_count() {
+    async fn run_bumps_version_to_one() {
         let conn = mem_conn().await;
         run(&conn, "test-model", 2).await.unwrap();
-        assert_eq!(user_version(&conn).await.unwrap(), MIGRATIONS.len());
+        assert_eq!(user_version(&conn).await.unwrap(), 1);
     }
 
     #[tokio::test]
     async fn run_is_idempotent() {
         let conn = mem_conn().await;
         run(&conn, "test-model", 2).await.unwrap();
-        run(&conn, "test-model", 2).await.unwrap();
-        assert_eq!(user_version(&conn).await.unwrap(), MIGRATIONS.len());
-    }
-
-    #[tokio::test]
-    async fn comment_context_migration_invalidates_indexed_mtimes() {
-        let conn = mem_conn().await;
-        for statements in &MIGRATIONS[..2] {
-            for statement in *statements {
-                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
-                    .await
-                    .unwrap();
-            }
-        }
-        conn.execute("pragma user_version = 2", ()).await.unwrap();
-        conn.execute(
-            "insert into files (path, language, mtime, indexed_at) \
-             values ('src/lib.rs', 'rust', 123, 123)",
-            (),
-        )
-        .await
-        .unwrap();
-
-        run(&conn, "test-model", 2).await.unwrap();
-
-        let mut rows = conn
-            .query("select mtime from files where path = 'src/lib.rs'", ())
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            -1
-        );
-    }
-
-    #[tokio::test]
-    async fn call_site_migration_creates_schema_and_invalidates_mtimes() {
-        let conn = mem_conn().await;
-        for statements in &MIGRATIONS[..4] {
-            for statement in *statements {
-                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
-                    .await
-                    .unwrap();
-            }
-        }
-        conn.execute("pragma user_version = 4", ()).await.unwrap();
         conn.execute(
             "insert into files (path, language, mtime) values ('src/lib.rs', 'rust', 123)",
             (),
@@ -260,14 +171,18 @@ mod tests {
 
         run(&conn, "test-model", 2).await.unwrap();
 
-        let mut rows = conn
-            .query("select mtime from files where path = 'src/lib.rs'", ())
-            .await
-            .unwrap();
+        assert_eq!(user_version(&conn).await.unwrap(), 1);
+        let mut rows = conn.query("select mtime from files", ()).await.unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            -1
+            123
         );
+    }
+
+    #[tokio::test]
+    async fn run_creates_call_sites() {
+        let conn = mem_conn().await;
+        run(&conn, "test-model", 2).await.unwrap();
 
         let mut rows = conn
             .query("pragma foreign_key_list(call_sites)", ())
@@ -293,81 +208,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nanosecond_mtime_migration_invalidates_indexed_files() {
-        let conn = mem_conn().await;
-        for statements in &MIGRATIONS[..5] {
-            for statement in *statements {
-                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
-                    .await
-                    .unwrap();
-            }
-        }
-        conn.execute("pragma user_version = 5", ()).await.unwrap();
-        conn.execute(
-            "insert into files (path, language, mtime) values ('src/lib.rs', 'rust', 123)",
-            (),
-        )
-        .await
-        .unwrap();
-        run(&conn, "test-model", 2).await.unwrap();
-        let mut rows = conn
-            .query("select mtime from files where path = 'src/lib.rs'", ())
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            -1
-        );
-    }
-
-    #[tokio::test]
-    async fn rust_import_migration_invalidates_only_rust_files_once() {
-        let conn = mem_conn().await;
-        for statements in &MIGRATIONS[..6] {
-            for statement in *statements {
-                conn.execute(&statement.replace("{embedding_dimensions}", "2"), ())
-                    .await
-                    .unwrap();
-            }
-        }
-        conn.execute("pragma user_version = 6", ()).await.unwrap();
-        conn.execute("insert into files (path, language, mtime) values ('lib.rs', 'rust', 123), ('lib.go', 'go', 123), ('lib.py', 'python', 123)", ()).await.unwrap();
-        run(&conn, "test-model", 2).await.unwrap();
-        let mut rows = conn
-            .query("select language, mtime from files order by language", ())
-            .await
-            .unwrap();
-        for (language, mtime) in [("go", 123), ("python", 123), ("rust", -1)] {
-            let row = rows.next().await.unwrap().unwrap();
-            assert_eq!(row.get::<String>(0).unwrap(), language);
-            assert_eq!(row.get::<i64>(1).unwrap(), mtime);
-        }
-        drop(rows);
-
-        // Retaining fresh index state when the migration has already run
-        conn.execute("update files set mtime = 456 where language = 'rust'", ())
-            .await
-            .unwrap();
-        run(&conn, "test-model", 2).await.unwrap();
-        let mut rows = conn
-            .query("select mtime from files where language = 'rust'", ())
-            .await
-            .unwrap();
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            456
-        );
-    }
-
-    #[tokio::test]
-    async fn metadata_cleanup_migration_removes_legacy_columns() {
+    async fn run_creates_current_schema() {
         let conn = mem_conn().await;
         run(&conn, "test-model", 2).await.unwrap();
 
-        for (table, removed) in [
-            ("files", &["indexed_at", "node_count", "edge_count"][..]),
-            ("nodes", &["confidence", "indexed_at"][..]),
-            ("edges", &["confidence", "indexed_at"][..]),
+        for (table, expected) in [
+            ("files", &["path", "language", "mtime"][..]),
+            (
+                "nodes",
+                &[
+                    "id", "kind", "name", "fqn", "file", "line", "col", "language", "content",
+                ][..],
+            ),
+            ("edges", &["id", "from_id", "to_fqn", "kind"][..]),
+            ("node_embeddings", &["node_id", "embedding"][..]),
+            ("meta", &["key", "value"][..]),
+            ("call_sites", &["caller_id", "raw_callee"][..]),
         ] {
             let mut rows = conn
                 .query(&format!("pragma table_info({table})"), ())
@@ -377,11 +233,7 @@ mod tests {
             while let Some(row) = rows.next().await.unwrap() {
                 columns.push(row.get::<String>(1).unwrap());
             }
-            assert!(
-                removed
-                    .iter()
-                    .all(|column| !columns.iter().any(|name| name == column))
-            );
+            assert_eq!(columns, expected, "unexpected columns in {table}");
         }
     }
 
