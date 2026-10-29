@@ -214,10 +214,25 @@ impl Config {
         Ok(std::fs::canonicalize(path)?)
     }
 
-    /// Returns the DB file path for the given project path.
+    /// Returns a DB path with a basename slug and 16-character path hash.
     pub fn db_path_for(&self, project_path: &str) -> PathBuf {
-        let hash = Sha256::digest(project_path.as_bytes());
-        self.db_dir().join(format!("{hash:x}.db"))
+        let hash = format!("{:x}", Sha256::digest(project_path.as_bytes()));
+        let basename = Path::new(project_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project");
+        let mut slug = basename
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join("-");
+
+        // Limiting the ASCII slug to leave room for the hash and SQLite sidecar suffixes
+        slug.truncate(80);
+        let slug = slug.trim_end_matches('-');
+        let slug = if slug.is_empty() { "project" } else { slug };
+        self.db_dir().join(format!("{slug}-{}.db", &hash[..16]))
     }
 
     /// Resolves the effective project path from the explicit override or MCP roots.
@@ -434,13 +449,46 @@ mod tests {
     }
 
     #[test]
-    fn db_path_has_64_hex_chars_and_db_extension() {
-        let path = config("/project").db_path_for("/project");
-        let name = path.file_name().unwrap().to_str().unwrap();
-        assert!(name.ends_with(".db"));
-        let stem = &name[..name.len() - 3];
-        assert_eq!(stem.len(), 64);
-        assert!(stem.chars().all(|c| c.is_ascii_hexdigit()));
+    fn db_path_matches_independent_sha256_example() {
+        let c = config("/home/user/My Project");
+        assert_eq!(
+            c.db_path_for("/home/user/My Project"),
+            c.db_dir().join("my-project-78ce1d89993df547.db")
+        );
+    }
+
+    #[test]
+    fn db_path_sanitizes_and_caps_basename() {
+        let c = config_no_path();
+        let cases = [
+            (
+                "/work/--My__Project...123--".to_owned(),
+                "my-project-123".to_owned(),
+            ),
+            (
+                "/work/Caf\u{e9}Team_\u{4e2d}\u{6587}_APP".to_owned(),
+                "caf-team-app".to_owned(),
+            ),
+            ("/work/Project///".to_owned(), "project".to_owned()),
+            ("/work/___".to_owned(), "project".to_owned()),
+            ("/work/\u{4e2d}\u{6587}".to_owned(), "project".to_owned()),
+            ("/".to_owned(), "project".to_owned()),
+            (format!("/work/{}", "A".repeat(100)), "a".repeat(80)),
+            (format!("/work/{}-Tail", "A".repeat(79)), "a".repeat(79)),
+        ];
+
+        for (project_path, expected_slug) in cases {
+            let path = c.db_path_for(&project_path);
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let (slug, hash) = stem.rsplit_once('-').unwrap();
+            assert_eq!(slug, expected_slug, "{project_path:?}");
+            assert_eq!(hash.len(), 16);
+            assert!(
+                hash.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            );
+            assert_eq!(path.extension().unwrap(), "db");
+        }
     }
 
     #[test]
@@ -451,10 +499,28 @@ mod tests {
     }
 
     #[test]
-    fn db_path_differs_per_project() {
-        let a = config("/project/a").db_path_for("/project/a");
-        let b = config("/project/b").db_path_for("/project/b");
-        assert_ne!(a.file_name(), b.file_name());
+    fn db_path_hashes_full_path_when_slugs_match() {
+        let c = config_no_path();
+        let prefix = "a".repeat(80);
+        let cases = [
+            ("/one/project".to_owned(), "/two/project".to_owned()),
+            ("/work/My.Project".to_owned(), "/work/my_project".to_owned()),
+            (
+                format!("/work/{prefix}first"),
+                format!("/work/{prefix}second"),
+            ),
+        ];
+
+        for (first, second) in cases {
+            let a = c.db_path_for(&first);
+            let b = c.db_path_for(&second);
+            let a_stem = a.file_stem().unwrap().to_str().unwrap();
+            let b_stem = b.file_stem().unwrap().to_str().unwrap();
+            let (a_slug, a_hash) = a_stem.rsplit_once('-').unwrap();
+            let (b_slug, b_hash) = b_stem.rsplit_once('-').unwrap();
+            assert_eq!(a_slug, b_slug);
+            assert_ne!(a_hash, b_hash);
+        }
     }
 
     #[test]
