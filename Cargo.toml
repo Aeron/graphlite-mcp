@@ -10,7 +10,7 @@ keywords = ["mcp", "code-graph", "ast", "tree-sitter", "agent"]
 license = "Zlib"
 readme = "README.md"
 repository = "https://github.com/Aeron/graphlite-mcp"
-include = ["/src/**/*", "/docs/**/*.md", "/LICENSE", "/README.md"]
+include = ["/src/**/*", "/docs/**/*.md", "/build.rs", "/LICENSE", "/README.md"]
 
 [dependencies]
 # MCP server: official Rust SDK with stdio transport and tool macros
