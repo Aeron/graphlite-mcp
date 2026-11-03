@@ -18,7 +18,7 @@ encoding. Semantic search rows carry `fqn`, `kind`, `file`, `line`, and
 
 ## Direct CLI
 
-Every tool below is also available as `graphlite-mcp tool <name>` (names
+Every tool below is also available as `graphlite tool <name>` (names
 omit the `graph_` prefix). See [configuration.md](configuration.md) for the
 full command and flag reference.
 

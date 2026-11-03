@@ -1,7 +1,7 @@
 # Configuration and CLI Reference
 
-The defaults are sane. Run `graphlite-mcp serve` for the MCP server, or
-`graphlite-mcp tool <command>` for direct graph queries. This document
+The defaults are sane. Run `graphlite serve` for the MCP server, or
+`graphlite tool <command>` for direct graph queries. This document
 covers every command, subcommand, and option; for the code graph schema and
 FQN format, see [graph.md](graph.md), and for per-tool semantics, see
 [tools.md](tools.md).
@@ -10,7 +10,7 @@ FQN format, see [graph.md](graph.md), and for per-tool semantics, see
 
 All shared options are available as global CLI flags and env vars. Global
 flags work before or after nested commands, under both `serve` and `tool`.
-Run `graphlite-mcp --help` for Clap's own generated usage listing.
+Run `graphlite --help` for Clap's own generated usage listing.
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
@@ -119,7 +119,7 @@ deleted and rebuilt with the Jina code model.
 ## Commands
 
 ```
-graphlite-mcp [GLOBAL OPTIONS] <COMMAND>
+graphlite [GLOBAL OPTIONS] <COMMAND>
 ```
 
 | Command | Description |
@@ -127,7 +127,7 @@ graphlite-mcp [GLOBAL OPTIONS] <COMMAND>
 | [`serve`](#serve) | Runs the MCP server over stdio |
 | [`tool`](#tool) | Runs one graph tool directly against the project database |
 
-A subcommand is required; `graphlite-mcp` alone prints usage and exits.
+A subcommand is required; `graphlite` alone prints usage and exits.
 
 ### `serve`
 
@@ -135,7 +135,7 @@ Runs the MCP server over stdio. Takes no options beyond the
 [global options](#global-options).
 
 ```sh
-graphlite-mcp serve
+graphlite serve
 ```
 
 MCP host configurations should invoke this subcommand directly. The server
@@ -147,7 +147,7 @@ Runs one graph operation directly against the project database and writes
 the result to stdout.
 
 ```
-graphlite-mcp tool [--format <text|json>] <TOOL COMMAND>
+graphlite tool [--format <text|json>] <TOOL COMMAND>
 ```
 
 | Option | Default | Description |
@@ -159,7 +159,7 @@ Conventions shared by every subcommand below:
 - Required scalar inputs (names, queries, FQNs, paths) are positional;
   everything else is a kebab-case flag.
 - Direct tool names match the MCP tools without the `graph_` prefix.
-- Run `graphlite-mcp tool <command> --help` for Clap's own generated usage
+- Run `graphlite tool <command> --help` for Clap's own generated usage
   line.
 
 Each subcommand below wraps the identically named MCP tool; see
@@ -170,7 +170,7 @@ Each subcommand below wraps the identically named MCP tool; see
 Re-scans the project or one path. Wraps [`graph_index`](tools.md#graph_index).
 
 ```
-graphlite-mcp tool index [PATH]
+graphlite tool index [PATH]
 ```
 
 | Argument | Kind | Description |
@@ -186,7 +186,7 @@ Shows graph-level statistics. Wraps [`graph_stats`](tools.md#graph_stats).
 Takes no arguments beyond `--format`.
 
 ```sh
-graphlite-mcp tool stats
+graphlite tool stats
 ```
 
 #### `tool find`
@@ -195,7 +195,7 @@ Finds symbols by case-sensitive name prefix. Wraps
 [`graph_find`](tools.md#graph_find).
 
 ```
-graphlite-mcp tool find <NAME> [OPTIONS]
+graphlite tool find <NAME> [OPTIONS]
 ```
 
 | Argument | Kind | Description |
@@ -211,7 +211,7 @@ Finds symbols by semantic meaning. Wraps
 [`graph_semantic_search`](tools.md#graph_semantic_search).
 
 ```
-graphlite-mcp tool semantic-search <QUERY> [OPTIONS]
+graphlite tool semantic-search <QUERY> [OPTIONS]
 ```
 
 | Argument | Kind | Description |
@@ -227,7 +227,7 @@ Lists all symbols in one source file. Wraps
 [`graph_file_symbols`](tools.md#graph_file_symbols).
 
 ```
-graphlite-mcp tool file-symbols <FILE>
+graphlite tool file-symbols <FILE>
 ```
 
 | Argument | Kind | Description |
@@ -240,7 +240,7 @@ Lists nodes with edges pointing to one symbol. Wraps
 [`graph_callers`](tools.md#graph_callers).
 
 ```
-graphlite-mcp tool callers <FQN>
+graphlite tool callers <FQN>
 ```
 
 | Argument | Kind | Description |
@@ -253,7 +253,7 @@ Lists outgoing edges from one symbol. Wraps
 [`graph_callees`](tools.md#graph_callees).
 
 ```
-graphlite-mcp tool callees <FQN>
+graphlite tool callees <FQN>
 ```
 
 | Argument | Kind | Description |
@@ -266,7 +266,7 @@ Lists immediate incoming and outgoing neighbors. Wraps
 [`graph_neighbors`](tools.md#graph_neighbors).
 
 ```
-graphlite-mcp tool neighbors <FQN> [OPTIONS]
+graphlite tool neighbors <FQN> [OPTIONS]
 ```
 
 | Argument | Kind | Description |
@@ -280,7 +280,7 @@ Traverses graph dependencies breadth first. Wraps
 [`graph_traverse`](tools.md#graph_traverse).
 
 ```
-graphlite-mcp tool traverse <FQN> [OPTIONS]
+graphlite tool traverse <FQN> [OPTIONS]
 ```
 
 | Argument | Kind | Description |
@@ -295,7 +295,7 @@ Lists nodes with the highest total edge degree. Wraps
 [`graph_hubs`](tools.md#graph_hubs).
 
 ```
-graphlite-mcp tool hubs [OPTIONS]
+graphlite tool hubs [OPTIONS]
 ```
 
 | Argument | Kind | Description |

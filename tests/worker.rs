@@ -19,7 +19,7 @@ struct ServerProcess {
 
 impl ServerProcess {
     fn start(project: &std::path::Path, db_dir: &std::path::Path, log: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_graphlite-mcp"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_graphlite"))
             .arg("serve")
             .arg("--project-path")
             .arg(project)
@@ -69,6 +69,7 @@ impl ServerProcess {
             }
         }));
         assert!(response.get("result").is_some(), "{response}");
+        assert_eq!(response["result"]["serverInfo"]["name"], "graphlite");
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"

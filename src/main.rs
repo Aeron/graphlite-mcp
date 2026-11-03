@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
                 project = config.explicit_project_path().unwrap_or("<auto>"),
                 scan_on_start = config.scan_on_start,
                 watch = config.watch,
-                "starting graphlite-mcp"
+                "starting graphlite"
             );
             ProxyServer::new(config).run().await
         }

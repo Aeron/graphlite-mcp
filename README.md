@@ -6,7 +6,7 @@ Companion to [memlite-mcp](https://github.com/Aeron/memlite-mcp). Where memlite 
 
 ## What it does
 
-graphlite-mcp parses Rust, Go, and Python source files using tree-sitter. It builds a directed graph of code symbols and their relationships, then treats each symbol as a semantic code chunk for intent-based search:
+GraphLite parses Rust, Go, and Python source files using tree-sitter. It builds a directed graph of code symbols and their relationships, then treats each symbol as a semantic code chunk for intent-based search:
 
 - **Structural edges** (extracted): `contains` (scope hierarchy), `imports` (module imports)
 - **Call edges** (inferred): `calls`, resolved from persisted call sites by name uniqueness across all indexed files after scans that change the graph
@@ -85,7 +85,7 @@ install, lint, test, and benchmark recipes forward extra arguments to Cargo;
 ## Configuration
 
 The defaults are fine for most setups. Run the MCP server with
-`graphlite-mcp serve`. The main option worth a look is `--embedding-model`
+`graphlite serve`. The main option worth a look is `--embedding-model`
 (`GRAPHLITE_EMBEDDING_MODEL`): the default `jina-embeddings-v2-base-code`
 model is tuned for source code, and multilingual `bge-m3` remains available
 for codebases spanning many languages. `--embedding-max-batch-size` caps
@@ -99,7 +99,7 @@ For all flags, env vars, and the full CLI reference, see
 MCP host configurations must invoke the `serve` subcommand:
 
 ```sh
-graphlite-mcp serve
+graphlite serve
 ```
 
 The server exposes 10 `graph_*` tools: indexing, symbol lookup, semantic
@@ -120,11 +120,11 @@ The same operations are available under the singular `tool` namespace. Tool
 names omit the redundant `graph_` prefix:
 
 ```sh
-graphlite-mcp tool index
-graphlite-mcp tool find GraphStore --kind struct
-graphlite-mcp tool semantic-search 'intent query' --language rust --kind fn --limit 20
-graphlite-mcp tool callers 'src/db/store.rs::GraphStore::open'
-graphlite-mcp tool stats --format json
+graphlite tool index
+graphlite tool find GraphStore --kind struct
+graphlite tool semantic-search 'intent query' --language rust --kind fn --limit 20
+graphlite tool callers 'src/db/store.rs::GraphStore::open'
+graphlite tool stats --format json
 ```
 
 Text output (TOON) is the default. Add `--format json` for scripts. Global

@@ -255,10 +255,7 @@ impl ServerHandler for GraphServer {
 
 pub(crate) fn server_info() -> ServerInfo {
     ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-        .with_server_info(Implementation::new(
-            "graphlite-mcp",
-            env!("CARGO_PKG_VERSION"),
-        ))
+        .with_server_info(Implementation::new("graphlite", env!("CARGO_PKG_VERSION")))
         .with_instructions(INSTRUCTIONS.to_string())
 }
 

@@ -21,8 +21,8 @@ use super::{
 };
 
 // Retry window for a connection blocked by another writer, shared by every
-// connection this store opens (including two separate graphlite-mcp
-// processes pointed at the same project database).
+// connection this store opens (including two separate graphlite
+// processes pointed at the same project database)
 const BUSY_TIMEOUT_SECS: u64 = 30;
 const VECTOR_INDEX_NAME: &str = "node_embeddings_embedding_idx";
 const MAX_EMBEDDING_CHARS: usize = 2_000;

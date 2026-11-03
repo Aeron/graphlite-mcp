@@ -22,7 +22,7 @@ use crate::{
 
 /// Parses top-level server and graph management commands.
 #[derive(Parser)]
-#[command(name = "graphlite-mcp", version, about)]
+#[command(name = "graphlite", version, about)]
 pub(crate) struct Cli {
     #[command(flatten)]
     pub(crate) config: Config,
@@ -296,13 +296,11 @@ mod tests {
     #[test]
     fn parses_serve_and_tool_namespaces() {
         assert!(matches!(
-            Cli::try_parse_from(["graphlite-mcp", "serve"])
-                .unwrap()
-                .command,
+            Cli::try_parse_from(["graphlite", "serve"]).unwrap().command,
             Command::Serve
         ));
         assert!(matches!(
-            Cli::try_parse_from(["graphlite-mcp", "tool", "stats"])
+            Cli::try_parse_from(["graphlite", "tool", "stats"])
                 .unwrap()
                 .command,
             Command::Tool(_)
@@ -311,7 +309,7 @@ mod tests {
 
     #[test]
     fn defaults_to_jina_code_embeddings() {
-        let cli = Cli::try_parse_from(["graphlite-mcp", "serve"]).unwrap();
+        let cli = Cli::try_parse_from(["graphlite", "serve"]).unwrap();
         assert!(matches!(
             cli.config.embedding_model,
             crate::config::EmbeddingModel::JinaCode
@@ -320,14 +318,14 @@ mod tests {
 
     #[test]
     fn parses_no_semantic_search() {
-        let cli = Cli::try_parse_from(["graphlite-mcp", "serve", "--no-semantic-search"]).unwrap();
+        let cli = Cli::try_parse_from(["graphlite", "serve", "--no-semantic-search"]).unwrap();
         assert!(cli.config.no_semantic_search);
     }
 
     #[test]
     fn tool_filters_use_exact_enum_values() {
         let cli = Cli::try_parse_from([
-            "graphlite-mcp",
+            "graphlite",
             "tool",
             "find",
             "run",
@@ -347,7 +345,7 @@ mod tests {
         assert_eq!(args.kind, Some(NodeKind::Fn));
         assert!(
             Cli::try_parse_from([
-                "graphlite-mcp",
+                "graphlite",
                 "tool",
                 "semantic-search",
                 "run",
@@ -363,7 +361,7 @@ mod tests {
             ("traverse", "--direction"),
         ] {
             assert!(
-                Cli::try_parse_from(["graphlite-mcp", "tool", command, "run", option, "invalid"])
+                Cli::try_parse_from(["graphlite", "tool", command, "run", option, "invalid"])
                     .is_err()
             );
         }
@@ -372,19 +370,17 @@ mod tests {
     #[test]
     fn embedding_batch_size_requires_positive_value() {
         let cli =
-            Cli::try_parse_from(["graphlite-mcp", "serve", "--embedding-max-batch-size", "1"])
-                .unwrap();
+            Cli::try_parse_from(["graphlite", "serve", "--embedding-max-batch-size", "1"]).unwrap();
         assert_eq!(cli.config.embedding_max_batch_size.get(), 1);
         assert!(
-            Cli::try_parse_from(["graphlite-mcp", "serve", "--embedding-max-batch-size", "0"])
-                .is_err()
+            Cli::try_parse_from(["graphlite", "serve", "--embedding-max-batch-size", "0"]).is_err()
         );
     }
 
     #[test]
     fn parses_global_options_after_nested_subcommands() {
         let cli = Cli::try_parse_from([
-            "graphlite-mcp",
+            "graphlite",
             "tool",
             "find",
             "GraphStore",

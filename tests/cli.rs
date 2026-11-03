@@ -1,12 +1,34 @@
 use std::{fs, process::Command};
 
 #[test]
+fn help_and_version_use_graphlite_name() {
+    let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("Usage: graphlite "), "{help}");
+
+    // Checking the version name independently of the Cargo package name
+    let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("graphlite {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn tool_json_output_omits_logs() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir().unwrap();
     fs::write(project.path().join("main.rs"), "fn main() {}\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_graphlite-mcp"))
+    let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
         .args(["tool", "index", "main.rs", "--format", "json"])
         .arg("--project-path")
         .arg(project.path())
@@ -34,7 +56,7 @@ fn tool_writes_logs_to_explicit_file() {
     let log_file = project.path().join("graphlite.log");
     fs::write(project.path().join("main.rs"), "fn main() {}\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_graphlite-mcp"))
+    let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
         .args(["tool", "index", "main.rs", "--format", "json"])
         .arg("--project-path")
         .arg(project.path())
