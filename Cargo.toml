@@ -40,6 +40,7 @@ strum = { version = "0.27", features = ["derive"] }
 # CLI and config
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
+rustix = { version = "1", features = ["process"] }
 sha2 = "0.10"
 
 # Logging

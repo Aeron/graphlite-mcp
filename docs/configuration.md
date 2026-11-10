@@ -68,7 +68,12 @@ It is capped at 80 characters (without a trailing hyphen), falling back to
 Every `serve` process starts as a peer. The first process for a database
 directory takes the worker lock and hosts graph operations for all connected
 MCP sessions. Later processes keep their editor-facing MCP session local and
-proxy graph operations over a private Unix socket. There is no separate daemon
+proxy graph operations over a mode-0600 Unix socket at
+`/tmp/graphlite-<hash>/worker.sock`. The hash is the first 32 hexadecimal
+characters of the SHA256 of the canonical database directory path. GraphLite
+creates the socket directory with mode 0700 and verifies its ownership and
+permissions before connecting. Symlinks, other owners, and other modes are
+rejected without changing the existing path. There is no separate daemon
 command or detached process.
 
 The worker opens one database and starts one watcher per active project.
@@ -82,8 +87,9 @@ duplicate resources.
 
 When the worker exits, its OS lock is released automatically. Connected
 proxies re-elect immediately; one promotes and the others reconnect. Client
-MCP sessions remain open. A request active during failover can return a
-transport error once and should be retried.
+MCP sessions remain open. The worker does not replay in-flight requests
+because a write may already have committed. A request during failover can
+fail. Check whether a write took effect before retrying it.
 
 A per-project maintenance lock remains separate from worker election. It
 prevents direct `tool index` from writing while the shared worker owns that
