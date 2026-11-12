@@ -69,12 +69,24 @@ Every `serve` process starts as a peer. The first process for a database
 directory takes the worker lock and hosts graph operations for all connected
 MCP sessions. Later processes keep their editor-facing MCP session local and
 proxy graph operations over a mode-0600 Unix socket at
-`/tmp/graphlite-<hash>/worker.sock`. The hash is the first 32 hexadecimal
-characters of the SHA256 of the canonical database directory path. GraphLite
-creates the socket directory with mode 0700 and verifies its ownership and
-permissions before connecting. Symlinks, other owners, and other modes are
-rejected without changing the existing path. There is no separate daemon
-command or detached process.
+`<db-dir>/worker.sock`, beside `worker.lock`. No temporary socket directory
+or path hash is needed. The canonical database directory must be a real
+directory owned by the current effective user, with no group or other write
+access. Modes such as 0700, 0750, and 0755 are accepted without changing
+permissions. Both ends verify that peer credentials match the current
+effective user before exchanging protocol data, including on systems that
+do not enforce socket permission bits. One worker serves one user per
+database directory; different users must use separate directories. There
+is no separate daemon command or detached process.
+
+The canonical socket path must fit the operating system's Unix socket limit
+(103 bytes on macOS, 107 on Linux). Longer paths fail immediately with a
+request to use a shorter `--db-dir`. A shorter symlink alias does not help
+because the database directory is canonicalized.
+
+When upgrading from temporary socket paths, stop all existing `serve`
+processes sharing the database directory before starting upgraded processes.
+Old and new peers share the lock but cannot connect to each other's sockets.
 
 The worker opens one database and starts one watcher per active project.
 Embedding models load lazily and are shared by model across projects. Projects
