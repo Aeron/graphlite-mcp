@@ -97,11 +97,18 @@ project must use the same scan, watch, semantic-search, cache, and batch
 settings; conflicting settings fail during initialization instead of loading
 duplicate resources.
 
-When the worker exits, its OS lock is released automatically. Connected
-proxies re-elect immediately; one promotes and the others reconnect. Client
-MCP sessions remain open. The worker does not replay in-flight requests
-because a write may already have committed. A request during failover can
-fail. Check whether a write took effect before retrying it.
+On normal shutdown, the worker removes its socket while holding the election
+lock, before the operating system releases that lock. The lock file stays in
+place so peers always lock the same file. Forced termination can leave a
+stale socket; the next elected worker replaces it while holding the lock.
+Non-socket paths are preserved, not removed. Test sockets live inside their
+managed temporary database directories and are removed with those directories.
+
+When the worker exits, connected proxies re-elect immediately; one promotes
+and the others reconnect. Client MCP sessions remain open. The worker does
+not replay in-flight requests because a write may already have committed.
+A request during failover can fail. Check whether a write took effect before
+retrying it.
 
 A per-project maintenance lock remains separate from worker election. It
 prevents direct `tool index` from writing while the shared worker owns that
