@@ -160,3 +160,14 @@ retrieval quality, disk footprint, peak memory, and the tradeoff between
 fastembed's default batch size and GraphLite's production batch cap. See
 [docs/benchmarks.md](docs/benchmarks.md) for how to run it and reference
 numbers from a real run.
+
+## Contributing
+
+You’re welcome to fork GraphLite, report bugs, suggest improvements, and submit
+pull requests. Please be kind and respectful of everyone’s time. Maintainers
+and authors don’t owe you a response, support, a fix, or acceptance of your
+contribution. Participation is an invitation to collaborate, not an obligation
+for anyone else.
+
+AI-assisted contributions are welcome, but you remain responsible for what you
+submit. Read and follow the [AI usage policy](AI_POLICY.md) before contributing.
