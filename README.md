@@ -38,7 +38,7 @@ For the code graph schema and FQN format, see [docs/graph.md](docs/graph.md).
 - **Shared worker election**: ordinary `serve` processes elect one worker per database directory; the rest become lightweight proxies and promote automatically if the worker exits
 - **Resource sharing**: active projects keep one database handle and one watcher each; embedding models load lazily once per selected model across all projects in the worker
 - **Graph traversal**: BFS, callers, callees, neighbors, hub detection
-- **Compact graph output**: structured tool results use TOON objects and tables
+- **Compact graph output**: structured tool results use TOON v4.1 objects and tables
 - **FQN-based addressing**: every symbol has a stable `file::container::name` key
 
 ## Build

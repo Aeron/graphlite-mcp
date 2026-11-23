@@ -902,7 +902,7 @@ mod tests {
 
     #[tokio::test]
     async fn semantic_search_uses_vector_index_and_filters() {
-        let (store, _dir) = sample_store().await;
+        let (store, dir) = sample_store().await;
         let pending = store.pending_embedding_inputs().await.unwrap();
         assert_eq!(pending.len(), 2);
         let error = store
@@ -926,6 +926,12 @@ mod tests {
             .id;
         store
             .insert_embeddings(vec![(foo_id, vec![1.0, 0.0]), (new_id, vec![0.0, 1.0])])
+            .await
+            .unwrap();
+
+        // Reopening the database to exercise persisted vector index compatibility
+        drop(store);
+        let store = GraphStore::open(&dir.path().join("test.db"), "test-model", 2)
             .await
             .unwrap();
 

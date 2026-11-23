@@ -313,7 +313,7 @@ mod tests {
     };
     use tokio::sync::{Mutex, mpsc};
 
-    use super::{IgnoreMatcher, process_batch, process_removed_dirs, watch_loop};
+    use super::{FileWatcher, IgnoreMatcher, process_batch, process_removed_dirs, watch_loop};
     use crate::{
         db::{GraphStore, LeaderGuard},
         indexer::project,
@@ -366,6 +366,38 @@ mod tests {
             rx,
         ));
         (store, ignores, tx)
+    }
+
+    #[tokio::test]
+    async fn native_watcher_indexes_create_rename_and_remove() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db_path = dir.path().join("graph.db");
+        let store = Arc::new(GraphStore::open(&db_path, "test-model", 2).await.unwrap());
+        let leader = Arc::new(LeaderGuard::try_acquire(&db_path).unwrap().unwrap());
+        let _watcher = FileWatcher::spawn(
+            root.clone(),
+            Arc::clone(&store),
+            leader,
+            Arc::new(Mutex::new(())),
+            None,
+        )
+        .unwrap();
+
+        // Exercising the native backend rather than injecting synthetic events
+        let source = root.join("source.rs");
+        std::fs::write(&source, "fn source() {}\n").unwrap();
+        wait_for_files(&store, &["source.rs"]).await;
+        assert_eq!(store.file_symbols("source.rs").await.unwrap().len(), 1);
+
+        let renamed = root.join("renamed.rs");
+        std::fs::rename(&source, &renamed).unwrap();
+        wait_for_files(&store, &["renamed.rs"]).await;
+
+        std::fs::remove_file(&renamed).unwrap();
+        wait_for_files(&store, &[]).await;
     }
 
     #[tokio::test]

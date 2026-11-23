@@ -380,6 +380,25 @@ mod output_tests {
     }
 
     #[test]
+    fn empty_graph_results_use_canonical_toon_arrays() {
+        for (expected, text) in [
+            (serde_json::json!([]), "[]"),
+            (
+                serde_json::json!({"incoming": [], "outgoing": []}),
+                "incoming: []\noutgoing: []",
+            ),
+        ] {
+            let result = tool_ok(expected.clone()).unwrap();
+            let RawContent::Text(content) = &result.content[0].raw else {
+                panic!("expected text tool content")
+            };
+            assert_eq!(content.text, text);
+            let actual: serde_json::Value = serde_toon::from_str(&content.text).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn aggregate_graph_stats_round_trip_as_toon_maps() {
         let stats = crate::db::types::GraphStats {
             total_nodes: 3,

@@ -17,7 +17,7 @@ include = ["/src/**/*", "/docs/**/*.md", "/build.rs", "/LICENSE", "/README.md"]
 rmcp = { version = "1.6.0", features = ["client", "server", "transport-io", "macros", "schemars"] }
 
 # Database: libsql (SQLite fork) with graph and vector support
-libsql = { version = "0.9", default-features = false, features = ["core"] }
+libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 
 # Embeddings: local ONNX inference
 fastembed = { version = "7.5.0", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries-native-tls"] }
@@ -28,20 +28,20 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_toon_format = "0.1"
+serde_toon_format = "0.2.0"
 schemars = "1"
 
 # Error handling
 anyhow = "1"
 
 # Enum string conversion
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28.0", features = ["derive"] }
 
 # CLI and config
 clap = { version = "4", features = ["derive", "env"] }
-dirs = "5"
+dirs = "7.0.0"
 rustix = { version = "1", features = ["process"] }
-sha2 = "0.10"
+sha2 = "0.11.1"
 
 # Logging
 tracing = "0.1"
@@ -51,7 +51,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mimalloc = { version = "0.1", default-features = false }
 
 # AST parsing (Rust, Go, Python)
-tree-sitter = "0.25"
+tree-sitter = "0.27.2"
 tree-sitter-rust = "0.24"
 tree-sitter-go = "0.25"
 tree-sitter-python = "0.25"
@@ -60,7 +60,7 @@ tree-sitter-python = "0.25"
 ignore = "0.4"
 
 # File watching for incremental re-index
-notify = "6"
+notify = "8.2.2"
 
 [dev-dependencies]
 tempfile = "3"

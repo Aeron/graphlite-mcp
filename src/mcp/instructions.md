@@ -4,7 +4,7 @@ Local agent code graph and semantic symbol index. Rust/Go/Python AST. Structural
 
 Use runtime tool descriptions and JSON schemas for exact parameters, limits, defaults, and return shapes. This guide defines workflow and graph semantics only, avoiding duplicate tool reference that can drift from server.
 
-Structured tool text uses TOON v3.0. Row-oriented results use tables; `graph_stats` and `graph_index` use nested objects for grouped counts. Inputs remain JSON. Errors remain plain text.
+Structured tool text uses TOON v4.1. Row-oriented results use tables; `graph_stats` and `graph_index` use nested objects for grouped counts. Inputs remain JSON. Errors remain plain text.
 
 ## Workflow
 
