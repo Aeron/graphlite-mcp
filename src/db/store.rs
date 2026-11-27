@@ -169,6 +169,7 @@ impl GraphStore {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
         Self::write_file_in_tx(&tx, rel_path, language, mtime, result).await?;
+        Self::invalidate_calls(&tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -191,6 +192,7 @@ impl GraphStore {
         for (rel_path, language, mtime, result) in batch {
             Self::write_file_in_tx(&tx, &rel_path, language, mtime, result).await?;
         }
+        Self::invalidate_calls(&tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -308,6 +310,7 @@ impl GraphStore {
             libsql::params_from_iter([Value::Text(rel_path.to_owned())]),
         )
         .await?;
+        Self::invalidate_calls(&tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -339,6 +342,9 @@ impl GraphStore {
             )
             .await?;
         let removed = usize::try_from(removed)?;
+        if removed != 0 {
+            Self::invalidate_calls(&tx).await?;
+        }
         tx.commit().await?;
         Ok(removed)
     }
@@ -781,11 +787,16 @@ impl GraphStore {
         Ok(mtimes)
     }
 
+    async fn invalidate_calls(tx: &libsql::Transaction) -> Result<()> {
+        tx.execute("delete from meta where key = 'calls_current'", ())
+            .await?;
+        Ok(())
+    }
+
     /// Builds a language-scoped map of short symbol name to all FQNs with that name.
-    ///
-    /// Used by the call-graph resolution pass to resolve raw callee names.
-    pub async fn name_index(&self) -> Result<HashMap<Language, HashMap<String, Vec<String>>>> {
-        let conn = &self.read_conn;
+    async fn name_index(
+        conn: &Connection,
+    ) -> Result<HashMap<Language, HashMap<String, Vec<String>>>> {
         let mut rows = conn
             .query(
                 "select language, name, fqn from nodes where kind != 'file'",
@@ -811,9 +822,10 @@ impl GraphStore {
     }
 
     /// Returns persisted call sites with caller identity and language.
-    pub async fn persisted_call_sites(&self) -> Result<Vec<(i64, String, String, Language)>> {
-        let mut rows = self
-            .read_conn
+    async fn persisted_call_sites(
+        conn: &Connection,
+    ) -> Result<Vec<(i64, String, String, Language)>> {
+        let mut rows = conn
             .query(
                 "select c.caller_id, n.fqn, c.raw_callee, n.language
                  from call_sites c
@@ -834,29 +846,54 @@ impl GraphStore {
         Ok(sites)
     }
 
-    /// Replaces all resolved calls edges in one transaction.
-    ///
-    /// Returns the number of replacement edges.
-    pub async fn replace_calls_edges(&self, edges: &[(i64, String)]) -> Result<usize> {
+    /// Rebuilds stale call edges from one transaction snapshot.
+    pub(crate) async fn rebuild_calls(
+        &self,
+        resolve: impl Fn(&str, &str, &HashMap<String, Vec<String>>) -> Option<String>,
+    ) -> Result<()> {
         let conn = self.write_conn.lock().await;
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
+        // Treating a missing marker as stale also repairs databases from older binaries
+        if tx
+            .query("select 1 from meta where key = 'calls_current'", ())
+            .await?
+            .next()
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let names = Self::name_index(&tx).await?;
+        let sites = Self::persisted_call_sites(&tx).await?;
+        let edges: HashSet<_> = sites
+            .into_iter()
+            .filter_map(|(caller_id, caller, raw, language)| {
+                let target = resolve(&raw, &caller, names.get(&language)?)?;
+                Some((caller_id, target))
+            })
+            .collect();
+
+        // Replacing derived edges and recording freshness in the same commit
         tx.execute("delete from edges where kind = 'calls'", ())
             .await?;
-        for (from_id, to_fqn) in edges {
+        for (caller_id, target) in &edges {
             tx.execute(
-                "insert into edges (from_id, to_fqn, kind)
-                 values (?, ?, 'calls')",
-                libsql::params_from_iter(vec![
-                    Value::Integer(*from_id),
-                    Value::Text(to_fqn.clone()),
-                ]),
+                "insert into edges (from_id, to_fqn, kind) values (?, ?, 'calls')",
+                libsql::params![*caller_id, target.as_str()],
             )
             .await?;
         }
+        tx.execute(
+            "insert or replace into meta (key, value) values ('calls_current', '1')",
+            (),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(edges.len())
+        tracing::info!(resolved = edges.len(), "call-graph resolution complete");
+        Ok(())
     }
 }
 
@@ -1449,14 +1486,22 @@ mod tests {
                 store.indexed_file_mtimes().await.unwrap().get("src/lib.rs"),
                 Some(&1)
             );
-            assert_eq!(store.persisted_call_sites().await.unwrap().len(), 1);
+            assert_eq!(
+                GraphStore::persisted_call_sites(&store.read_conn)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
         }
     }
 
     #[tokio::test]
     async fn call_sites_persist_cascade_and_reindex() {
         let (store, _dir) = sample_store().await;
-        let sites = store.persisted_call_sites().await.unwrap();
+        let sites = GraphStore::persisted_call_sites(&store.read_conn)
+            .await
+            .unwrap();
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].1, "src/lib.rs::Foo::new");
         assert_eq!(sites[0].2, "Foo");
@@ -1468,12 +1513,19 @@ mod tests {
             .index_file("src/lib.rs", Language::Rust, 2, updated)
             .await
             .unwrap();
-        let sites = store.persisted_call_sites().await.unwrap();
+        let sites = GraphStore::persisted_call_sites(&store.read_conn)
+            .await
+            .unwrap();
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].2, "new");
 
         store.delete_file("src/lib.rs").await.unwrap();
-        assert!(store.persisted_call_sites().await.unwrap().is_empty());
+        assert!(
+            GraphStore::persisted_call_sites(&store.read_conn)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1593,7 +1645,7 @@ mod tests {
     #[tokio::test]
     async fn name_index_maps_short_names() {
         let (store, _dir) = sample_store().await;
-        let idx = store.name_index().await.unwrap();
+        let idx = GraphStore::name_index(&store.read_conn).await.unwrap();
         let rust = idx.get(&Language::Rust).unwrap();
         // sample_result has nodes named "lib" (File), "Foo" (Struct), "new" (Fn)
         // file nodes excluded from name_index
@@ -1722,43 +1774,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replace_calls_edges_is_atomic() {
-        let (store, _dir) = sample_store().await;
-        let from_id = store
-            .file_symbols("src/lib.rs")
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|node| node.fqn == "src/lib.rs::Foo::new")
-            .unwrap()
-            .id;
+    async fn failed_call_rebuild_rolls_back_and_retries_after_reopen() {
+        use std::{fs, sync::Arc};
+
+        use crate::indexer::{resolve_call_graph, scan_project};
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("main.rs"), "fn caller() { callee(); }").unwrap();
+        fs::write(root.join("old.rs"), "fn callee() {}").unwrap();
+        let path = dir.path().join("graph.db");
+        let store = Arc::new(GraphStore::open(&path, "test-model", 2).await.unwrap());
+        scan_project(&root, &root, &store).await.unwrap();
+        resolve_call_graph(&store).await.unwrap();
+
+        fs::rename(root.join("old.rs"), root.join("new.rs")).unwrap();
+        assert!(scan_project(&root, &root, &store).await.unwrap());
         store
-            .replace_calls_edges(&[(from_id, "src/lib.rs::Foo".to_owned())])
+            .write_conn
+            .lock()
+            .await
+            .execute(
+                "create trigger fail_calls before insert on edges when new.kind = 'calls'
+             begin select raise(abort, 'injected call rebuild failure'); end",
+                (),
+            )
             .await
             .unwrap();
-
-        let failed = store
-            .replace_calls_edges(&[
-                (from_id, "src/lib.rs::Foo::new".to_owned()),
-                (i64::MAX, "src/lib.rs::Foo".to_owned()),
-            ])
-            .await;
-        assert!(failed.is_err());
-
-        let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
-        assert!(
-            callees
-                .iter()
-                .any(|(to, kind)| to == "src/lib.rs::Foo" && *kind == EdgeKind::Calls)
+        assert!(resolve_call_graph(&store).await.is_err());
+        assert_eq!(
+            store.callees("main.rs::caller").await.unwrap(),
+            [("old.rs::callee".into(), EdgeKind::Calls)]
         );
-        assert!(
-            !callees
-                .iter()
-                .any(|(to, kind)| { to == "src/lib.rs::Foo::new" && *kind == EdgeKind::Calls })
-        );
+        drop(store);
 
-        store.replace_calls_edges(&[]).await.unwrap();
-        let callees = store.callees("src/lib.rs::Foo::new").await.unwrap();
-        assert!(!callees.iter().any(|(_, kind)| *kind == EdgeKind::Calls));
+        let store = Arc::new(GraphStore::open(&path, "test-model", 2).await.unwrap());
+        store
+            .write_conn
+            .lock()
+            .await
+            .execute("drop trigger fail_calls", ())
+            .await
+            .unwrap();
+        assert!(!scan_project(&root, &root, &store).await.unwrap());
+        resolve_call_graph(&store).await.unwrap();
+        assert_eq!(
+            store.callees("main.rs::caller").await.unwrap(),
+            [("new.rs::callee".into(), EdgeKind::Calls)]
+        );
+        store
+            .rebuild_calls(|_, _, _| panic!("clean call graph must not be rebuilt"))
+            .await
+            .unwrap();
     }
 }

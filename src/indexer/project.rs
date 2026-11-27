@@ -238,41 +238,9 @@ pub async fn refresh_embeddings(
     Ok(stored)
 }
 
-/// Resolves call-graph edges from persisted call sites.
-///
-/// Resolves raw callee names against the project name index, then replaces all
-/// `calls` edges atomically. Output reports their derived confidence as `inferred`.
-pub async fn resolve_call_graph(store: &Arc<GraphStore>) -> Result<()> {
-    tracing::info!("resolving call graph");
-
-    let name_idx = store.name_index().await?;
-    let call_sites = store.persisted_call_sites().await?;
-    let mut edges: HashSet<(i64, String)> = HashSet::new();
-    let mut total_skipped = 0usize;
-
-    for (caller_id, caller_fqn, raw_callee, language) in call_sites {
-        let Some(language_name_idx) = name_idx.get(&language) else {
-            total_skipped += 1;
-            continue;
-        };
-        match resolve_raw_callee(&raw_callee, &caller_fqn, language_name_idx) {
-            Some(target_fqn) => {
-                edges.insert((caller_id, target_fqn));
-            }
-            None => {
-                total_skipped += 1;
-            }
-        }
-    }
-
-    let edges: Vec<(i64, String)> = edges.into_iter().collect();
-    let total_resolved = store.replace_calls_edges(&edges).await?;
-    tracing::info!(
-        resolved = total_resolved,
-        skipped = total_skipped,
-        "call-graph resolution complete"
-    );
-    Ok(())
+/// Resolves stale call-graph edges from persisted call sites.
+pub async fn resolve_call_graph(store: &GraphStore) -> Result<()> {
+    store.rebuild_calls(resolve_raw_callee).await
 }
 
 /// Resolves a raw callee text to a single project FQN, or returns None when

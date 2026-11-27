@@ -67,12 +67,16 @@ impl GraphServer {
                 )?),
                 None => root.to_path_buf(),
             };
-            let changed = indexer::scan_project(&target, root, store).await?;
-            if changed {
-                indexer::resolve_call_graph(store).await?;
-            }
+            indexer::scan_project(&target, root, store).await?;
+            indexer::resolve_call_graph(store).await?;
             if let Some(embedding) = self.project.embedding() {
-                indexer::refresh_embeddings(store, embedding).await?;
+                indexer::refresh_embeddings(store, embedding)
+                    .await
+                    .map_err(|error| {
+                        error.context(
+                            "structural index is available, but semantic embedding refresh failed",
+                        )
+                    })?;
             }
             Ok::<_, anyhow::Error>(())
         }

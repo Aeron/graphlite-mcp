@@ -111,32 +111,30 @@ async fn watch_loop(
                     // Refreshing rules in case startup or explicit scans changed them
                     ignores.clear();
                     // Scanning the project after ignore changes to reconcile unseen files and stale rows
-                    let changed = if pending_ignore_change {
+                    if pending_ignore_change {
                         pending_ignore_change = false;
                         pending.clear();
                         pending_removed_dirs.clear();
                         match project::scan_project(&root, &root, &store).await {
-                            Ok(changed) => changed,
+                            Ok(_) => (),
                             Err(e) => {
                                 tracing::warn!(error = %e, "project scan failed after gitignore change");
-                                false
                             }
                         }
                     } else {
                         let batch: Vec<PathBuf> = pending.drain().collect();
                         let removed_dirs: Vec<PathBuf> = pending_removed_dirs.drain().collect();
-                        let mut changed = process_batch(&root, &store, &ignores, batch).await;
-                        changed |= process_removed_dirs(&root, &store, &ignores, removed_dirs).await;
-                        changed
-                    };
-                    if changed {
-                        resolve_dirty = true;
+                        process_batch(&root, &store, &ignores, batch).await;
+                        process_removed_dirs(&root, &store, &ignores, removed_dirs).await;
                     }
+                    resolve_dirty = true;
                     last_event = tokio::time::Instant::now();
                 } else if resolve_dirty {
                     // Burst settled: refreshing derived indexes once
                     if let Err(e) = project::resolve_call_graph(&store).await {
                         tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
+                        last_event = tokio::time::Instant::now() + Duration::from_secs(5);
+                        continue;
                     }
                     if let Some(embedding) = &embedding
                         && let Err(e) = project::refresh_embeddings(&store, embedding).await

@@ -206,24 +206,17 @@ impl Registry {
         projects.insert(spec.db_path.clone(), Arc::downgrade(&project));
 
         // Keeping project ownership through detached startup maintenance
-        if spec.scan_on_start || project.embedding.is_some() {
-            let scan_on_start = spec.scan_on_start;
+        tokio::spawn({
             let project = Arc::clone(&project);
-            tokio::spawn(async move {
+            async move {
                 let _maintenance = project.maintenance.lock().await;
-                let changed = if scan_on_start {
-                    match indexer::scan_project(&project.root, &project.root, &project.store).await
-                    {
-                        Ok(changed) => changed,
-                        Err(error) => {
-                            tracing::error!(error = %format_args!("{error:#}"), "background scan failed");
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-                if changed && let Err(error) = indexer::resolve_call_graph(&project.store).await {
+                if project.spec.scan_on_start
+                    && let Err(error) =
+                        indexer::scan_project(&project.root, &project.root, &project.store).await
+                {
+                    tracing::error!(error = %format_args!("{error:#}"), "background scan failed");
+                }
+                if let Err(error) = indexer::resolve_call_graph(&project.store).await {
                     tracing::error!(error = %format_args!("{error:#}"), "call-graph resolution failed");
                 }
                 if let Some(embedding) = project.embedding()
@@ -231,8 +224,8 @@ impl Registry {
                 {
                     tracing::error!(error = %format_args!("{error:#}"), "semantic embedding refresh failed");
                 }
-            });
-        }
+            }
+        });
 
         tracing::info!(
             project = %spec.project_path,

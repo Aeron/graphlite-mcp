@@ -136,12 +136,12 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     let store = Arc::new(GraphStore::open(&db_path, &model.to_string(), dimensions).await?);
 
     // Updating parsed nodes before derived graph data
-    let changed = indexer::scan_project(&target, &root, &store).await?;
-    if changed {
-        indexer::resolve_call_graph(&store).await?;
-    }
+    indexer::scan_project(&target, &root, &store).await?;
+    indexer::resolve_call_graph(&store).await?;
     if !config.no_semantic_search {
-        indexer::refresh_embeddings(&store, &embedding(config)).await?;
+        indexer::refresh_embeddings(&store, &embedding(config))
+            .await
+            .context("structural index is available, but semantic embedding refresh failed")?;
     }
     write_value(format, store.stats().await?)
 }
