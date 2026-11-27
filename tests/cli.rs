@@ -50,6 +50,29 @@ fn tool_json_output_omits_logs() {
 }
 
 #[test]
+fn invalid_index_target_does_not_create_storage() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = project.path().join("missing-db-dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+        .args([
+            "tool",
+            "index",
+            "missing.rs",
+            "--no-semantic-search",
+            "--project-path",
+        ])
+        .arg(project.path())
+        .arg("--db-dir")
+        .arg(&db_dir)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("path not found"));
+    assert!(!db_dir.exists());
+}
+
+#[test]
 fn tool_writes_logs_to_explicit_file() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir().unwrap();

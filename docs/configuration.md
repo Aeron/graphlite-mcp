@@ -63,6 +63,20 @@ characters replaced by single hyphens and leading/trailing hyphens removed.
 It is capped at 80 characters (without a trailing hyphen), falling back to
 `project` when empty or missing. Equal slugs still hash the entire project path.
 
+### Database permissions and compatibility
+
+New storage directories use mode 0700 and new graph databases use mode 0600
+(subject to the process umask). Existing permissions are not changed. The
+SQLite database and its `-wal`, `-shm`, and `-journal` sidecars must be regular
+files, not symlinks. Direct query commands open an existing database read-only;
+SQLite can still create or use transient sidecars for a WAL database.
+
+GraphLite accepts the compressed schema v1. It rejects incompatible development
+schemas (including older layouts also labeled v1) without restamping them.
+Use a fresh `--db-dir` and reindex. If moving or backing up an existing graph,
+first stop all workers and direct tools using it, then keep the database and any
+remaining SQLite sidecars together. The graph can be rebuilt from project sources.
+
 ## Shared worker election
 
 Every `serve` process starts as a peer. The first process for a database
@@ -135,11 +149,10 @@ size is the smaller of that value and the selected model's tier cap:
 8192-token context. Its roughly 2.3 GB download and higher runtime cost make
 it an opt-in alternative to the default code-specific Jina model.
 
-The model is recorded in each project DB on first use. Changing
-`--embedding-model` for an existing database is rejected, since it would mix
-vectors of different dimensions. Databases created with the previous BGE
-Small default must keep using `--embedding-model bge-small-en-v1.5`, or be
-deleted and rebuilt with the Jina code model.
+The model is recorded when a project database is initialized, even with
+`--no-semantic-search`. A different `--embedding-model` is rejected on existing
+databases. To switch models, use a fresh `--db-dir` and reindex. A database using
+the former BGE Small default can still be opened with `--embedding-model bge-small-en-v1.5`.
 
 ## Commands
 

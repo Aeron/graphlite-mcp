@@ -1,7 +1,10 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use libsql::Connection;
 
-/// SQL statements grouped by source schema version
-const MIGRATIONS: &[&[&str]] = &[&[
+const SCHEMA_VERSION: i64 = 1;
+
+/// SQL statements for the compressed graph schema
+const SCHEMA: &[&str] = &[
     "create table files (
         path     text    primary key,
         language text    not null,
@@ -45,9 +48,9 @@ const MIGRATIONS: &[&[&str]] = &[&[
         raw_callee text    not null
     )",
     "create index call_sites_caller_idx on call_sites(caller_id)",
-]];
+];
 
-/// Applies pending migrations and model metadata in one immediate transaction.
+/// Initializes an empty database or validates the existing schema and model.
 pub async fn run(
     conn: &libsql::Connection,
     model_name: &str,
@@ -56,53 +59,82 @@ pub async fn run(
     let tx = conn
         .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
         .await?;
-    let version = transaction_user_version(&tx).await?;
-    let total = MIGRATIONS.len();
-    if version < total && embedding_dimensions == 0 {
-        return Err(anyhow!("embedding dimensions must be greater than zero"));
-    }
-    if version > total {
-        tracing::warn!(
-            db_version = version,
-            code_version = total,
-            "database schema is newer than this binary; some fields may be unrecognised"
-        );
-    } else {
-        let embedding_dimensions = embedding_dimensions.to_string();
-        for (index, statements) in MIGRATIONS.iter().enumerate().skip(version) {
-            for statement in *statements {
-                tx.execute(
-                    &statement.replace("{embedding_dimensions}", &embedding_dimensions),
-                    (),
-                )
-                .await?;
-            }
-            tx.execute(&format!("pragma user_version = {}", index + 1), ())
-                .await?;
+    let version = check_version(&tx).await?;
+    if version == 0 {
+        if tx
+            .query("select 1 from sqlite_schema limit 1", ())
+            .await?
+            .next()
+            .await?
+            .is_some()
+        {
+            bail!("unversioned database is not empty; use a fresh --db-dir and reindex");
         }
+        if embedding_dimensions == 0 {
+            bail!("embedding dimensions must be greater than zero");
+        }
+        let embedding_dimensions = embedding_dimensions.to_string();
+        for statement in SCHEMA {
+            tx.execute(
+                &statement.replace("{embedding_dimensions}", &embedding_dimensions),
+                (),
+            )
+            .await?;
+        }
+        tx.execute(&format!("pragma user_version = {SCHEMA_VERSION}"), ())
+            .await?;
+        tx.execute(
+            "insert into meta (key, value) values ('embedding_model', ?)",
+            libsql::params![model_name],
+        )
+        .await?;
+    } else {
+        check_schema_and_model(&tx, model_name).await?;
     }
-    check_embedding_model(&tx, model_name).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn check_embedding_model(tx: &libsql::Transaction, model_name: &str) -> Result<()> {
-    tx.execute(
-        "insert or ignore into meta (key, value) values ('embedding_model', ?)",
-        libsql::params![model_name],
-    )
-    .await?;
-    let mut rows = tx
+/// Checks the compressed layout and model without writing to an existing database.
+pub(super) async fn check_schema_and_model(conn: &Connection, model_name: &str) -> Result<()> {
+    // Distinguishing compressed v1 from the old development schema with the same version
+    for (table, expected) in [
+        ("files", "path,language,mtime"),
+        ("nodes", "id,kind,name,fqn,file,line,col,language,content"),
+        ("edges", "id,from_id,to_fqn,kind"),
+        ("node_embeddings", "node_id,embedding"),
+        ("meta", "key,value"),
+        ("call_sites", "caller_id,raw_callee"),
+    ] {
+        let mut rows = conn
+            .query(
+                "select group_concat(name) from (select name from pragma_table_info(?) order by cid)
+                 where exists (select 1 from sqlite_schema where type = 'table' and name = ?)",
+                libsql::params![table, table],
+            )
+            .await?;
+        let columns: Option<String> = rows
+            .next()
+            .await?
+            .expect("aggregate returns one row")
+            .get(0)?;
+        if columns.as_deref() != Some(expected) {
+            bail!("incompatible graph database layout ({table}); use a fresh --db-dir and reindex");
+        }
+    }
+    let mut rows = conn
         .query("select value from meta where key = 'embedding_model'", ())
         .await?;
     let stored: String = rows
         .next()
         .await?
-        .ok_or_else(|| anyhow!("embedding model metadata was not recorded"))?
+        .ok_or_else(|| {
+            anyhow!("embedding model metadata is missing; use a fresh --db-dir and reindex")
+        })?
         .get(0)?;
     if stored != model_name {
         return Err(anyhow!(
-            "embedding model mismatch: DB was created with '{}' but '{}' was requested; use the original model or delete the database to start fresh",
+            "embedding model mismatch: DB was created with '{}' but '{}' was requested; use the original model or use a fresh --db-dir and reindex",
             stored,
             model_name,
         ));
@@ -110,24 +142,19 @@ async fn check_embedding_model(tx: &libsql::Transaction, model_name: &str) -> Re
     Ok(())
 }
 
-#[cfg(test)]
-async fn user_version(conn: &libsql::Connection) -> Result<usize> {
+/// Rejects unsupported schema versions without changing database settings or data.
+pub(super) async fn check_version(conn: &Connection) -> Result<usize> {
     let mut rows = conn.query("pragma user_version", ()).await?;
     let row = rows
         .next()
         .await?
         .ok_or_else(|| anyhow!("pragma user_version returned no row"))?;
     let version: i64 = row.get(0)?;
-    Ok(version as usize)
-}
-
-async fn transaction_user_version(tx: &libsql::Transaction) -> Result<usize> {
-    let mut rows = tx.query("pragma user_version", ()).await?;
-    let row = rows
-        .next()
-        .await?
-        .ok_or_else(|| anyhow!("pragma user_version returned no row"))?;
-    let version: i64 = row.get(0)?;
+    if version != 0 && version != SCHEMA_VERSION {
+        bail!(
+            "unsupported graph database schema version {version} (supported: {SCHEMA_VERSION}); use a compatible GraphLite version or a fresh --db-dir and reindex"
+        );
+    }
     Ok(version as usize)
 }
 
@@ -148,14 +175,14 @@ mod tests {
     #[tokio::test]
     async fn fresh_db_starts_at_version_zero() {
         let conn = mem_conn().await;
-        assert_eq!(user_version(&conn).await.unwrap(), 0);
+        assert_eq!(check_version(&conn).await.unwrap(), 0);
     }
 
     #[tokio::test]
     async fn run_bumps_version_to_one() {
         let conn = mem_conn().await;
         run(&conn, "test-model", 2).await.unwrap();
-        assert_eq!(user_version(&conn).await.unwrap(), 1);
+        assert_eq!(check_version(&conn).await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -171,7 +198,7 @@ mod tests {
 
         run(&conn, "test-model", 2).await.unwrap();
 
-        assert_eq!(user_version(&conn).await.unwrap(), 1);
+        assert_eq!(check_version(&conn).await.unwrap(), 1);
         let mut rows = conn.query("select mtime from files", ()).await.unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),

@@ -1,11 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs::OpenOptions,
+    io::ErrorKind,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::Duration,
 };
 
-use anyhow::{Result, anyhow};
-use libsql::{Builder, Connection, Database, Value};
+use anyhow::{Context, Result, anyhow, bail};
+use libsql::{Builder, Connection, Database, OpenFlags, Value};
 use tokio::sync::Mutex;
 
 use super::{
@@ -27,6 +30,30 @@ const BUSY_TIMEOUT_SECS: u64 = 30;
 const VECTOR_INDEX_NAME: &str = "node_embeddings_embedding_idx";
 const MAX_EMBEDDING_CHARS: usize = 2_000;
 
+/// Checks for a regular file without following symlinks.
+fn regular_file_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => bail!(
+            "refusing database path {}: expected a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("checking database path {}", path.display()))
+        }
+    }
+}
+
+fn check_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        regular_file_exists(Path::new(&sidecar))?;
+    }
+    Ok(())
+}
+
 pub struct GraphStore {
     db: Database,
     read_conn: Connection,
@@ -34,14 +61,36 @@ pub struct GraphStore {
 }
 
 impl GraphStore {
-    /// Opens (or creates) the graph database at `path`, applying all pending migrations.
+    /// Opens or initializes a graph database for indexing.
     pub async fn open(path: &Path, model_name: &str, embedding_dimensions: usize) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            crate::config::create_private_dir_all(parent)?;
         }
-        let db = Builder::new_local(path).build().await?;
+        check_sidecars(path)?;
+
+        // Reserving new files privately before SQLite creates any sidecars
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => (),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                regular_file_exists(path)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let db = Builder::new_local(path)
+            .flags(OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .build()
+            .await?;
         let write_conn = db.connect()?;
         Self::configure_conn(&write_conn).await?;
+
+        // Checking compatibility before changing persistent SQLite settings
+        migrations::check_version(&write_conn).await?;
+        migrations::run(&write_conn, model_name, embedding_dimensions).await?;
 
         // Enabling WAL so reads (queries) proceed concurrently with an indexing
         // write; synchronous=normal shortens each write's lock window under WAL.
@@ -50,8 +99,6 @@ impl GraphStore {
         write_conn
             .execute("pragma synchronous = normal", ())
             .await?;
-        migrations::run(&write_conn, model_name, embedding_dimensions).await?;
-
         let read_conn = db.connect()?;
         Self::configure_conn(&read_conn).await?;
 
@@ -60,6 +107,34 @@ impl GraphStore {
             read_conn,
             write_conn: Mutex::new(write_conn),
         })
+    }
+
+    /// Opens an existing graph for queries without initializing or migrating it.
+    pub(crate) async fn open_read_only(path: &Path, model_name: &str) -> Result<Option<Self>> {
+        if !regular_file_exists(path)? {
+            return Ok(None);
+        }
+        check_sidecars(path)?;
+        let db = Builder::new_local(path)
+            .flags(OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .build()
+            .await?;
+        let read_conn = db.connect()?;
+        Self::configure_conn(&read_conn).await?;
+        let tx = read_conn.transaction().await?;
+        if migrations::check_version(&tx).await? == 0 {
+            bail!(
+                "graph database is not initialized; run graphlite tool index or use a fresh --db-dir"
+            );
+        }
+        migrations::check_schema_and_model(&tx, model_name).await?;
+        tx.commit().await?;
+
+        Ok(Some(Self {
+            db,
+            write_conn: Mutex::new(read_conn.clone()),
+            read_conn,
+        }))
     }
 
     async fn configure_conn(conn: &Connection) -> Result<()> {
@@ -801,9 +876,12 @@ async fn count(conn: &libsql::Connection, sql: &str) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use libsql::Builder;
     use tempfile::{NamedTempFile, TempDir};
 
-    use super::{GraphStore, count};
+    use super::{GraphStore, count, migrations};
     use crate::db::{
         EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
     };
@@ -824,6 +902,110 @@ mod tests {
         let (first, second) = tokio::join!(first, second);
         first.unwrap();
         second.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opens_new_storage_privately_and_preserves_existing_modes() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = TempDir::new().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = root.path().join("new/data/graph.db");
+        let store = GraphStore::open(&path, "test-model", 2).await.unwrap();
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, sample_result())
+            .await
+            .unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(root.path()), 0o755);
+        assert_eq!(mode(&root.path().join("new")), 0o700);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        for file in [
+            &path,
+            &path.with_extension("db-wal"),
+            &path.with_extension("db-shm"),
+        ] {
+            assert_eq!(mode(file), 0o600, "{}", file.display());
+        }
+        assert!(
+            GraphStore::open_read_only(&path, "test-model")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(store);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let _reopened = GraphStore::open(&path, "test-model", 2).await.unwrap();
+        assert_eq!(mode(&path), 0o640);
+    }
+
+    #[tokio::test]
+    async fn rejects_symlink_and_special_database_paths() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.db");
+        std::os::unix::fs::symlink(dir.path().join("absent"), &path).unwrap();
+        assert!(GraphStore::open(&path, "test-model", 2).await.is_err());
+        assert!(
+            GraphStore::open_read_only(&path, "test-model")
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path.with_extension("db-journal")).unwrap();
+        assert!(GraphStore::open(&path, "test-model", 2).await.is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn preflight_does_not_modify_database_on_queries_or_rejection() {
+        for (version, old_layout, model, expected_error) in [
+            (1, false, "test-model", None),
+            (1, false, "wrong-model", Some("embedding model mismatch")),
+            (
+                1,
+                true,
+                "test-model",
+                Some("incompatible graph database layout"),
+            ),
+            (
+                7,
+                false,
+                "test-model",
+                Some("unsupported graph database schema version 7"),
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("graph.db");
+            {
+                let db = Builder::new_local(&path).build().await.unwrap();
+                let conn = db.connect().unwrap();
+                if old_layout {
+                    conn.execute("create table files (path text primary key, language text not null, mtime integer not null, indexed_at integer not null, node_count integer not null default 0, edge_count integer not null default 0)", ()).await.unwrap();
+                } else {
+                    migrations::run(&conn, "test-model", 2).await.unwrap();
+                }
+                conn.execute(&format!("pragma user_version = {version}"), ())
+                    .await
+                    .unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let opened = GraphStore::open_read_only(&path, model).await;
+            if let Some(expected) = expected_error {
+                let error = opened.err().expect("read-only open should fail");
+                assert!(error.to_string().contains(expected), "{error:#}");
+                let error = GraphStore::open(&path, model, 2)
+                    .await
+                    .err()
+                    .expect("write open should fail");
+                assert!(error.to_string().contains(expected), "{error:#}");
+            } else {
+                let store = opened.unwrap().unwrap();
+                assert_eq!(store.stats().await.unwrap().total_files, 0);
+                assert!(store.delete_file("untouched.rs").await.is_err());
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!path.with_extension("db-wal").exists());
+        }
     }
 
     fn sample_result() -> ParseResult {

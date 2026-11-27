@@ -1,6 +1,7 @@
 use std::{
-    fs::OpenOptions,
+    fs::{DirBuilder, OpenOptions},
     num::NonZeroUsize,
+    os::unix::fs::DirBuilderExt,
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
@@ -210,7 +211,7 @@ impl Config {
     /// Creates and returns the canonical shared database directory.
     pub fn prepare_db_dir(&self) -> Result<PathBuf> {
         let path = self.db_dir();
-        std::fs::create_dir_all(&path)?;
+        create_private_dir_all(&path)?;
         Ok(std::fs::canonicalize(path)?)
     }
 
@@ -366,6 +367,11 @@ fn local_file_uri_path(uri: &str) -> Option<String> {
         return None;
     }
     String::from_utf8(decoded).ok()
+}
+
+/// Creates missing directories with owner-only access, preserving existing modes.
+pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 fn absolute_path(path: PathBuf) -> PathBuf {

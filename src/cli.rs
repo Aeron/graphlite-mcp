@@ -1,6 +1,6 @@
 use std::{io::Write, path::PathBuf, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -101,14 +101,13 @@ pub(crate) async fn run(config: &Config, args: ToolArgs) -> Result<()> {
 
 async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Result<()> {
     let project_path = config.resolve_project_path(&[])?;
-    config.prepare_db_dir()?;
-    let db_path = config.db_path_for(&project_path);
-    let _leader = LeaderGuard::try_acquire(&db_path)?.ok_or_else(|| {
-        anyhow::anyhow!("cannot index: another process owns database maintenance")
-    })?;
-    let (root, store) = open_store(config, true)
-        .await?
-        .expect("create mode must open a store");
+    let root = PathBuf::from(&project_path);
+    if !std::fs::metadata(&root)
+        .with_context(|| format!("checking project root {}", root.display()))?
+        .is_dir()
+    {
+        bail!("project root is not a directory: {}", root.display());
+    }
     let target = match args.path {
         Some(path) => root.join(indexer::resolve_project_relative_path(
             path.as_ref(),
@@ -116,6 +115,25 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
         )?),
         None => root.clone(),
     };
+    let meta = std::fs::metadata(&target)?;
+    if !(meta.is_dir() || meta.is_file() && crate::parser::language_from_path(&target).is_some()) {
+        bail!(
+            "index target is not a directory or supported source file: {}",
+            target.display()
+        );
+    }
+
+    // Opening storage only after validating the project and scan target
+    config.prepare_db_dir()?;
+    let db_path = config.db_path_for(&project_path);
+    let _leader = LeaderGuard::try_acquire(&db_path)?.ok_or_else(|| {
+        anyhow::anyhow!("cannot index: another process owns database maintenance")
+    })?;
+    let model = config.embedding_model;
+    let dimensions = fastembed::TextEmbedding::get_model_info(&model.into())
+        .map_err(|error| anyhow::anyhow!("configured embedding model is not supported: {error}"))?
+        .dim;
+    let store = Arc::new(GraphStore::open(&db_path, &model.to_string(), dimensions).await?);
 
     // Updating parsed nodes before derived graph data
     let changed = indexer::scan_project(&target, &root, &store).await?;
@@ -129,7 +147,7 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
 }
 
 async fn stats(config: &Config, format: OutputFormat) -> Result<()> {
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, empty_stats());
     };
     write_value(format, store.stats().await?)
@@ -140,7 +158,7 @@ async fn find(config: &Config, format: OutputFormat, args: FindParams) -> Result
         bail!("name must not be blank");
     }
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(
@@ -168,7 +186,7 @@ async fn semantic_search(
         bail!("kind 'file' is not searchable");
     }
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     let query_embedding = embedding(config).embed_owned(args.query).await?;
@@ -187,7 +205,7 @@ async fn file_symbols(
     format: OutputFormat,
     args: FileSymbolsParams,
 ) -> Result<()> {
-    let Some((root, store)) = open_store(config, false).await? else {
+    let Some((root, store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     let file = indexer::resolve_project_relative_path(args.file.as_ref(), &root)?
@@ -197,21 +215,21 @@ async fn file_symbols(
 }
 
 async fn callers(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, callers_json(&store.callers(&args.fqn).await?))
 }
 
 async fn callees(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, callees_json(&store.callees(&args.fqn).await?))
 }
 
 async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams) -> Result<()> {
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!({ "outgoing": [], "incoming": [] }));
     };
     write_value(
@@ -223,7 +241,7 @@ async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams)
 async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -> Result<()> {
     let direction = args.direction.unwrap_or_default();
     let depth = args.depth.unwrap_or(2).clamp(1, 5) as u32;
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!({ "nodes": [], "edges": [] }));
     };
     write_value(
@@ -234,27 +252,17 @@ async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -
 
 async fn hubs(config: &Config, format: OutputFormat, args: HubsParams) -> Result<()> {
     let top_n = args.top_n.unwrap_or(10).clamp(1, 50);
-    let Some((_, store)) = open_store(config, false).await? else {
+    let Some((_, store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, hubs_json(&store.hubs(top_n).await?))
 }
 
-async fn open_store(config: &Config, create: bool) -> Result<Option<(PathBuf, Arc<GraphStore>)>> {
-    // Resolving the direct CLI project from explicit config or CWD
+async fn open_store(config: &Config) -> Result<Option<(PathBuf, GraphStore)>> {
     let project_path = config.resolve_project_path(&[])?;
-    let root = PathBuf::from(&project_path);
     let db_path = config.db_path_for(&project_path);
-    if !create && !db_path.exists() {
-        return Ok(None);
-    }
-    let model = config.embedding_model;
-    let fastembed_model = model.into();
-    let dimensions = fastembed::TextEmbedding::get_model_info(&fastembed_model)
-        .map_err(|error| anyhow::anyhow!("configured embedding model is not supported: {error}"))?
-        .dim;
-    let store = GraphStore::open(&db_path, &model.to_string(), dimensions).await?;
-    Ok(Some((root, Arc::new(store))))
+    let store = GraphStore::open_read_only(&db_path, &config.embedding_model.to_string()).await?;
+    Ok(store.map(|store| (PathBuf::from(project_path), store)))
 }
 
 fn embedding(config: &Config) -> EmbeddingService {
