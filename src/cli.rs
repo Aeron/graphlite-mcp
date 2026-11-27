@@ -1,4 +1,8 @@
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -101,27 +105,8 @@ pub(crate) async fn run(config: &Config, args: ToolArgs) -> Result<()> {
 
 async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Result<()> {
     let project_path = config.resolve_project_path(&[])?;
-    let root = PathBuf::from(&project_path);
-    if !std::fs::metadata(&root)
-        .with_context(|| format!("checking project root {}", root.display()))?
-        .is_dir()
-    {
-        bail!("project root is not a directory: {}", root.display());
-    }
-    let target = match args.path {
-        Some(path) => root.join(indexer::resolve_project_relative_path(
-            path.as_ref(),
-            &root,
-        )?),
-        None => root.clone(),
-    };
-    let meta = std::fs::metadata(&target)?;
-    if !(meta.is_dir() || meta.is_file() && crate::parser::language_from_path(&target).is_some()) {
-        bail!(
-            "index target is not a directory or supported source file: {}",
-            target.display()
-        );
-    }
+    let root = indexer::canonical_project_root(Path::new(&project_path))?;
+    let target = indexer::resolve_index_target(args.path.as_deref(), &root)?;
 
     // Opening storage only after validating the project and scan target
     config.prepare_db_dir()?;
@@ -136,8 +121,8 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     let store = Arc::new(GraphStore::open(&db_path, &model.to_string(), dimensions).await?);
 
     // Updating parsed nodes before derived graph data
-    indexer::scan_project(&target, &root, &store).await?;
-    indexer::resolve_call_graph(&store).await?;
+    indexer::scan_project(&target, &root, &store, args.force).await?;
+    indexer::resolve_call_graph(&store, args.force).await?;
     if !config.no_semantic_search {
         indexer::refresh_embeddings(&store, &embedding(config))
             .await

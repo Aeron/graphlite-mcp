@@ -24,16 +24,12 @@ full command and flag reference.
 
 ## graph_index
 
-Forces a fresh scan of the project or a source path under the selected
-project root. Call-graph resolution runs only when the scan changes the graph.
-Pending semantic embeddings refresh whenever semantic search is enabled, even
-when the scan is unchanged. Incremental scans use nanosecond mtimes. Returns
-updated counts as a compact TOON object. Incomplete walks retain unseen indexed
-files instead of treating filesystem errors as deletions. The next complete scan
-reconciles removed and ignored files.
-
-Existing databases invalidate Rust file mtimes once to refresh corrected public
-and multiline import targets on the next scan. Go and Python files remain current.
+Scans the project or a source path and repairs stale call edges. Pending
+semantic embeddings refresh when enabled, even when the scan is unchanged.
+Incremental scans use nanosecond mtimes. Use `force: true` after parser
+upgrades or for changes that kept the same mtime. Returns updated counts as
+a compact TOON object. Incomplete walks retain unseen indexed files instead of
+treating filesystem errors as deletions.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
 worker that owns project maintenance. Direct `tool index` exits with an error
@@ -42,6 +38,7 @@ when the same per-project maintenance lock is held by the worker.
 | Parameter | Required | Description |
 |---|---|---|
 | `path` | no | Source file or directory under the selected project root. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Omit to scan the entire project. |
+| `force` | no | Reparse files regardless of mtime and rebuild call edges. Defaults to `false`. |
 
 ## graph_stats
 

@@ -11,6 +11,10 @@ pub(crate) struct IndexParams {
     /// project-relative path, the same path prefixed by the root directory name,
     /// or an absolute path inside the root. Omit to scan the entire project.
     pub(crate) path: Option<String>,
+    /// Reparse files in scope regardless of mtime and rebuild call edges.
+    #[arg(long)]
+    #[serde(default)]
+    pub(crate) force: bool,
 }
 
 /// Parameters for the graph_find tool.

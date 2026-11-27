@@ -60,7 +60,7 @@ No language/kind filter: ANN retrieval via vector index. Language or kind filter
 
 ## Index freshness
 
-Graph updates on file change (watcher) and first project use (startup scan). Call resolution runs only after graph changes. Pending embeddings refresh when the shared worker opens a project and after every explicit `graph_index`, even when files are unchanged. Incremental scans compare nanosecond mtimes; an upgrade invalidates stored mtimes once for re-indexing.
+Graph updates on file change (watcher) and first project use (startup scan). Maintenance repairs stale call edges from persisted call sites, even when source files are unchanged. Pending embeddings refresh on startup and after explicit `graph_index` when enabled. Incremental scans compare nanosecond mtimes. Use `graph_index` with `force: true` after a parser upgrade or when edits preserve mtimes.
 
 ## Shared worker
 

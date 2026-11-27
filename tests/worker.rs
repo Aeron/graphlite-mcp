@@ -152,6 +152,49 @@ fn explicit_project_does_not_request_roots() {
 }
 
 #[test]
+fn mcp_force_index_reparses_same_timestamp_source() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let source = project.path().join("source.rs");
+    fs::write(&source, "fn before() {}\n").unwrap();
+    let mtime = source.metadata().unwrap().modified().unwrap();
+    let mut server = ServerProcess::start(
+        project.path(),
+        db_dir.path(),
+        &db_dir.path().join("force.log"),
+    );
+    server.initialize();
+
+    let mut call = |id, name, arguments| {
+        let response = server.request(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        }));
+        let result = &response["result"];
+        assert!(
+            result.is_object() && result["isError"] != true,
+            "{response}"
+        );
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    call(3, "graph_index", json!({}));
+    fs::write(&source, "fn after() {}\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    assert!(!call(4, "graph_find", json!({"name": "after"})).contains("source.rs::after"));
+    call(
+        5,
+        "graph_index",
+        json!({"path": "source.rs", "force": true}),
+    );
+    assert!(call(6, "graph_find", json!({"name": "after"})).contains("source.rs::after"));
+}
+
+#[test]
 fn shutdown_removes_socket_and_allows_restart() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir_in("/tmp").unwrap();

@@ -1,31 +1,37 @@
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::{Component, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::Result;
-use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{Mutex, mpsc};
+use notify::{
+    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    event::{CreateKind, ModifyKind, RemoveKind},
+};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
 
-use super::{ignore::IgnoreMatcher, project};
+use super::project;
 use crate::{
-    db::{GraphStore, Language, LeaderGuard, ParseResult},
+    db::{GraphStore, LeaderGuard},
     embedding::EmbeddingService,
     parser,
 };
 
-/// Watches a project directory for source file changes and re-indexes them.
-///
-/// Keeps the notify watcher alive for the lifetime of the value. Drop to stop watching.
+const DEBOUNCE: Duration = Duration::from_millis(500);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Watches a project directory until dropped.
 pub struct FileWatcher {
-    // Keeping the notify watcher alive; dropped here stops all notifications
     _watcher: RecommendedWatcher,
 }
 
 impl FileWatcher {
-    /// Spawns a watcher on `root`, debouncing events and re-indexing changed files.
+    /// Spawns a watcher that reconciles the index after each burst of events.
     pub fn spawn(
         root: PathBuf,
         store: Arc<GraphStore>,
@@ -33,296 +39,115 @@ impl FileWatcher {
         maintenance: Arc<Mutex<()>>,
         embedding: Option<EmbeddingService>,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::unbounded_channel::<Event>();
-
-        // Creating the notify watcher; closure captures the tokio sender
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut watcher = RecommendedWatcher::new(
-            move |res: notify::Result<Event>| {
-                if let Ok(event) = res {
-                    let _ = tx.send(event);
-                }
+            move |event| {
+                let _ = tx.send(event);
             },
             Config::default(),
         )?;
         watcher.watch(&root, RecursiveMode::Recursive)?;
-
-        let ignores = Arc::new(IgnoreMatcher::new(&root));
-        let _task = tokio::spawn(watch_loop(
-            root,
-            store,
-            leader,
-            maintenance,
-            embedding,
-            ignores,
-            rx,
-        ));
-
-        Ok(FileWatcher { _watcher: watcher })
+        tokio::spawn(watch_loop(root, store, leader, maintenance, embedding, rx));
+        Ok(Self { _watcher: watcher })
     }
 }
 
-/// Runs the debounce loop: collects events, flushes 500 ms after the last one.
-///
-/// Each flush re-indexes changed files in one transaction. Call-graph
-/// re-resolution (a whole-project pass) is deferred until the event burst
-/// fully settles, so a large drop (e.g. `go mod vendor`) resolves once rather
-/// than after every intermediate batch.
 async fn watch_loop(
     root: PathBuf,
     store: Arc<GraphStore>,
     _leader: Arc<LeaderGuard>,
     maintenance: Arc<Mutex<()>>,
     embedding: Option<EmbeddingService>,
-    ignores: Arc<IgnoreMatcher>,
-    mut rx: mpsc::UnboundedReceiver<Event>,
+    mut rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
 ) {
-    let debounce = Duration::from_millis(500);
-    let mut pending: HashSet<PathBuf> = HashSet::new();
-    let mut pending_removed_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut pending_ignore_change = false;
-    let mut last_event = tokio::time::Instant::now();
-    let mut resolve_dirty = false;
-
+    let mut paths = HashSet::new();
+    let mut reconcile_all = false;
+    let mut retry_calls = false;
+    let mut deadline = Instant::now();
     loop {
         tokio::select! {
             event = rx.recv() => {
                 let Some(event) = event else { break };
-                // Collecting source and ignore changes for the next maintenance batch
-                if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
-                    let is_remove = matches!(event.kind, EventKind::Remove(_));
-                    for path in event.paths {
-                        if path.starts_with(&root) && path.file_name().is_some_and(|name| name == ".gitignore") {
-                            pending_ignore_change = true;
-                        } else if parser::language_from_path(&path).is_some() {
-                            pending.insert(path);
-                        } else if is_remove {
-                            // notify reports a removed directory as one event on
-                            // the directory itself, not per contained file, so
-                            // this can't be matched by the extension check above
-                            pending_removed_dirs.insert(path);
-                        }
-                    }
-                    last_event = tokio::time::Instant::now();
-                }
-            }
-            _ = tokio::time::sleep_until(last_event + debounce), if pending_ignore_change || !pending.is_empty() || !pending_removed_dirs.is_empty() || resolve_dirty => {
-                let _maintenance = maintenance.lock().await;
-                if pending_ignore_change || !pending.is_empty() || !pending_removed_dirs.is_empty() {
-                    // Refreshing rules in case startup or explicit scans changed them
-                    ignores.clear();
-                    // Scanning the project after ignore changes to reconcile unseen files and stale rows
-                    if pending_ignore_change {
-                        pending_ignore_change = false;
-                        pending.clear();
-                        pending_removed_dirs.clear();
-                        match project::scan_project(&root, &root, &store).await {
-                            Ok(_) => (),
-                            Err(e) => {
-                                tracing::warn!(error = %e, "project scan failed after gitignore change");
-                            }
-                        }
-                    } else {
-                        let batch: Vec<PathBuf> = pending.drain().collect();
-                        let removed_dirs: Vec<PathBuf> = pending_removed_dirs.drain().collect();
-                        process_batch(&root, &store, &ignores, batch).await;
-                        process_removed_dirs(&root, &store, &ignores, removed_dirs).await;
-                    }
-                    resolve_dirty = true;
-                    last_event = tokio::time::Instant::now();
-                } else if resolve_dirty {
-                    // Burst settled: refreshing derived indexes once
-                    if let Err(e) = project::resolve_call_graph(&store).await {
-                        tracing::warn!(error = %e, "call-graph re-resolution failed after file batch");
-                        last_event = tokio::time::Instant::now() + Duration::from_secs(5);
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => {
+                        tracing::warn!(%error, "watcher backend error; scheduling a project rescan");
+                        paths.insert(PathBuf::new());
+                        deadline = Instant::now() + DEBOUNCE;
                         continue;
                     }
-                    if let Some(embedding) = &embedding
-                        && let Err(e) = project::refresh_embeddings(&store, embedding).await
-                    {
-                        tracing::warn!(error = %format_args!("{e:#}"), "semantic embedding refresh failed after file batch");
-                    }
-                    resolve_dirty = false;
+                };
+                if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
+                    paths.insert(PathBuf::new());
+                    deadline = Instant::now() + DEBOUNCE;
+                    continue;
                 }
+                if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
+                    continue;
+                }
+                let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+                let maybe_directory = matches!(event.kind,
+                    EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+                    | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+                );
+                for path in event.paths {
+                    let Ok(relative) = path.strip_prefix(&root) else { continue };
+                    if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
+                        continue;
+                    }
+                    let ignore_change = relative.file_name().is_some_and(|name| name == ".gitignore");
+                    // Reconciling both sides of renames, even if only one side was reported
+                    reconcile_all |= rename || ignore_change;
+                    if rename || ignore_change || maybe_directory || parser::language_from_path(relative).is_some() {
+                        paths.insert(relative.to_owned());
+                        deadline = Instant::now() + DEBOUNCE;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline), if !paths.is_empty() || retry_calls => {
+                let _maintenance = maintenance.lock().await;
+                if !paths.is_empty() {
+                    match project::scan_paths(&root, &store, paths.clone(), reconcile_all, true).await {
+                        Ok(_) => {
+                            paths.clear();
+                            reconcile_all = false;
+                        }
+                        Err(error) => tracing::warn!(error = %format_args!("{error:#}"), "watcher scan failed; will retry"),
+                    }
+                }
+                retry_calls = if let Err(error) = project::resolve_call_graph(&store, false).await {
+                    tracing::warn!(error = %format_args!("{error:#}"), "call-graph rebuild failed; will retry");
+                    true
+                } else {
+                    false
+                };
+                if paths.is_empty() && !retry_calls
+                    && let Some(embedding) = &embedding
+                    && let Err(error) = project::refresh_embeddings(&store, embedding).await
+                {
+                    tracing::warn!(error = %format_args!("{error:#}"), "semantic embedding refresh failed after file batch");
+                }
+                deadline = Instant::now() + RETRY_DELAY;
             }
         }
     }
     tracing::debug!("watch loop exited");
 }
 
-/// Applies a batch of changed paths: removals, then one indexing transaction.
-///
-/// Returns true when the graph changed, so the caller can schedule call-graph
-/// re-resolution.
-async fn process_batch(
-    root: &Path,
-    store: &Arc<GraphStore>,
-    ignores: &Arc<IgnoreMatcher>,
-    paths: Vec<PathBuf>,
-) -> bool {
-    let root = root.to_path_buf();
-    let ignores = Arc::clone(ignores);
-    let prepared = tokio::task::spawn_blocking(move || {
-        let mut jobs: Vec<(String, Language, i64, ParseResult)> = Vec::new();
-        let mut removed = Vec::new();
-        for path in paths {
-            let Some(rel) = project::to_rel(&path, &root) else {
-                continue;
-            };
-            let Some(lang) = parser::language_from_path(&path) else {
-                continue;
-            };
-            let exists = match path.try_exists() {
-                Ok(exists) => exists,
-                Err(error) => {
-                    tracing::warn!(file = %rel, %error, "existence check failed; skipping watcher path and retaining index entries");
-                    continue;
-                }
-            };
-            // Skipping ignored events while scans reconcile changed ignore rules
-            if ignores.is_ignored(&path, false) {
-                continue;
-            }
-            if !exists {
-                removed.push(rel);
-                continue;
-            }
-
-            let mtime = match project::file_mtime(&path) {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::warn!(file = %rel, error = %e, "mtime read failed");
-                    continue;
-                }
-            };
-            let source = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(file = %rel, error = %e, "read failed");
-                    continue;
-                }
-            };
-
-            // Preparing parsed files before the indexing transaction
-            let result = parser::parse_file(&source, &rel, lang);
-            jobs.push((rel, lang, mtime, result));
-        }
-        (jobs, removed)
-    })
-    .await;
-    let (jobs, removed) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            tracing::warn!(%error, "watcher batch preparation task failed; retaining index entries");
-            return false;
-        }
-    };
-
-    // Applying confirmed removals outside the blocking preparation task
-    let mut changed = false;
-    for rel in removed {
-        match store.delete_file(&rel).await {
-            Ok(()) => {
-                tracing::debug!(file = %rel, "removed from index");
-                changed = true;
-            }
-            Err(e) => tracing::warn!(file = %rel, error = %e, "delete_file failed"),
-        }
-    }
-
-    if !jobs.is_empty() {
-        let count = jobs.len();
-        match store.index_files(jobs).await {
-            Ok(()) => {
-                tracing::debug!(files = count, "re-indexed batch");
-                changed = true;
-            }
-            Err(e) => tracing::warn!(error = %e, "batch re-index failed"),
-        }
-    }
-
-    changed
-}
-
-/// Sweeps stale rows for directories removed on disk.
-///
-/// notify collapses a directory removal into one event on the directory
-/// path, so `process_batch`'s per-file removal check (which only matches
-/// paths with a recognized source extension) never sees the contained
-/// files. This deletes by path prefix instead.
-async fn process_removed_dirs(
-    root: &Path,
-    store: &Arc<GraphStore>,
-    ignores: &Arc<IgnoreMatcher>,
-    paths: Vec<PathBuf>,
-) -> bool {
-    let root = root.to_path_buf();
-    let ignores = Arc::clone(ignores);
-    let prepared = tokio::task::spawn_blocking(move || {
-        let mut removed = Vec::new();
-        for path in paths {
-            let Some(rel) = project::to_rel(&path, &root) else {
-                continue;
-            };
-            match path.try_exists() {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(dir = %rel, %error, "existence check failed; skipping watcher directory and retaining index entries");
-                    continue;
-                }
-            }
-            if !ignores.is_ignored(&path, true) {
-                removed.push(rel);
-            }
-        }
-        removed
-    })
-    .await;
-    let removed = match prepared {
-        Ok(removed) => removed,
-        Err(error) => {
-            tracing::warn!(%error, "watcher directory preparation task failed; retaining index entries");
-            return false;
-        }
-    };
-
-    // Removing confirmed directory prefixes outside the blocking preparation task
-    let mut changed = false;
-    for rel in removed {
-        match store.delete_files_under_prefix(&rel).await {
-            Ok(0) => {}
-            Ok(removed) => {
-                tracing::debug!(dir = %rel, removed, "removed stale index entries for deleted directory");
-                changed = true;
-            }
-            Err(e) => tracing::warn!(dir = %rel, error = %e, "delete_files_under_prefix failed"),
-        }
-    }
-    changed
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+    use std::{fs, path::Path};
 
-    use notify::{
-        Event, EventKind,
-        event::{CreateKind, ModifyKind, RemoveKind},
-    };
-    use tokio::sync::{Mutex, mpsc};
+    use notify::event::{AccessKind, Flag};
 
-    use super::{FileWatcher, IgnoreMatcher, process_batch, process_removed_dirs, watch_loop};
-    use crate::{
-        db::{GraphStore, LeaderGuard},
-        indexer::project,
-    };
+    use super::*;
 
-    fn send_event(tx: &mpsc::UnboundedSender<Event>, kind: EventKind, path: &Path) {
-        tx.send(Event::new(kind).add_path(path.to_path_buf()))
+    fn send_event(tx: &mpsc::UnboundedSender<notify::Result<Event>>, kind: EventKind, path: &Path) {
+        tx.send(Ok(Event::new(kind).add_path(path.to_path_buf())))
             .unwrap();
     }
 
-    async fn wait_for_files(store: &Arc<GraphStore>, expected: &[&str]) {
+    async fn wait_for_files(store: &GraphStore, expected: &[&str]) {
         let expected: HashSet<_> = expected.iter().map(|path| path.to_string()).collect();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -347,12 +172,10 @@ mod tests {
         db_path: &Path,
     ) -> (
         Arc<GraphStore>,
-        Arc<IgnoreMatcher>,
-        mpsc::UnboundedSender<Event>,
+        mpsc::UnboundedSender<notify::Result<Event>>,
     ) {
         let store = Arc::new(GraphStore::open(db_path, "test-model", 2).await.unwrap());
         let leader = Arc::new(LeaderGuard::try_acquire(db_path).unwrap().unwrap());
-        let ignores = Arc::new(IgnoreMatcher::new(root));
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(watch_loop(
             root.to_path_buf(),
@@ -360,17 +183,16 @@ mod tests {
             leader,
             Arc::new(Mutex::new(())),
             None,
-            Arc::clone(&ignores),
             rx,
         ));
-        (store, ignores, tx)
+        (store, tx)
     }
 
     #[tokio::test]
-    async fn native_watcher_indexes_create_rename_and_remove() {
+    async fn native_watcher_reconciles_files_and_populated_directory_moves() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().join("project");
-        std::fs::create_dir(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let db_path = dir.path().join("graph.db");
         let store = Arc::new(GraphStore::open(&db_path, "test-model", 2).await.unwrap());
@@ -384,166 +206,96 @@ mod tests {
         )
         .unwrap();
 
-        // Exercising the native backend rather than injecting synthetic events
         let source = root.join("source.rs");
-        std::fs::write(&source, "fn source() {}\n").unwrap();
+        fs::write(&source, "fn source() {}\n").unwrap();
         wait_for_files(&store, &["source.rs"]).await;
         assert_eq!(store.file_symbols("source.rs").await.unwrap().len(), 1);
-
         let renamed = root.join("renamed.rs");
-        std::fs::rename(&source, &renamed).unwrap();
+        fs::rename(&source, &renamed).unwrap();
         wait_for_files(&store, &["renamed.rs"]).await;
+        fs::remove_file(&renamed).unwrap();
+        wait_for_files(&store, &[]).await;
 
-        std::fs::remove_file(&renamed).unwrap();
+        let outside = dir.path().join("incoming");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("lib.rs"), "fn moved() {}\n").unwrap();
+        fs::rename(&outside, root.join("old.rs")).unwrap();
+        wait_for_files(&store, &["old.rs/lib.rs"]).await;
+        fs::rename(root.join("old.rs"), root.join("new")).unwrap();
+        wait_for_files(&store, &["new/lib.rs"]).await;
+        assert_eq!(
+            store.file_symbols("new/lib.rs").await.unwrap()[0].fqn,
+            "new/lib.rs::moved"
+        );
+        fs::remove_dir_all(root.join("new")).unwrap();
         wait_for_files(&store, &[]).await;
     }
 
     #[tokio::test]
-    async fn missing_files_and_directories_remove_index_entries() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = dir.path().join("project");
-        let removed_dir = root.join("nested");
-        let source = root.join("source.rs");
-        std::fs::create_dir_all(&removed_dir).unwrap();
-        std::fs::write(&source, "fn source() {}\n").unwrap();
-        std::fs::write(removed_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
-        let store = Arc::new(
-            GraphStore::open(&dir.path().join("graph.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
-        let ignores = Arc::new(IgnoreMatcher::new(&root));
-        assert!(project::scan_project(&root, &root, &store).await.unwrap());
-
-        std::fs::remove_file(&source).unwrap();
-        std::fs::remove_dir_all(&removed_dir).unwrap();
-        assert!(process_batch(&root, &store, &ignores, vec![source]).await);
-        assert!(process_removed_dirs(&root, &store, &ignores, vec![removed_dir]).await);
-        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn filesystem_errors_retain_file_and_directory_index_entries() {
+    async fn rescan_and_backend_error_reconcile_missed_changes_without_following_links() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().join("project");
-        let removed_dir = root.join("nested");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(dir.path().join("external.rs"), "fn external() {}\n").unwrap();
         let source = root.join("source.rs");
-        std::fs::create_dir_all(&removed_dir).unwrap();
-        std::fs::write(&source, "fn source() {}\n").unwrap();
-        std::fs::write(removed_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
-        let store = Arc::new(
-            GraphStore::open(&dir.path().join("graph.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
-        let ignores = Arc::new(IgnoreMatcher::new(&root));
-        assert!(project::scan_project(&root, &root, &store).await.unwrap());
-        let indexed = store.indexed_file_mtimes().await.unwrap();
+        fs::write(&source, "fn original() {}\n").unwrap();
+        fs::write(root.join("sub/nested.rs"), "fn nested() {}\n").unwrap();
+        let (store, tx) = start_watcher(&root, &dir.path().join("graph.db")).await;
+        project::scan_project(&root, &root, &store, false)
+            .await
+            .unwrap();
 
-        // Triggering filesystem errors with local symlink loops instead of permission changes
-        std::fs::remove_file(&source).unwrap();
-        symlink("source.rs", &source).unwrap();
-        std::fs::remove_dir_all(&removed_dir).unwrap();
-        symlink("nested", &removed_dir).unwrap();
-        assert!(source.try_exists().is_err());
-        assert!(removed_dir.try_exists().is_err());
-        assert!(!process_batch(&root, &store, &ignores, vec![source]).await);
-        assert!(!process_removed_dirs(&root, &store, &ignores, vec![removed_dir]).await);
-        assert_eq!(store.indexed_file_mtimes().await.unwrap(), indexed);
+        fs::remove_file(&source).unwrap();
+        symlink(dir.path().join("external.rs"), &source).unwrap();
+        fs::remove_dir_all(root.join("sub")).unwrap();
+        symlink(dir.path(), root.join("sub")).unwrap();
+        fs::write(root.join("missed.rs"), "fn missed() {}\n").unwrap();
+        tx.send(Ok(
+            Event::new(EventKind::Access(AccessKind::Any)).set_flag(Flag::Rescan)
+        ))
+        .unwrap();
+        wait_for_files(&store, &["missed.rs"]).await;
+
+        fs::write(root.join("late.rs"), "fn late() {}\n").unwrap();
+        tx.send(Err(notify::Error::generic("test backend error")))
+            .unwrap();
+        wait_for_files(&store, &["missed.rs", "late.rs"]).await;
     }
 
     #[tokio::test]
-    async fn root_gitignore_modify_delete_create_reconciles_index() {
+    async fn nested_gitignore_events_reconcile_stale_rows_and_source_batches() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().join("project");
         let db_path = dir.path().join("graph.db");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("generated")).unwrap();
-        std::fs::write(root.join("src/keep.rs"), "fn keep() {}\n").unwrap();
-        std::fs::write(root.join("src/hidden.rs"), "fn hidden() {}\n").unwrap();
-        let deleted = root.join("src/deleted.rs");
-        std::fs::write(&deleted, "fn deleted() {}\n").unwrap();
-        std::fs::write(root.join("generated/gen.rs"), "fn gen() {}\n").unwrap();
-        let gitignore = root.join(".gitignore");
-        std::fs::write(&gitignore, "generated/\n").unwrap();
-
-        let (store, ignores, tx) = start_watcher(&root, &db_path).await;
-        assert!(ignores.is_ignored(&root.join("generated/gen.rs"), false));
-        project::scan_project(&root, &root, &store).await.unwrap();
-        wait_for_files(&store, &["src/keep.rs", "src/hidden.rs", "src/deleted.rs"]).await;
-
-        std::fs::remove_file(deleted).unwrap();
-        std::fs::write(&gitignore, "src/hidden.rs\n").unwrap();
-        send_event(&tx, EventKind::Modify(ModifyKind::Any), &gitignore);
-        wait_for_files(&store, &["src/keep.rs", "generated/gen.rs"]).await;
-        assert!(!ignores.is_ignored(&root.join("generated/gen.rs"), false));
-
-        std::fs::remove_file(&gitignore).unwrap();
-        send_event(&tx, EventKind::Remove(RemoveKind::File), &gitignore);
-        wait_for_files(
-            &store,
-            &["src/keep.rs", "src/hidden.rs", "generated/gen.rs"],
-        )
-        .await;
-
-        std::fs::write(&gitignore, "generated/\n").unwrap();
-        send_event(&tx, EventKind::Create(CreateKind::File), &gitignore);
-        wait_for_files(&store, &["src/keep.rs", "src/hidden.rs"]).await;
-    }
-
-    #[tokio::test]
-    async fn nested_gitignore_create_modify_delete_reconciles_index() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = dir.path().join("project");
-        let db_path = dir.path().join("graph.db");
-        std::fs::create_dir_all(root.join("src/gen")).unwrap();
-        std::fs::write(root.join("src/gen/old.rs"), "fn old() {}\n").unwrap();
-        std::fs::write(root.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+        fs::create_dir_all(root.join("src/gen")).unwrap();
+        let old = root.join("src/gen/old.rs");
+        let keep = root.join("src/keep.rs");
         let gitignore = root.join("src/.gitignore");
-
-        let (store, ignores, tx) = start_watcher(&root, &db_path).await;
-        assert!(!ignores.is_ignored(&root.join("src/gen/old.rs"), false));
-        project::scan_project(&root, &root, &store).await.unwrap();
+        fs::write(&old, "fn old() {}\n").unwrap();
+        fs::write(&keep, "fn keep() {}\n").unwrap();
+        let (store, tx) = start_watcher(&root, &db_path).await;
+        project::scan_project(&root, &root, &store, false)
+            .await
+            .unwrap();
         wait_for_files(&store, &["src/gen/old.rs", "src/keep.rs"]).await;
 
-        std::fs::write(&gitignore, "gen/\n").unwrap();
+        fs::write(&gitignore, "gen/\n").unwrap();
         send_event(&tx, EventKind::Create(CreateKind::File), &gitignore);
         wait_for_files(&store, &["src/keep.rs"]).await;
 
-        std::fs::write(&gitignore, "keep.rs\n").unwrap();
+        fs::write(&gitignore, "keep.rs\n").unwrap();
         send_event(&tx, EventKind::Modify(ModifyKind::Any), &gitignore);
         wait_for_files(&store, &["src/gen/old.rs"]).await;
 
-        std::fs::remove_file(&gitignore).unwrap();
+        fs::remove_file(&gitignore).unwrap();
         send_event(&tx, EventKind::Remove(RemoveKind::File), &gitignore);
         wait_for_files(&store, &["src/gen/old.rs", "src/keep.rs"]).await;
-    }
 
-    #[tokio::test]
-    async fn source_batch_refreshes_rules_after_explicit_scan() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = dir.path().join("project");
-        let db_path = dir.path().join("graph.db");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let hidden = root.join("src/hidden.rs");
-        let visible = root.join("src/visible.rs");
-        std::fs::write(&hidden, "fn hidden() {}\n").unwrap();
-
-        let (store, ignores, tx) = start_watcher(&root, &db_path).await;
-        assert!(!ignores.is_ignored(&hidden, false));
-        project::scan_project(&root, &root, &store).await.unwrap();
-        std::fs::write(root.join(".gitignore"), "src/hidden.rs\n").unwrap();
-        project::scan_project(&root, &root, &store).await.unwrap();
-        assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
-
-        std::fs::write(&hidden, "fn changed() {}\n").unwrap();
-        std::fs::write(&visible, "fn visible() {}\n").unwrap();
-        send_event(&tx, EventKind::Modify(ModifyKind::Any), &hidden);
-        send_event(&tx, EventKind::Create(CreateKind::File), &visible);
-        wait_for_files(&store, &["src/visible.rs"]).await;
-        assert!(ignores.is_ignored(&hidden, false));
+        // Applying current ignore rules even when only a source event arrives
+        fs::write(&gitignore, "gen/\n").unwrap();
+        send_event(&tx, EventKind::Modify(ModifyKind::Any), &old);
+        wait_for_files(&store, &["src/keep.rs"]).await;
     }
 }

@@ -157,6 +157,7 @@ impl Registry {
             return Ok(project);
         }
 
+        let root = indexer::canonical_project_root(Path::new(&spec.project_path))?;
         let embedding = if spec.no_semantic_search {
             None
         } else {
@@ -179,7 +180,6 @@ impl Registry {
                 .await
                 .with_context(|| format!("opening graph store {}", spec.db_path.display()))?,
         );
-        let root = PathBuf::from(&spec.project_path);
         let maintenance = Arc::new(Mutex::new(()));
 
         let watcher = if spec.watch {
@@ -212,11 +212,12 @@ impl Registry {
                 let _maintenance = project.maintenance.lock().await;
                 if project.spec.scan_on_start
                     && let Err(error) =
-                        indexer::scan_project(&project.root, &project.root, &project.store).await
+                        indexer::scan_project(&project.root, &project.root, &project.store, false)
+                            .await
                 {
                     tracing::error!(error = %format_args!("{error:#}"), "background scan failed");
                 }
-                if let Err(error) = indexer::resolve_call_graph(&project.store).await {
+                if let Err(error) = indexer::resolve_call_graph(&project.store, false).await {
                     tracing::error!(error = %format_args!("{error:#}"), "call-graph resolution failed");
                 }
                 if let Some(embedding) = project.embedding()

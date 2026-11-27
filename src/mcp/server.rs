@@ -49,7 +49,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Forces a fresh scan of the project or a source path under the selected project root, then refreshes the call graph when files changed and pending semantic embeddings whenever enabled. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Runs incrementally and skips files unchanged since the last index. Omit path to scan everything. Use after the final write when multiple writes may share a Unix-second mtime. Returns updated counts as a compact TOON object."
+        description = "Scans the project or one source path, repairs stale call edges, and refreshes pending semantic embeddings when enabled. Omit path to scan everything. Set force=true to bypass modification times and rebuild call edges, including after parser upgrades. Returns updated counts as a compact TOON object."
     )]
     async fn graph_index(
         &self,
@@ -60,15 +60,9 @@ impl GraphServer {
         let _maintenance = self.project.maintenance().lock().await;
 
         let result = async {
-            let target = match p.path {
-                Some(path) => root.join(indexer::resolve_project_relative_path(
-                    Path::new(&path),
-                    root,
-                )?),
-                None => root.to_path_buf(),
-            };
-            indexer::scan_project(&target, root, store).await?;
-            indexer::resolve_call_graph(store).await?;
+            let target = indexer::resolve_index_target(p.path.as_deref(), root)?;
+            indexer::scan_project(&target, root, store, p.force).await?;
+            indexer::resolve_call_graph(store, p.force).await?;
             if let Some(embedding) = self.project.embedding() {
                 indexer::refresh_embeddings(store, embedding)
                     .await

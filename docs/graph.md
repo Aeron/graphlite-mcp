@@ -49,22 +49,18 @@ values indicate better matches.
 
 The shared worker refreshes pending embeddings on startup and after
 `graph_index` or direct `tool index`, even when a scan finds no source changes.
-Watcher batches refresh embeddings after graph changes. Set
-`--no-semantic-search` to disable this work. An existing database re-indexes
-source files during the next full startup scan or explicit `graph_index`; when
-startup scanning is disabled, run `graph_index` once after upgrading. See
-[configuration.md](configuration.md#embedding-models) for the rules around
-changing `--embedding-model` on an existing database.
+Watcher batches also refresh pending embeddings. Set `--no-semantic-search`
+to disable this work. A failed embedding refresh leaves committed source and
+call data available. See [configuration.md](configuration.md#embedding-models)
+for model compatibility and switching models.
 
 ## Call-graph resolution
 
-After a startup or explicit scan changes the graph, or after a changed watcher
-batch, a resolution pass:
-1. Reads persisted call sites and the same-language name index from the store
-2. Resolves raw callee names using name-uniqueness heuristics
-3. Atomically replaces `calls` edges with `inferred` confidence
-
-Resolution does not read or reparse project source.
+Source updates mark call edges stale in the same database transaction.
+The next startup, explicit index, or watcher maintenance pass resolves names
+from persisted call sites and atomically replaces `calls` edges. This repairs
+interrupted rebuilds even when no source files changed. Resolution does not
+read or reparse project source.
 
 Unmatched external calls and ambiguous dispatch (multiple candidates, no type
 info) are dropped. Explicitly scoped Rust calls require a matching FQN suffix.
@@ -73,9 +69,12 @@ same-named but unrelated project symbol. No LSP required.
 
 ## Index freshness
 
-Incremental scans compare nanosecond-resolution mtimes. Existing databases
-invalidate their stored mtimes once on upgrade, so the next full scan
-re-indexes source files.
+Incremental scans compare nanosecond-resolution mtimes. Upgrades do not
+invalidate stored mtimes. For parser changes or edits that preserve mtimes,
+use `graph_index` with `force: true` or `graphlite tool index --force`.
+Watcher and explicit scans use the same project ignore rules and index only
+regular source files. The watcher reconciles directory moves and rescans after
+backend errors or missed-event notifications.
 
 One elected worker owns project maintenance and shares each project database,
 watcher, and lazy embedding model with lightweight MCP proxies. Proxies elect

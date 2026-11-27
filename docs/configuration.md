@@ -208,13 +208,15 @@ Each subcommand below wraps the identically named MCP tool; see
 Re-scans the project or one path. Wraps [`graph_index`](tools.md#graph_index).
 
 ```
-graphlite tool index [PATH]
+graphlite tool index [PATH] [--force]
 ```
 
 | Argument | Kind | Description |
 |---|---|---|
 | `path` | positional, optional | Source file or directory under the selected project root; omit to scan the entire project |
+| `--force` | flag | Reparse files even when their mtimes match the index and rebuild call edges |
 
+Use `--force` after parser upgrades or when edits preserve modification times.
 The command exits with an error when another process owns maintenance for the
 same project database.
 

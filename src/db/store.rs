@@ -168,45 +168,7 @@ impl GraphStore {
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        Self::write_file_in_tx(&tx, rel_path, language, mtime, result).await?;
-        Self::invalidate_calls(&tx).await?;
-        tx.commit().await?;
-        Ok(())
-    }
 
-    /// Replaces the indexed data for many files in a single transaction.
-    ///
-    /// The file watcher uses this to collapse a burst of change events into one
-    /// write, rather than one transaction per file.
-    pub async fn index_files(
-        &self,
-        batch: Vec<(String, Language, i64, ParseResult)>,
-    ) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let conn = self.write_conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
-            .await?;
-        for (rel_path, language, mtime, result) in batch {
-            Self::write_file_in_tx(&tx, &rel_path, language, mtime, result).await?;
-        }
-        Self::invalidate_calls(&tx).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Rewrites one file's nodes, edges, call sites, and index state in an open transaction.
-    ///
-    /// Callers own the transaction and its commit; this only stages the writes.
-    async fn write_file_in_tx(
-        tx: &libsql::Transaction,
-        rel_path: &str,
-        language: Language,
-        mtime: i64,
-        result: ParseResult,
-    ) -> Result<()> {
         // Removing stale data for this file before reinserting
         tx.execute(
             "delete from nodes where file = ?",
@@ -283,14 +245,15 @@ impl GraphStore {
         tx.execute(
             "insert or replace into files (path, language, mtime)
              values (?, ?, ?)",
-            libsql::params_from_iter(vec![
+            libsql::params_from_iter([
                 Value::Text(rel_path.to_owned()),
                 Value::Text(language.to_string()),
                 Value::Integer(mtime),
             ]),
         )
         .await?;
-
+        Self::invalidate_calls(&tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -313,40 +276,6 @@ impl GraphStore {
         Self::invalidate_calls(&tx).await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    /// Removes all indexed data for files at or under a directory prefix.
-    ///
-    /// notify reports a directory removal as one event on the directory path,
-    /// not one event per contained file, so per-file cleanup never fires for
-    /// them; the watcher uses this to sweep the stale rows directly. Returns
-    /// the number of file rows removed.
-    pub async fn delete_files_under_prefix(&self, rel_prefix: &str) -> Result<usize> {
-        let conn = self.write_conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
-            .await?;
-        let nested = format!("{rel_prefix}/");
-        tx.execute(
-            "delete from nodes where file = ? or instr(file, ?) = 1",
-            libsql::params_from_iter([
-                Value::Text(rel_prefix.to_owned()),
-                Value::Text(nested.clone()),
-            ]),
-        )
-        .await?;
-        let removed = tx
-            .execute(
-                "delete from files where path = ? or instr(path, ?) = 1",
-                libsql::params_from_iter([Value::Text(rel_prefix.to_owned()), Value::Text(nested)]),
-            )
-            .await?;
-        let removed = usize::try_from(removed)?;
-        if removed != 0 {
-            Self::invalidate_calls(&tx).await?;
-        }
-        tx.commit().await?;
-        Ok(removed)
     }
 
     /// Finds nodes whose name starts with `prefix`.
@@ -849,6 +778,7 @@ impl GraphStore {
     /// Rebuilds stale call edges from one transaction snapshot.
     pub(crate) async fn rebuild_calls(
         &self,
+        force: bool,
         resolve: impl Fn(&str, &str, &HashMap<String, Vec<String>>) -> Option<String>,
     ) -> Result<()> {
         let conn = self.write_conn.lock().await;
@@ -856,12 +786,13 @@ impl GraphStore {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
         // Treating a missing marker as stale also repairs databases from older binaries
-        if tx
-            .query("select 1 from meta where key = 'calls_current'", ())
-            .await?
-            .next()
-            .await?
-            .is_some()
+        if !force
+            && tx
+                .query("select 1 from meta where key = 'calls_current'", ())
+                .await?
+                .next()
+                .await?
+                .is_some()
         {
             return Ok(());
         }
@@ -1217,57 +1148,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_files_under_prefix_matches_literal_directory() {
-        let (store, _dir) = new_store().await;
-        for (path, name) in [
-            ("src/a_b%/one.rs", "one"),
-            ("src/a_b%/sub/two.rs", "two"),
-            ("src/axb%/keep.rs", "keep"),
-            ("src/a_bX/keep.rs", "also_keep"),
-            ("src/a_b%more/keep.rs", "third_keep"),
-        ] {
-            store
-                .index_file(
-                    path,
-                    Language::Rust,
-                    1,
-                    ParseResult {
-                        nodes: vec![ParsedNode {
-                            kind: NodeKind::Fn,
-                            name: name.into(),
-                            fqn: format!("{path}::{name}"),
-                            line: 1,
-                            col: 0,
-                            content: String::new(),
-                        }],
-                        edges: vec![],
-                        call_sites: vec![],
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            store.delete_files_under_prefix("src/a_b%").await.unwrap(),
-            2
-        );
-        let files = store.indexed_file_mtimes().await.unwrap();
-        assert_eq!(files.len(), 3);
-        assert!(files.keys().all(|path| path.contains("keep.rs")));
-        assert!(
-            store
-                .file_symbols("src/a_b%/one.rs")
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            store.file_symbols("src/axb%/keep.rs").await.unwrap().len(),
-            1
-        );
-    }
-
-    #[tokio::test]
     async fn find_nodes_no_match_returns_empty() {
         let (store, _dir) = sample_store().await;
         assert!(
@@ -1471,29 +1351,23 @@ mod tests {
             .unwrap();
 
         // Checking rollback after node deletion and its cascades have run
-        for prefix in [None, Some("src"), Some("src/lib.rs")] {
-            let result = match prefix {
-                Some(prefix) => store.delete_files_under_prefix(prefix).await.map(|_| ()),
-                None => store.delete_file("src/lib.rs").await,
-            };
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains("blocked file deletion"));
-            let stats = store.stats().await.unwrap();
-            assert_eq!(stats.total_nodes, 3);
-            assert_eq!(stats.total_edges, 2);
-            assert_eq!(stats.total_files, 1);
-            assert_eq!(
-                store.indexed_file_mtimes().await.unwrap().get("src/lib.rs"),
-                Some(&1)
-            );
-            assert_eq!(
-                GraphStore::persisted_call_sites(&store.read_conn)
-                    .await
-                    .unwrap()
-                    .len(),
-                1
-            );
-        }
+        let error = store.delete_file("src/lib.rs").await.unwrap_err();
+        assert!(error.to_string().contains("blocked file deletion"));
+        let stats = store.stats().await.unwrap();
+        assert_eq!(stats.total_nodes, 3);
+        assert_eq!(stats.total_edges, 2);
+        assert_eq!(stats.total_files, 1);
+        assert_eq!(
+            store.indexed_file_mtimes().await.unwrap().get("src/lib.rs"),
+            Some(&1)
+        );
+        assert_eq!(
+            GraphStore::persisted_call_sites(&store.read_conn)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1526,35 +1400,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[tokio::test]
-    async fn delete_files_under_prefix_removes_nested_and_exact_matches() {
-        let (store, _dir) = new_store().await;
-        let empty = || ParseResult {
-            nodes: vec![],
-            edges: vec![],
-            call_sites: vec![],
-        };
-        store
-            .index_file("cmd/root.go", Language::Go, 1, empty())
-            .await
-            .unwrap();
-        store
-            .index_file("cmd/deploy.go", Language::Go, 1, empty())
-            .await
-            .unwrap();
-        store
-            .index_file("other/keep.go", Language::Go, 1, empty())
-            .await
-            .unwrap();
-
-        let removed = store.delete_files_under_prefix("cmd").await.unwrap();
-        assert_eq!(removed, 2);
-        let mtimes = store.indexed_file_mtimes().await.unwrap();
-        assert!(!mtimes.contains_key("cmd/root.go"));
-        assert!(!mtimes.contains_key("cmd/deploy.go"));
-        assert_eq!(mtimes.get("other/keep.go"), Some(&1));
     }
 
     #[tokio::test]
@@ -1723,25 +1568,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_files_records_all_paths_in_one_batch() {
-        let (store, _dir) = new_store().await;
-        let empty = || ParseResult {
-            nodes: vec![],
-            edges: vec![],
-            call_sites: vec![],
-        };
-        store
-            .index_files(vec![
-                ("src/a.rs".into(), Language::Rust, 1, empty()),
-                ("src/b.rs".into(), Language::Rust, 2, empty()),
-            ])
-            .await
-            .unwrap();
-        let mtimes = store.indexed_file_mtimes().await.unwrap();
-        assert_eq!(mtimes.len(), 2);
-    }
-
-    #[tokio::test]
     async fn duplicate_fqn_within_file_does_not_abort() {
         let (store, _dir) = new_store().await;
         let dup = |fqn: &str| ParsedNode {
@@ -1786,11 +1612,11 @@ mod tests {
         fs::write(root.join("old.rs"), "fn callee() {}").unwrap();
         let path = dir.path().join("graph.db");
         let store = Arc::new(GraphStore::open(&path, "test-model", 2).await.unwrap());
-        scan_project(&root, &root, &store).await.unwrap();
-        resolve_call_graph(&store).await.unwrap();
+        scan_project(&root, &root, &store, false).await.unwrap();
+        resolve_call_graph(&store, false).await.unwrap();
 
         fs::rename(root.join("old.rs"), root.join("new.rs")).unwrap();
-        assert!(scan_project(&root, &root, &store).await.unwrap());
+        assert!(scan_project(&root, &root, &store, false).await.unwrap());
         store
             .write_conn
             .lock()
@@ -1802,7 +1628,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(resolve_call_graph(&store).await.is_err());
+        assert!(resolve_call_graph(&store, false).await.is_err());
         assert_eq!(
             store.callees("main.rs::caller").await.unwrap(),
             [("old.rs::callee".into(), EdgeKind::Calls)]
@@ -1817,14 +1643,16 @@ mod tests {
             .execute("drop trigger fail_calls", ())
             .await
             .unwrap();
-        assert!(!scan_project(&root, &root, &store).await.unwrap());
-        resolve_call_graph(&store).await.unwrap();
+        assert!(!scan_project(&root, &root, &store, false).await.unwrap());
+        resolve_call_graph(&store, false).await.unwrap();
         assert_eq!(
             store.callees("main.rs::caller").await.unwrap(),
             [("new.rs::callee".into(), EdgeKind::Calls)]
         );
         store
-            .rebuild_calls(|_, _, _| panic!("clean call graph must not be rebuilt"))
+            .rebuild_calls(false, |_, _, _| {
+                panic!("clean call graph must not be rebuilt")
+            })
             .await
             .unwrap();
     }

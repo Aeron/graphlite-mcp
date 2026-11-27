@@ -73,6 +73,51 @@ fn invalid_index_target_does_not_create_storage() {
 }
 
 #[test]
+fn forced_index_repairs_same_timestamp_edits() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir().unwrap();
+    let source = project.path().join("main.rs");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+            .arg("tool")
+            .args(args)
+            .args(["--no-semantic-search", "--format", "json", "--project-path"])
+            .arg(project.path())
+            .arg("--db-dir")
+            .arg(db_dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    fs::write(&source, "fn caller() { before(); } fn before() {}\n").unwrap();
+    let mtime = source.metadata().unwrap().modified().unwrap();
+    run(&["index"]);
+    fs::write(&source, "fn caller() { after(); } fn after() {}\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    assert_eq!(source.metadata().unwrap().modified().unwrap(), mtime);
+
+    run(&["index"]);
+    assert_eq!(run(&["find", "after"]), serde_json::json!([]));
+    run(&["index", "main.rs", "--force"]);
+    assert_eq!(run(&["find", "after"])[0]["fqn"], "main.rs::after");
+    assert_eq!(
+        run(&["callees", "main.rs::caller"])[0]["to_fqn"],
+        "main.rs::after"
+    );
+}
+
+#[test]
 fn tool_writes_logs_to_explicit_file() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir().unwrap();
