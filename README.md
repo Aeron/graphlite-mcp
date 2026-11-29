@@ -111,8 +111,9 @@ elects itself as the shared worker; later processes keep their MCP sessions
 local and proxy graph operations to it. One worker can host many projects,
 with one database and watcher per active project and one lazy embedding model
 instance per selected model. If the worker exits, a proxy promotes itself and
-the others reconnect automatically. A request active during failover can fail
-once and should be retried.
+the others reconnect automatically. In-flight requests are not replayed and
+can fail even if a write committed. Verify whether a write took effect before
+retrying it.
 
 ## Direct CLI
 

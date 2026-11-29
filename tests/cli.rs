@@ -50,6 +50,39 @@ fn tool_json_output_omits_logs() {
 }
 
 #[test]
+fn text_escapes_filename_controls_but_json_keeps_the_fqn() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir().unwrap();
+    let path = "a\u{85}b.rs";
+    fs::write(project.path().join(path), "fn example() {}\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+            .arg("tool")
+            .args(args)
+            .args(["--no-semantic-search", "--project-path"])
+            .arg(project.path())
+            .arg("--db-dir")
+            .arg(db_dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["index"]);
+    let text = run(&["find", "example"]);
+    assert!(!text.contains('\u{85}'));
+    assert!(text.contains(r"a\\u{85}b.rs::example"), "{text}");
+    let json =
+        serde_json::from_str::<serde_json::Value>(&run(&["find", "example", "--format", "json"]))
+            .unwrap();
+    assert_eq!(json[0]["fqn"], format!("{path}::example"));
+}
+
+#[test]
 fn invalid_index_target_does_not_create_storage() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = project.path().join("missing-db-dir");

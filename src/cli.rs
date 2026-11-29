@@ -20,7 +20,7 @@ use crate::{
     },
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
-        traverse_json,
+        toon_text, traverse_json,
     },
 };
 
@@ -270,7 +270,7 @@ fn empty_stats() -> Value {
 
 fn write_value(format: OutputFormat, value: impl Serialize) -> Result<()> {
     let text = match format {
-        OutputFormat::Text => serde_toon::to_string(&value)?,
+        OutputFormat::Text => toon_text(value)?,
         OutputFormat::Json => serde_json::to_string_pretty(&value)?,
     };
     let stdout = std::io::stdout();

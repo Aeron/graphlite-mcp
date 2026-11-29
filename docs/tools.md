@@ -7,7 +7,10 @@ full CLI shape, and configuration, see [configuration.md](configuration.md).
 MCP requests and tool arguments use JSON. Structured tool results are
 encoded as [TOON](https://toonformat.dev). Row-oriented results use tables
 that avoid repeating keys; `graph_stats` and `graph_index` use nested
-objects for grouped counts. Tool errors remain plain text.
+objects for grouped counts. TOON displays DEL, C1 controls, and Unicode line
+separators in string values as visible `\u{...}` escapes. Use CLI `--format json`
+when you need the original value, such as an FQN containing one of these
+characters. Tool errors remain plain text.
 
 Caller and neighbor rows are intentionally flat. Caller rows contain `fqn`,
 node `kind`, `line`, edge kind as `via`, and `confidence`. Neighbor output

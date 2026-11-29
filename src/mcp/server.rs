@@ -16,7 +16,7 @@ use crate::{
     indexer,
     output::{
         callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
-        traverse_json,
+        toon_text, traverse_json,
     },
     worker::ProjectHandle,
 };
@@ -259,8 +259,8 @@ pub(crate) fn server_info() -> ServerInfo {
 
 /// Encodes uniform structured output as TOON text.
 fn tool_ok(value: impl serde::Serialize) -> Result<CallToolResult, McpError> {
-    let body = serde_toon::to_string(&value)
-        .map_err(|e| tool_err_mcp(format!("failed to encode TOON output: {e}")))?;
+    let body =
+        toon_text(value).map_err(|e| tool_err_mcp(format!("failed to encode TOON output: {e}")))?;
     Ok(CallToolResult::success(vec![Content::text(body)]))
 }
 

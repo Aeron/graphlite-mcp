@@ -64,4 +64,4 @@ Graph updates on file change (watcher) and first project use (startup scan). Mai
 
 ## Shared worker
 
-Ordinary server processes elect one shared worker per database directory. Other processes proxy graph operations while keeping their client MCP sessions local. The worker holds one database and watcher per active project and loads each selected embedding model lazily once across projects. If it exits, one proxy promotes automatically and the others reconnect. Retry a request that overlaps failover.
+Ordinary server processes elect one shared worker per database directory. Other processes proxy graph operations while keeping their client MCP sessions local. The worker holds one database and watcher per active project and loads each selected embedding model lazily once across projects. If it exits, one proxy promotes automatically and the others reconnect. In-flight requests are not replayed. Check whether a write took effect before retrying it.
