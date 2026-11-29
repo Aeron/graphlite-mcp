@@ -339,17 +339,21 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Returns embedding inputs for symbols without stored vectors.
-    pub async fn pending_embedding_inputs(&self) -> Result<Vec<(i64, String)>> {
+    /// Returns a page of embedding inputs for symbols without vectors after `after_id`.
+    pub async fn pending_embedding_inputs(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>> {
         let mut rows = self
             .read_conn
             .query(
                 "select n.id, n.language, n.kind, n.fqn, n.content
                  from nodes n
                  left join node_embeddings e on e.node_id = n.id
-                 where n.kind != 'file' and n.content != '' and e.node_id is null
-                 order by n.id",
-                (),
+                 where n.id > ? and n.kind != 'file' and n.content != '' and e.node_id is null
+                 order by n.id limit ?",
+                libsql::params![after_id, i64::try_from(limit)?],
             )
             .await?;
         let mut inputs = Vec::new();
@@ -403,16 +407,20 @@ impl GraphStore {
         }
         let tx = self.read_transaction().await?;
         let conn = &tx;
-        if count(conn, "select count(*) from node_embeddings").await? == 0
-            && count(conn, "select count(*) from nodes where kind != 'file'").await? > 0
-        {
-            return Err(anyhow!(
-                "semantic index is empty; run graph_index or tool index to build embeddings"
-            ));
+        let mut filters = Vec::new();
+        let mut filter_params = Vec::new();
+        if let Some(language) = language {
+            filters.push("n.language = ?");
+            filter_params.push(Value::Text(language.to_string()));
+        }
+        if let Some(kind) = kind {
+            filters.push("n.kind = ?");
+            filter_params.push(Value::Text(kind.to_string()));
         }
 
         let embedding = floats_to_blob(query_embedding);
-        let (sql, params) = if language.is_none() && kind.is_none() {
+        let unfiltered = filters.is_empty();
+        let (sql, params) = if unfiltered {
             (
                 format!(
                     "select n.id, n.kind, n.fqn, n.file, n.line,
@@ -425,16 +433,8 @@ impl GraphStore {
                 vec![Value::Blob(embedding), Value::Integer(limit)],
             )
         } else {
-            let mut clauses = Vec::new();
             let mut params = vec![Value::Blob(embedding)];
-            if let Some(language) = language {
-                clauses.push("n.language = ?");
-                params.push(Value::Text(language.to_string()));
-            }
-            if let Some(kind) = kind {
-                clauses.push("n.kind = ?");
-                params.push(Value::Text(kind.to_string()));
-            }
+            params.extend(filter_params.iter().cloned());
             params.push(Value::Integer(limit));
             (
                 format!(
@@ -445,7 +445,7 @@ impl GraphStore {
                      where {}
                      order by score desc
                      limit ?",
-                    clauses.join(" and ")
+                    filters.join(" and ")
                 ),
                 params,
             )
@@ -455,6 +455,28 @@ impl GraphStore {
         let mut results = Vec::new();
         while let Some(row) = rows.next().await? {
             results.push((parse_node_row(&row)?, row.get(5)?));
+        }
+        if results.is_empty() {
+            filters.extend(["n.kind != 'file'", "n.content != ''"]);
+            // Checking for stored vectors separately only when ANN could have missed one
+            if unfiltered {
+                filters.push("not exists (select 1 from node_embeddings)");
+            }
+            let sql = format!(
+                "select 1 from nodes n where {} limit 1",
+                filters.join(" and ")
+            );
+            let mut rows = conn
+                .query(&sql, libsql::params_from_iter(filter_params))
+                .await?;
+            if rows.next().await?.is_some() {
+                let state = if unfiltered {
+                    "semantic index is empty"
+                } else {
+                    "semantic index is empty for matching symbols"
+                };
+                bail!("{state}; run graph_index or tool index to build embeddings");
+            }
         }
         Ok(results)
     }
@@ -1051,10 +1073,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_embedding_inputs_pages_by_node_id() {
+        let (store, _dir) = sample_store().await;
+        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
+        let first = store.pending_embedding_inputs(0, 1).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, nodes[0].id);
+        let second = store.pending_embedding_inputs(first[0].0, 1).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, nodes[1].id);
+        assert!(
+            store
+                .pending_embedding_inputs(second[0].0, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Resuming from the beginning after committing only the first page
+        store
+            .insert_embeddings(vec![(first[0].0, vec![1.0, 0.0])])
+            .await
+            .unwrap();
+        assert_eq!(store.pending_embedding_inputs(0, 2).await.unwrap(), second);
+    }
+
+    #[tokio::test]
     async fn semantic_search_uses_vector_index_and_filters() {
         let (store, dir) = sample_store().await;
-        let pending = store.pending_embedding_inputs().await.unwrap();
-        assert_eq!(pending.len(), 2);
         let error = store
             .semantic_search(&[1.0, 0.0], None, None, 1)
             .await
@@ -1096,6 +1142,59 @@ mod tests {
             .unwrap();
         assert_eq!(methods.len(), 1);
         assert_eq!(methods[0].0.fqn, "src/lib.rs::Foo::new");
+    }
+
+    #[tokio::test]
+    async fn semantic_search_checks_readiness_for_matching_symbols() {
+        let (store, _dir) = new_store().await;
+        let mut result = sample_result();
+        result.nodes.push(ParsedNode {
+            kind: NodeKind::Const,
+            name: "EMPTY".into(),
+            fqn: "src/lib.rs::EMPTY".into(),
+            line: 3,
+            col: 0,
+            content: String::new(),
+        });
+        store
+            .index_file("src/lib.rs", Language::Rust, 1, result)
+            .await
+            .unwrap();
+        let query = [1.0, 0.0];
+        for (language, kind) in [
+            (Language::Go, NodeKind::Method),
+            (Language::Rust, NodeKind::File),
+            (Language::Rust, NodeKind::Const),
+        ] {
+            assert!(
+                store
+                    .semantic_search(&query, Some(language), Some(kind), 5)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // Storing a vector for only the struct to exercise partial coverage
+        let foo_id = store.file_symbols("src/lib.rs").await.unwrap()[0].id;
+        store
+            .insert_embeddings(vec![(foo_id, query.to_vec())])
+            .await
+            .unwrap();
+        let error = store
+            .semantic_search(&query, Some(Language::Rust), Some(NodeKind::Method), 5)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "semantic index is empty for matching symbols; run graph_index or tool index to build embeddings"
+        );
+        let rust = store
+            .semantic_search(&query, Some(Language::Rust), None, 5)
+            .await
+            .unwrap();
+        assert_eq!(rust.len(), 1);
+        assert_eq!(rust[0].0.id, foo_id);
     }
 
     #[tokio::test]

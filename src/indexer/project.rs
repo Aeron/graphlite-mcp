@@ -292,16 +292,21 @@ pub async fn refresh_embeddings(
     store: &Arc<GraphStore>,
     embedding: &EmbeddingService,
 ) -> Result<usize> {
-    let mut pending = store.pending_embedding_inputs().await?.into_iter();
+    let batch_size = embedding.batch_size();
+    let mut after_id = 0;
     let mut stored = 0usize;
-    while pending.len() > 0 {
-        let (node_ids, texts): (Vec<_>, Vec<_>) =
-            pending.by_ref().take(embedding.batch_size()).unzip();
+    loop {
+        let pending = store.pending_embedding_inputs(after_id, batch_size).await?;
+        let Some(&(last_id, _)) = pending.last() else {
+            break;
+        };
+        let (node_ids, texts): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
         let vectors = embedding.embed_batch_owned(texts).await?;
         stored += vectors.len();
         store
             .insert_embeddings(node_ids.into_iter().zip(vectors).collect())
             .await?;
+        after_id = last_id;
     }
     tracing::info!(stored, "semantic embedding refresh complete");
     Ok(stored)

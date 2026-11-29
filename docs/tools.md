@@ -32,7 +32,8 @@ semantic embeddings refresh when enabled, even when the scan is unchanged.
 Incremental scans use nanosecond mtimes. Use `force: true` after parser
 upgrades or for changes that kept the same mtime. Returns updated counts as
 a compact TOON object. Incomplete walks retain unseen indexed files instead of
-treating filesystem errors as deletions.
+treating filesystem errors as deletions. If embedding refresh fails, the tool
+reports the failure and keeps the committed structural index and vectors.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
 worker that owns project maintenance. Direct `tool index` exits with an error
@@ -69,7 +70,9 @@ Finds code symbols by semantic meaning rather than identifier spelling. Use
 for intent queries such as "retry failed requests", then pass returned FQNs
 to `graph_neighbors` or `graph_traverse`. Unavailable with
 `--no-semantic-search`. Returns flat TOON rows with `fqn`, `kind`, `file`,
-`line`, and cosine similarity `score`; higher scores are better.
+`line`, and cosine similarity `score`; higher scores are better. If matching
+symbols exist but none have vectors, the tool asks you to build embeddings.
+If only some have vectors, it searches those available.
 
 | Parameter | Required | Description |
 |---|---|---|
