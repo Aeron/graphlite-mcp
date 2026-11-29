@@ -46,26 +46,40 @@ pub struct Config {
     allow_home: bool,
 
     /// Scans the project for code files on server start.
-    /// Disable with --no-scan-on-start when the graph is already current.
     #[arg(
         long = "scan-on-start",
         env = "GRAPHLITE_SCAN_ON_START",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
         default_value_t = true,
         value_parser = clap::builder::BoolishValueParser::new(),
         global = true
     )]
-    pub scan_on_start: bool,
+    scan_on_start: bool,
+
+    /// Skips the startup scan even when it is enabled elsewhere.
+    #[arg(long, global = true)]
+    no_scan_on_start: bool,
 
     /// Watches for file changes and re-indexes affected files automatically.
-    /// Disable with --no-watch to run in on-demand-only mode.
     #[arg(
         long = "watch",
         env = "GRAPHLITE_WATCH",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
         default_value_t = true,
         value_parser = clap::builder::BoolishValueParser::new(),
         global = true
     )]
-    pub watch: bool,
+    watch: bool,
+
+    /// Disables file watching even when it is enabled elsewhere.
+    #[arg(long, global = true)]
+    no_watch: bool,
 
     /// Disables semantic embeddings and semantic search.
     #[arg(
@@ -181,6 +195,16 @@ impl From<EmbeddingModel> for fastembed::EmbeddingModel {
 }
 
 impl Config {
+    /// Reports whether to scan on startup.
+    pub fn scan_on_start(&self) -> bool {
+        self.scan_on_start && !self.no_scan_on_start
+    }
+
+    /// Reports whether to watch source files.
+    pub fn watch(&self) -> bool {
+        self.watch && !self.no_watch
+    }
+
     /// Returns the resolved embedding model cache directory.
     pub fn embedding_cache_dir(&self) -> PathBuf {
         let path = match &self.embedding_cache_dir {
@@ -403,7 +427,9 @@ mod tests {
             allow_root: false,
             allow_home: false,
             scan_on_start: true,
+            no_scan_on_start: false,
             watch: true,
+            no_watch: false,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
@@ -420,7 +446,9 @@ mod tests {
             allow_root: false,
             allow_home: false,
             scan_on_start: true,
+            no_scan_on_start: false,
             watch: true,
+            no_watch: false,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),

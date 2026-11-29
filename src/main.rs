@@ -27,8 +27,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => {
             info!(
                 project = config.explicit_project_path().unwrap_or("<auto>"),
-                scan_on_start = config.scan_on_start,
-                watch = config.watch,
+                scan_on_start = config.scan_on_start(),
+                watch = config.watch(),
                 "starting graphlite"
             );
             ProxyServer::new(config).run().await

@@ -20,8 +20,10 @@ Run `graphlite --help` for Clap's own generated usage listing.
 | `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; see [embedding models](#embedding-models) below |
 | `--embedding-max-batch-size` | `GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE` | `128` | Requested inference batch cap; effective size also respects the model tier cap |
 | `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
-| `--scan-on-start` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
-| `--watch` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
+| `--scan-on-start[=<bool>]` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
+| `--no-scan-on-start` | | `false` | Skip startup scan, overriding `--scan-on-start` and its env var |
+| `--watch[=<bool>]` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
+| `--no-watch` | | `false` | Disable watching, overriding `--watch` and its env var |
 | `--allow-root` | `GRAPHLITE_ALLOW_ROOT` | `false` | Allow `/` as project path |
 | `--allow-home` | `GRAPHLITE_ALLOW_HOME` | `false` | Allow home directory as project path |
 | `--log-file` | `GRAPHLITE_LOG_FILE` | - | Write logs to file instead of stderr |

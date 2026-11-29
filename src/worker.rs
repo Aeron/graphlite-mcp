@@ -54,8 +54,8 @@ impl ProjectSpec {
         Self {
             db_path: config.db_path_for(&project_path),
             project_path,
-            scan_on_start: config.scan_on_start,
-            watch: config.watch,
+            scan_on_start: config.scan_on_start(),
+            watch: config.watch(),
             no_semantic_search: config.no_semantic_search,
             embedding_model: config.embedding_model,
             embedding_max_batch_size: config.embedding_max_batch_size,

@@ -310,6 +310,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_indexing_switches() {
+        for (flags, enabled) in [
+            (&["--watch", "--scan-on-start"][..], true),
+            (&["--watch=false", "--scan-on-start=false"][..], false),
+            (
+                &[
+                    "--watch=true",
+                    "--no-watch",
+                    "--scan-on-start=true",
+                    "--no-scan-on-start",
+                ][..],
+                false,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["graphlite", "serve"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            assert_eq!(cli.config.watch(), enabled, "{flags:?}");
+            assert_eq!(cli.config.scan_on_start(), enabled, "{flags:?}");
+        }
+    }
+
+    #[test]
     fn parses_no_semantic_search() {
         let cli = Cli::try_parse_from(["graphlite", "serve", "--no-semantic-search"]).unwrap();
         assert!(cli.config.no_semantic_search);
