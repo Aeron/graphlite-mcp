@@ -219,7 +219,46 @@ fn forward_error(error: ServiceError) -> McpError {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::poll_fn, pin::pin, task::Poll};
+
+    use rmcp::transport::{IntoTransport, Transport};
+    use tokio::io::{self, AsyncWrite, AsyncWriteExt};
+
     use super::*;
+
+    #[tokio::test]
+    async fn split_frames_survive_cancelled_receive() {
+        const PREFIX: &[u8] = br#"{"jsonrpc":"2.0","method":"ping","id": "#;
+
+        let (reader, mut writer) = io::duplex(128);
+        writer.write_all(PREFIX).await.unwrap();
+        verify_split_frame((reader, io::sink()).into_transport(), writer).await;
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(PREFIX).await.unwrap();
+        socket.readable().await.unwrap();
+        verify_split_frame(socket.into_transport(), peer).await;
+    }
+
+    async fn verify_split_frame(
+        mut transport: impl Transport<RoleServer>,
+        mut writer: impl AsyncWrite + Unpin,
+    ) {
+        // Dropping the pending receive after it reads the prefix without the newline
+        {
+            let mut receive = pin!(transport.receive());
+            poll_fn(|cx| {
+                assert!(receive.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        writer.write_all(b"42}\n").await.unwrap();
+        writer.shutdown().await.unwrap();
+        let frame = transport.receive().await.expect("split request was lost");
+        assert_eq!(serde_json::to_value(frame).unwrap()["id"], 42);
+        assert!(transport.receive().await.is_none());
+    }
 
     #[tokio::test]
     async fn shutdown_propagates_task_failure() {

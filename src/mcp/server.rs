@@ -261,11 +261,11 @@ pub(crate) fn server_info() -> ServerInfo {
 fn tool_ok(value: impl serde::Serialize) -> Result<CallToolResult, McpError> {
     let body =
         toon_text(value).map_err(|e| tool_err_mcp(format!("failed to encode TOON output: {e}")))?;
-    Ok(CallToolResult::success(vec![Content::text(body)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(body)]))
 }
 
 fn tool_err(msg: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::error(vec![Content::text(format!(
+    Ok(CallToolResult::error(vec![ContentBlock::text(format!(
         "{msg:#}"
     ))]))
 }
@@ -368,9 +368,9 @@ mod output_tests {
         ]);
 
         let result = tool_ok(expected.clone()).unwrap();
-        let RawContent::Text(content) = &result.content[0].raw else {
-            panic!("expected text tool content")
-        };
+        let content = result.content[0]
+            .as_text()
+            .expect("expected text tool content");
         let actual: serde_json::Value = serde_toon::from_str(&content.text).unwrap();
 
         assert_eq!(actual, expected);
@@ -387,9 +387,9 @@ mod output_tests {
             ),
         ] {
             let result = tool_ok(expected.clone()).unwrap();
-            let RawContent::Text(content) = &result.content[0].raw else {
-                panic!("expected text tool content")
-            };
+            let content = result.content[0]
+                .as_text()
+                .expect("expected text tool content");
             assert_eq!(content.text, text);
             let actual: serde_json::Value = serde_toon::from_str(&content.text).unwrap();
             assert_eq!(actual, expected);
@@ -417,9 +417,9 @@ mod output_tests {
         });
 
         let result = tool_ok(stats).unwrap();
-        let RawContent::Text(content) = &result.content[0].raw else {
-            panic!("expected text tool content")
-        };
+        let content = result.content[0]
+            .as_text()
+            .expect("expected text tool content");
         let actual: serde_json::Value = serde_toon::from_str(&content.text).unwrap();
 
         assert_eq!(actual, expected);

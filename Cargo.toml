@@ -14,7 +14,7 @@ include = ["/src/**/*", "/docs/**/*.md", "/build.rs", "/LICENSE", "/README.md"]
 
 [dependencies]
 # MCP server: official Rust SDK with stdio transport and tool macros
-rmcp = { version = "1.6.0", features = ["client", "server", "transport-io", "macros", "schemars"] }
+rmcp = { version = "2.1.0", features = ["client", "server", "transport-io", "macros", "schemars"] }
 
 # Database: libsql (SQLite fork) with graph and vector support
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }

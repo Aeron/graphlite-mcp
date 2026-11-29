@@ -103,6 +103,8 @@ because the database directory is canonicalized.
 When upgrading from temporary socket paths, stop all existing `serve`
 processes sharing the database directory before starting upgraded processes.
 Old and new peers share the lock but cannot connect to each other's sockets.
+Restart every `serve` process after upgrading to pick up MCP transport fixes
+on both sides of the worker connection.
 
 The worker opens one database and starts one watcher per active project.
 Embedding models load lazily and are shared by model across projects. Projects
