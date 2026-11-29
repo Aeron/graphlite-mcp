@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use super::{field_text, node_text, parse_tree, synthetic_file_result};
@@ -16,36 +18,124 @@ pub fn parse_python(source: &str, rel_path: &str) -> ParseResult {
 
     let src = source.as_bytes();
     let root = tree.root_node();
-    walk_module(src, root, rel_path, rel_path, &mut result);
-    result.call_sites = extract_call_sites_from_tree(src, root, rel_path);
+    let overloads = OverloadImports::from_module(src, root);
+    walk_definitions(src, root, rel_path, &overloads, &mut result);
     result
 }
 
-fn walk_module(
+#[derive(Default)]
+struct OverloadImports<'a> {
+    names: Vec<&'a str>,
+    modules: Vec<&'a str>,
+}
+
+impl<'a> OverloadImports<'a> {
+    fn from_module(src: &'a [u8], root: Node<'_>) -> Self {
+        let is_typing = |name: &str| matches!(name, "typing" | "typing_extensions");
+        let mut imports = Self::default();
+
+        // Collecting direct module imports without tracking rebinding
+        let mut cursor = root.walk();
+        for stmt in root.named_children(&mut cursor) {
+            let from_typing = match stmt.kind() {
+                "import_statement" => false,
+                "import_from_statement" if is_typing(field_text(stmt, "module_name", src)) => true,
+                _ => continue,
+            };
+            let mut cursor = stmt.walk();
+            for imported in stmt.children_by_field_name("name", &mut cursor) {
+                let (name, binding) = if imported.kind() == "aliased_import" {
+                    (
+                        field_text(imported, "name", src),
+                        field_text(imported, "alias", src),
+                    )
+                } else {
+                    let name = node_text(imported, src);
+                    (name, name)
+                };
+                match from_typing {
+                    true if name == "overload" => imports.names.push(binding),
+                    false if is_typing(name) => imports.modules.push(binding),
+                    _ => {}
+                }
+            }
+        }
+        imports
+    }
+
+    fn decorates(&self, src: &[u8], node: Node<'_>) -> bool {
+        if node.kind() != "decorated_definition" {
+            return false;
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).any(|child| {
+            if child.kind() != "decorator" {
+                return false;
+            }
+            child.named_child(0).is_some_and(|expr| match expr.kind() {
+                "identifier" => self.names.contains(&node_text(expr, src)),
+                "attribute" => {
+                    field_text(expr, "attribute", src) == "overload"
+                        && self.modules.contains(&field_text(expr, "object", src))
+                }
+                _ => false,
+            })
+        })
+    }
+}
+
+fn walk_definitions(
     src: &[u8],
     parent: Node<'_>,
-    file: &str,
     container_fqn: &str,
+    overloads: &OverloadImports<'_>,
     result: &mut ParseResult,
 ) {
+    let module = parent.kind() == "module";
+    let kind = if module {
+        NodeKind::Fn
+    } else {
+        NodeKind::Method
+    };
     let mut cursor = parent.walk();
+    let mut fallback_stubs = HashMap::new();
+
+    // Keeping the first overload stub only when no ordinary definition exists in this body
+    if !overloads.names.is_empty() || !overloads.modules.is_empty() {
+        for child in parent.named_children(&mut cursor) {
+            let definition = child.child_by_field_name("definition").unwrap_or(child);
+            if definition.kind() == "function_definition" {
+                let name = field_text(definition, "name", src);
+                if overloads.decorates(src, child) {
+                    fallback_stubs.entry(name).or_insert(Some(child));
+                } else {
+                    fallback_stubs.insert(name, None);
+                }
+            }
+        }
+    }
+
     for child in parent.named_children(&mut cursor) {
-        match child.kind() {
+        let definition = child.child_by_field_name("definition").unwrap_or(child);
+        match definition.kind() {
             "function_definition" => {
-                handle_function(src, child, container_fqn, NodeKind::Fn, result);
+                let name = field_text(definition, "name", src);
+                if !fallback_stubs.is_empty()
+                    && overloads.decorates(src, child)
+                    && fallback_stubs.get(name) != Some(&Some(child))
+                {
+                    continue;
+                }
+                handle_function(src, definition, child, container_fqn, kind, result);
             }
             "class_definition" => {
-                handle_class(src, child, file, container_fqn, result);
+                handle_class(src, definition, child, container_fqn, overloads, result);
             }
-            "decorated_definition" => {
-                // Peeling off decorators to reach the actual definition
-                handle_decorated(src, child, file, container_fqn, NodeKind::Fn, result);
+            "import_statement" if module => {
+                handle_import(src, child, container_fqn, result);
             }
-            "import_statement" => {
-                handle_import(src, child, file, result);
-            }
-            "import_from_statement" => {
-                handle_import_from(src, child, file, result);
+            "import_from_statement" if module => {
+                handle_import_from(src, child, container_fqn, result);
             }
             _ => {}
         }
@@ -55,6 +145,7 @@ fn walk_module(
 fn handle_function(
     src: &[u8],
     node: Node<'_>,
+    content_node: Node<'_>,
     container_fqn: &str,
     kind: NodeKind,
     result: &mut ParseResult,
@@ -72,8 +163,12 @@ fn handle_function(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(node, src).to_owned(),
+        content: node_text(content_node, src).to_owned(),
     });
+    // Collecting calls only from definitions selected for indexing
+    if let Some(body) = node.child_by_field_name("body") {
+        collect_py_call_exprs(src, body, &fqn, &mut result.call_sites);
+    }
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
         to_fqn: fqn,
@@ -84,8 +179,9 @@ fn handle_function(
 fn handle_class(
     src: &[u8],
     node: Node<'_>,
-    file: &str,
+    content_node: Node<'_>,
     container_fqn: &str,
+    overloads: &OverloadImports<'_>,
     result: &mut ParseResult,
 ) {
     let name = field_text(node, "name", src);
@@ -101,7 +197,7 @@ fn handle_class(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(node, src).to_owned(),
+        content: node_text(content_node, src).to_owned(),
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
@@ -109,47 +205,8 @@ fn handle_class(
         kind: EdgeKind::Contains,
     });
 
-    // Walking the class body for method definitions
     if let Some(body) = node.child_by_field_name("body") {
-        let mut cursor = body.walk();
-        for child in body.named_children(&mut cursor) {
-            match child.kind() {
-                "function_definition" => {
-                    handle_function(src, child, &fqn, NodeKind::Method, result);
-                }
-                "decorated_definition" => {
-                    handle_decorated(src, child, file, &fqn, NodeKind::Method, result);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn handle_decorated(
-    src: &[u8],
-    node: Node<'_>,
-    file: &str,
-    container_fqn: &str,
-    kind: NodeKind,
-    result: &mut ParseResult,
-) {
-    // decorated_definition has field "definition" pointing to the inner fn/class
-    if let Some(inner) = node.child_by_field_name("definition") {
-        let first_new_node = result.nodes.len();
-        match inner.kind() {
-            "function_definition" => {
-                handle_function(src, inner, container_fqn, kind, result);
-            }
-            "class_definition" => {
-                handle_class(src, inner, file, container_fqn, result);
-            }
-            _ => {}
-        }
-        // Restoring decorators on the owning definition chunk
-        if let Some(definition) = result.nodes.get_mut(first_new_node) {
-            definition.content = node_text(node, src).to_owned();
-        }
+        walk_definitions(src, body, &fqn, overloads, result);
     }
 }
 
@@ -175,90 +232,6 @@ fn handle_import(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-/// Extracts call sites from a Python source file.
-///
-/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
-/// inside function or method bodies.
-pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
-    let Some(tree) = parse_tree(source, tree_sitter_python::LANGUAGE.into()) else {
-        return vec![];
-    };
-    extract_call_sites_from_tree(source.as_bytes(), tree.root_node(), rel_path)
-}
-
-fn extract_call_sites_from_tree(
-    src: &[u8],
-    root: Node<'_>,
-    rel_path: &str,
-) -> Vec<(String, String)> {
-    let mut sites = Vec::new();
-    walk_py_for_calls(src, root, rel_path, &mut sites);
-    sites
-}
-
-/// Walks declaration-level nodes to locate function/method bodies.
-fn walk_py_for_calls(
-    src: &[u8],
-    parent: Node<'_>,
-    container_fqn: &str,
-    sites: &mut Vec<(String, String)>,
-) {
-    let mut cursor = parent.walk();
-    for child in parent.named_children(&mut cursor) {
-        match child.kind() {
-            "function_definition" => {
-                py_handle_fn(src, child, container_fqn, sites);
-            }
-            "class_definition" => {
-                let name = field_text(child, "name", src);
-                if name.is_empty() {
-                    continue;
-                }
-                let class_fqn = format!("{container_fqn}::{name}");
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk_py_for_calls(src, body, &class_fqn, sites);
-                }
-            }
-            "decorated_definition" => {
-                if let Some(inner) = child.child_by_field_name("definition") {
-                    match inner.kind() {
-                        "function_definition" => py_handle_fn(src, inner, container_fqn, sites),
-                        "class_definition" => {
-                            let name = field_text(inner, "name", src);
-                            if !name.is_empty() {
-                                let class_fqn = format!("{container_fqn}::{name}");
-                                if let Some(body) = inner.child_by_field_name("body") {
-                                    walk_py_for_calls(src, body, &class_fqn, sites);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Handles a function_definition node: builds the caller FQN and collects call sites.
-fn py_handle_fn(
-    src: &[u8],
-    node: Node<'_>,
-    container_fqn: &str,
-    sites: &mut Vec<(String, String)>,
-) {
-    let name = field_text(node, "name", src);
-    if name.is_empty() {
-        return;
-    }
-    let caller_fqn = format!("{container_fqn}::{name}");
-    if let Some(body) = node.child_by_field_name("body") {
-        collect_py_call_exprs(src, body, &caller_fqn, sites);
     }
 }
 
@@ -405,6 +378,136 @@ mod tests {
     }
 
     #[test]
+    fn nested_plain_class_indexes_methods_and_calls() {
+        let src = "class Outer:
+    class Inner:
+        @staticmethod
+        def run():
+            target()
+";
+        let r = parse_python(src, "src/foo.py");
+        let inner = find_node(&r, "Inner").unwrap();
+        let method = find_node(&r, "run").unwrap();
+        assert_eq!(inner.kind, NodeKind::Class);
+        assert_eq!(inner.fqn, "src/foo.py::Outer::Inner");
+        assert_eq!(method.kind, NodeKind::Method);
+        assert_eq!(method.fqn, "src/foo.py::Outer::Inner::run");
+        assert!(method.content.starts_with("@staticmethod"));
+        let inner_fqn = inner.fqn.as_str();
+        for (from, to) in [
+            ("src/foo.py::Outer", inner_fqn),
+            (inner_fqn, method.fqn.as_str()),
+        ] {
+            assert!(
+                r.edges.iter().any(|e| {
+                    e.kind == EdgeKind::Contains && e.from_fqn == from && e.to_fqn == to
+                })
+            );
+        }
+        assert!(has_site(&r.call_sites, &method.fqn, "target"));
+    }
+
+    #[test]
+    fn overloads_yield_to_implementation_and_its_calls() {
+        let src = "from typing import overload
+
+@overload
+def load(value: int) -> int:
+    return stub_call(value)
+
+@overload
+def load(value: str) -> str: ...
+
+def load(value):
+    return read_value(value)
+";
+        let r = parse_python(src, "src/foo.py");
+        let node = find_node(&r, "load").unwrap();
+        assert_eq!(node.line, 10);
+        assert_eq!(
+            node.content.trim_end(),
+            "def load(value):\n    return read_value(value)"
+        );
+        assert_eq!(r.nodes.iter().filter(|n| n.fqn == node.fqn).count(), 1);
+        assert_eq!(
+            r.edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Contains && e.to_fqn == node.fqn)
+                .count(),
+            1
+        );
+        assert_eq!(r.call_sites.len(), 1);
+        assert!(has_site(&r.call_sites, &node.fqn, "read_value"));
+    }
+
+    #[test]
+    fn aliased_overloads_keep_one_stub_without_an_implementation_in_scope() {
+        let src = "import typing_extensions as te
+from typing import overload as variant
+
+@variant
+def load(value: int) -> int: ...
+
+@variant
+def load(value: str) -> str: ...
+
+class Reader:
+    @staticmethod
+    @te.overload
+    def load(value: int) -> int: ...
+
+    @staticmethod
+    def load(value):
+        return read_value(value)
+";
+        let r = parse_python(src, "src/foo.py");
+        let loads: Vec<_> = r.nodes.iter().filter(|n| n.name == "load").collect();
+        assert_eq!(loads.len(), 2);
+        let (stub, method) = (loads[0], loads[1]);
+        assert_eq!(stub.fqn, "src/foo.py::load");
+        assert_eq!(
+            stub.content.trim_end(),
+            "@variant\ndef load(value: int) -> int: ..."
+        );
+        assert_eq!(method.fqn, "src/foo.py::Reader::load");
+        assert_eq!((method.line, method.col), (16, 4));
+        assert!(
+            method
+                .content
+                .starts_with("@staticmethod\n    def load(value):")
+        );
+        assert!(has_site(&r.call_sites, &method.fqn, "read_value"));
+    }
+
+    #[test]
+    fn unrelated_overload_decorator_preserves_ordinary_definitions() {
+        let src = "from custom import overload
+from typing import overload as signature
+
+@signature
+def parse(value: int) -> int: ...
+
+@overload
+def parse(value):
+    return ordinary(value)
+
+def parse(value):
+    return later(value)
+";
+        let r = parse_python(src, "src/foo.py");
+        let functions: Vec<_> = r.nodes.iter().filter(|n| n.name == "parse").collect();
+        assert_eq!(functions.len(), 2);
+        assert!(
+            functions[0]
+                .content
+                .starts_with("@overload\ndef parse(value):")
+        );
+        assert!(functions[1].content.starts_with("def parse(value):"));
+        assert!(has_site(&r.call_sites, &functions[0].fqn, "ordinary"));
+        assert!(has_site(&r.call_sites, &functions[1].fqn, "later"));
+    }
+
+    #[test]
     fn import_statement() {
         let r = parse_python("import os", "src/foo.py");
         assert!(has_import(&r, "os"));
@@ -451,8 +554,6 @@ mod tests {
         assert!(node.content.starts_with("@dataclass"));
     }
 
-    use super::extract_call_sites;
-
     fn has_site(sites: &[(String, String)], caller: &str, callee: &str) -> bool {
         sites.iter().any(|(c, e)| c == caller && e == callee)
     }
@@ -460,8 +561,7 @@ mod tests {
     #[test]
     fn call_sites_empty_for_no_calls() {
         let src = "def noop():\n    pass";
-        let sites = extract_call_sites(src, "src/foo.py");
-        assert!(sites.is_empty());
+        assert!(parse_python(src, "src/foo.py").call_sites.is_empty());
     }
 
     #[test]
@@ -474,7 +574,7 @@ mod tests {
     #[test]
     fn method_call_extracted_as_attribute_name() {
         let src = "class S:\n    def run(self):\n        self.helper()\n    def helper(self):\n        pass";
-        let sites = extract_call_sites(src, "src/foo.py");
-        assert!(has_site(&sites, "src/foo.py::S::run", "helper"));
+        let r = parse_python(src, "src/foo.py");
+        assert!(has_site(&r.call_sites, "src/foo.py::S::run", "helper"));
     }
 }
