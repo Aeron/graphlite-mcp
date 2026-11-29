@@ -651,6 +651,11 @@ impl GraphStore {
             }
         }
 
+        if matches!(direction, TraverseDir::Both) {
+            // Keeping the first encounter when both endpoints report the same edge
+            let mut seen = HashSet::new();
+            result_edges.retain(|edge| seen.insert(edge.clone()));
+        }
         Ok(TraverseResult {
             nodes: result_nodes,
             edges: result_edges,
@@ -1399,6 +1404,24 @@ mod tests {
         let fqns: Vec<_> = result.nodes.iter().map(|n| n.node.fqn.as_str()).collect();
         assert!(fqns.contains(&"src/lib.rs::Foo"));
         assert!(fqns.contains(&"src/lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn traverse_both_reports_each_edge_only_once() {
+        let (store, _dir) = sample_store().await;
+        let fqn = "src/lib.rs::Foo";
+        let result = store.traverse(fqn, TraverseDir::Both, 2).await.unwrap();
+        assert_eq!(
+            result.edges,
+            [
+                (
+                    fqn.into(),
+                    "src/lib.rs::Foo::new".into(),
+                    EdgeKind::Contains
+                ),
+                ("src/lib.rs".into(), fqn.into(), EdgeKind::Contains),
+            ]
+        );
     }
 
     #[tokio::test]

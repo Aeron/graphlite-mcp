@@ -58,6 +58,7 @@ pub enum NodeKind {
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Deserialize,
     Serialize,
     Display,
