@@ -101,26 +101,21 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
 }
 
 fn handle_type_decl(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
-    // type_declaration can contain multiple type_spec children
     let mut cursor = node.walk();
     for spec in node.named_children(&mut cursor) {
-        if spec.kind() != "type_spec" {
-            continue;
-        }
-        let name = field_text(spec, "name", src);
-        if name.is_empty() {
-            continue;
-        }
-        // Determining kind from the type body
-        let kind = if let Some(body) = spec.child_by_field_name("type") {
-            match body.kind() {
-                "struct_type" => NodeKind::Struct,
-                "interface_type" => NodeKind::Interface,
+        let kind = match spec.kind() {
+            "type_alias" => NodeKind::Type,
+            "type_spec" => match spec.child_by_field_name("type").map(|body| body.kind()) {
+                Some("struct_type") => NodeKind::Struct,
+                Some("interface_type") => NodeKind::Interface,
                 _ => NodeKind::Type,
-            }
-        } else {
-            NodeKind::Type
+            },
+            _ => continue,
         };
+        let name = field_text(spec, "name", src);
+        if name.is_empty() || name == "_" {
+            continue;
+        }
         let fqn = format!("{file}::{name}");
         let pos = spec.start_position();
         result.nodes.push(ParsedNode {
@@ -146,17 +141,23 @@ fn handle_value_decl(
     kind: NodeKind,
     result: &mut ParseResult,
 ) {
-    // const/var blocks can have multiple spec children
+    // Unwrapping grouped variables while keeping the declaration as a comment anchor
     let mut cursor = node.walk();
-    for spec in node.named_children(&mut cursor) {
+    let specs = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "var_spec_list")
+        .unwrap_or(node);
+    for spec in specs.named_children(&mut cursor) {
         if !matches!(spec.kind(), "const_spec" | "var_spec") {
             continue;
         }
-        // Each spec has one or more names in a comma-separated list
-        if let Some(name_node) = spec.child_by_field_name("name") {
-            let name = node_text(name_node, src).to_owned();
-            // Blank identifier `var _`/`const _` (interface-assertion idiom) is
-            // not a symbol; multiple per file would otherwise collide on fqn
+        // Filtering out commas included in const name fields
+        let mut spec_cursor = spec.walk();
+        for name_node in spec
+            .children_by_field_name("name", &mut spec_cursor)
+            .filter(|child| child.kind() == "identifier")
+        {
+            let name = node_text(name_node, src);
             if name.is_empty() || name == "_" {
                 continue;
             }
@@ -164,7 +165,7 @@ fn handle_value_decl(
             let pos = spec.start_position();
             result.nodes.push(ParsedNode {
                 kind,
-                name,
+                name: name.to_owned(),
                 fqn: fqn.clone(),
                 line: pos.row as u32 + 1,
                 col: pos.column as u32,
@@ -469,6 +470,53 @@ mod tests {
         let r = parse_go(src, "pkg/foo.go");
         let node = find_node(&r, "Count").unwrap();
         assert_eq!(node.kind, NodeKind::Var);
+    }
+
+    #[test]
+    fn aliases_and_value_specs_index_only_declared_names() {
+        let src = "package main
+type Alias = int
+type (
+    GroupedAlias = struct{ Value Alias }
+    _ = Alias
+)
+const C, D = iota, iota
+const (
+    _, E, F = C, C, D
+)
+var _, A = D, D
+// Package counters
+var (
+    // Counters with a shared initial value
+    B, G = C, C
+    H Alias
+)
+";
+        let r = parse_go(src, "pkg/foo.go");
+        let expected = [
+            ("Alias", NodeKind::Type),
+            ("GroupedAlias", NodeKind::Type),
+            ("C", NodeKind::Const),
+            ("D", NodeKind::Const),
+            ("E", NodeKind::Const),
+            ("F", NodeKind::Const),
+            ("A", NodeKind::Var),
+            ("B", NodeKind::Var),
+            ("G", NodeKind::Var),
+            ("H", NodeKind::Var),
+        ];
+        for (name, kind) in expected {
+            let node = find_node(&r, name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(node.kind, kind);
+            assert_eq!(node.fqn, format!("pkg/foo.go::{name}"));
+        }
+        assert_eq!(r.nodes.len(), expected.len() + 1);
+        for name in ["B", "G"] {
+            assert_eq!(
+                find_node(&r, name).unwrap().content,
+                "// Counters with a shared initial value\n// Package counters\nB, G = C, C"
+            );
+        }
     }
 
     use super::extract_call_sites;
