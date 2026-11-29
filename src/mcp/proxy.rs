@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{io, os::unix::net::UnixStream as StdUnixStream, sync::Arc, thread, time::Duration};
 
 use anyhow::anyhow;
 use rmcp::{
@@ -6,7 +6,10 @@ use rmcp::{
     model::*,
     service::{NotificationContext, QuitReason, RequestContext},
 };
-use tokio::sync::{Notify, OnceCell};
+use tokio::{
+    net::UnixStream,
+    sync::{Notify, OnceCell},
+};
 
 use super::server::server_info;
 use crate::{
@@ -36,7 +39,7 @@ impl ProxyServer {
     /// Drives the MCP proxy to completion over stdio.
     pub async fn run(self) -> anyhow::Result<()> {
         let shutdown = Arc::clone(&self.shutdown);
-        let service = self.serve(rmcp::transport::stdio()).await?;
+        let service = self.serve((stdin_reader()?, tokio::io::stdout())).await?;
         tracing::info!("graphlite listening; project root resolves on initialize");
 
         tokio::select! {
@@ -55,10 +58,7 @@ impl ProxyServer {
                 }
                 shutdown_result(result)
             }
-            _ = shutdown.notified() => {
-                tokio::task::yield_now().await;
-                Err(anyhow!("exiting: initialization failed (see logs)"))
-            }
+            _ = shutdown.notified() => Err(anyhow!("exiting: initialization failed (see logs)"))
         }
     }
 
@@ -183,6 +183,20 @@ impl ProxyServer {
         self.ready.notify_waiters();
         self.shutdown.notify_one();
     }
+}
+
+fn stdin_reader() -> io::Result<UnixStream> {
+    let (read, mut write) = StdUnixStream::pair()?;
+    read.set_nonblocking(true)?;
+    let read = UnixStream::from_std(read)?;
+
+    // Keeping blocked stdin off Tokio so runtime shutdown can release the worker
+    thread::Builder::new()
+        .name("graphlite-stdin".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut write);
+        })?;
+    Ok(read)
 }
 
 fn shutdown_result(result: Result<QuitReason, tokio::task::JoinError>) -> anyhow::Result<()> {

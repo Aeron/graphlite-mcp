@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
     time::Duration,
@@ -57,7 +57,7 @@ impl ServerProcess {
         self.initialize_with_capabilities(json!({}));
     }
 
-    fn initialize_with_capabilities(&mut self, capabilities: Value) {
+    fn begin_initialize(&mut self, capabilities: Value) {
         let response = self.request(json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -74,6 +74,10 @@ impl ServerProcess {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         }));
+    }
+
+    fn initialize_with_capabilities(&mut self, capabilities: Value) {
+        self.begin_initialize(capabilities);
         let response = self.request(json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -114,15 +118,19 @@ impl ServerProcess {
 
     fn shutdown(&mut self) {
         self.stdin.take();
+        let status = self.wait_for_exit();
+        assert!(status.success(), "server exited with {status}");
+    }
+
+    fn wait_for_exit(&mut self) -> ExitStatus {
         for _ in 0..100 {
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                assert!(status.success(), "server exited with {status}");
                 self.child.take();
-                return;
+                return status;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        panic!("server did not exit after stdin closed");
+        panic!("server did not exit; stdin open: {}", self.stdin.is_some());
     }
 
     fn kill(&mut self) {
@@ -192,6 +200,35 @@ fn mcp_force_index_reparses_same_timestamp_source() {
         json!({"path": "source.rs", "force": true}),
     );
     assert!(call(6, "graph_find", json!({"name": "after"})).contains("source.rs::after"));
+}
+
+#[test]
+fn rejected_project_exits_without_stdin_eof_and_releases_worker() {
+    let project = tempfile::tempdir().unwrap();
+    let invalid_root = project.path().join("not-a-directory");
+    fs::write(&invalid_root, "").unwrap();
+    let db_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let log = db_dir.path().join("rejected.log");
+    let mut server = ServerProcess::start(&invalid_root, db_dir.path(), &log);
+    server.begin_initialize(json!({}));
+
+    let message = server.stdout.recv_timeout(Duration::from_secs(5)).unwrap();
+    let message: Value = serde_json::from_str(&message).unwrap();
+    assert_eq!(message["method"], "notifications/message");
+    assert!(
+        message["params"]["data"]
+            .as_str()
+            .unwrap()
+            .contains("shared worker rejected project"),
+        "{message}"
+    );
+    assert_eq!(server.wait_for_exit().code(), Some(1));
+    assert!(!db_dir.path().join("worker.sock").exists());
+    assert!(db_dir.path().join("worker.lock").exists());
+
+    let mut restarted = ServerProcess::start(project.path(), db_dir.path(), &log);
+    restarted.initialize();
+    restarted.shutdown();
 }
 
 #[test]
