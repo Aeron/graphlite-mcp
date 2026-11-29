@@ -77,6 +77,10 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+[profile.release.build-override]
+# Keeping proc-macro dylibs loadable on macOS with Rust 1.92
+strip = "none"
+
 [profile.bench]
 inherits = "release"
 # Keeping debug info and symbols for profiling the bench runner;
