@@ -63,8 +63,9 @@ interrupted rebuilds even when no source files changed. Resolution does not
 read or reparse project source.
 
 Unmatched external calls and ambiguous dispatch (multiple candidates, no type
-info) are dropped. Explicitly scoped Rust calls require a matching FQN suffix.
-Receiver-based calls in all languages remain heuristic and may still match a
+info) are dropped. Direct Rust `self::name()` and `super::name()` calls can
+resolve to functions in the same file's lexical modules. Other supported
+Rust scopes match module paths or FQN suffixes. Receiver-based calls in all languages remain heuristic and may still match a
 same-named but unrelated project symbol. No LSP required.
 
 ## Index freshness

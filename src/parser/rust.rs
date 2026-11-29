@@ -227,9 +227,9 @@ fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) 
 #[cfg(test)]
 /// Extracts call sites from a Rust source file.
 ///
-/// Returns (caller_fqn, raw_callee_text) pairs for every function call found
-/// inside function or method bodies. Callee text is the raw AST expression
-/// (short name, dotted name, or scoped path); resolution happens separately.
+/// Returns (caller_fqn, callee) pairs for calls inside function or method
+/// bodies. Direct `self::` and `super::` calls use same-file function FQNs
+/// when known; other callee names retain their existing heuristic form.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
     let Some(tree) = parse_tree(source, tree_sitter_rust::LANGUAGE.into()) else {
         return vec![];
@@ -308,7 +308,7 @@ fn collect_call_exprs(
     match node.kind() {
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
-                && let Some(raw) = rust_callee_name(src, func)
+                && let Some(raw) = rust_callee_name(src, func, caller_fqn)
             {
                 sites.push((caller_fqn.to_owned(), raw));
             }
@@ -330,7 +330,7 @@ fn collect_call_exprs(
 }
 
 /// Extracts the callee name from a function expression in a call_expression node.
-fn rust_callee_name(src: &[u8], func: Node<'_>) -> Option<String> {
+fn rust_callee_name(src: &[u8], func: Node<'_>, caller_fqn: &str) -> Option<String> {
     match func.kind() {
         "identifier" => {
             let name = node_text(func, src);
@@ -341,6 +341,12 @@ fn rust_callee_name(src: &[u8], func: Node<'_>) -> Option<String> {
             }
         }
         "scoped_identifier" => {
+            if let Some(path) = func.child_by_field_name("path")
+                && matches!(path.kind(), "self" | "super")
+            {
+                let (file, _) = caller_fqn.split_once("::")?;
+                return relative_function_fqn(src, func, file, path.kind() == "super");
+            }
             // Returning the full text for container-hint disambiguation (e.g. "Type::method")
             let text = node_text(func, src);
             if text.is_empty() {
@@ -358,8 +364,56 @@ fn rust_callee_name(src: &[u8], func: Node<'_>) -> Option<String> {
         "generic_function" => {
             // foo::<T>() -> recurse into the inner function node
             func.child_by_field_name("function")
-                .and_then(|f| rust_callee_name(src, f))
+                .and_then(|f| rust_callee_name(src, f, caller_fqn))
         }
+        _ => None,
+    }
+}
+
+fn relative_function_fqn(
+    src: &[u8],
+    func: Node<'_>,
+    file: &str,
+    parent_scope: bool,
+) -> Option<String> {
+    // Finding the lexical module because an impl's type FQN may point elsewhere
+    let mut scope = func.parent()?;
+    while !matches!(scope.kind(), "mod_item" | "source_file") {
+        scope = scope.parent()?;
+    }
+    if parent_scope {
+        scope = parent_module(scope)?;
+    }
+
+    // NOTE: Matching only direct functions in this file, without chasing imports
+    let name = field_text(func, "name", src);
+    if name.is_empty() {
+        return None;
+    }
+    let body = scope.child_by_field_name("body").unwrap_or(scope);
+    let mut cursor = body.walk();
+    let mut matches = body
+        .named_children(&mut cursor)
+        .filter(|&item| field_text(item, "name", src) == name);
+    if matches.next()?.kind() != "function_item" || matches.next().is_some() {
+        return None;
+    }
+
+    let mut path = vec![name];
+    while scope.kind() == "mod_item" {
+        path.push(field_text(scope, "name", src));
+        scope = parent_module(scope)?;
+    }
+    path.push(file);
+    path.reverse();
+    Some(path.join("::"))
+}
+
+fn parent_module(module: Node<'_>) -> Option<Node<'_>> {
+    let parent = module.parent()?;
+    match parent.kind() {
+        "source_file" => Some(parent),
+        "declaration_list" => parent.parent().filter(|node| node.kind() == "mod_item"),
         _ => None,
     }
 }
@@ -800,6 +854,26 @@ mod tests {
         let src = "fn a() { Other::new(); }";
         let sites = extract_call_sites(src, "src/lib.rs");
         assert!(has_site(&sites, "src/lib.rs::a", "Other::new"));
+    }
+
+    #[test]
+    fn relative_calls_use_impl_lexical_module() {
+        let src = r#"
+            struct T;
+            fn target() {}
+            mod inner {
+                use super::T;
+                fn target() {}
+                impl T {
+                    fn run() { self /* scope */ :: target(); super::target(); }
+                }
+            }
+        "#;
+        let sites = extract_call_sites(src, "src/lib.rs");
+        let caller = "src/lib.rs::T::run";
+        assert_eq!(sites.len(), 2);
+        assert!(has_site(&sites, caller, "src/lib.rs::inner::target"));
+        assert!(has_site(&sites, caller, "src/lib.rs::target"));
     }
 
     #[test]

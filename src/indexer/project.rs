@@ -317,7 +317,7 @@ pub async fn resolve_call_graph(store: &GraphStore, force: bool) -> Result<()> {
 ///
 /// Resolution strategy:
 /// 1. Extract the short name (last segment after "::" or ".").
-/// 2. For explicitly scoped Rust calls, match inline or file-backed module paths.
+/// 2. For explicitly scoped Rust calls, match exact FQNs or module paths.
 /// 3. Otherwise, use a unique same-name symbol when available.
 /// 4. Fall back to a unique same-file candidate; reject ambiguous names.
 fn resolve_raw_callee(
@@ -335,6 +335,19 @@ fn resolve_raw_callee(
         return None;
     }
 
+    // Rejecting unbound relative paths, including sites from older indexes
+    if raw.starts_with("self::") || raw.starts_with("super::") {
+        return None;
+    }
+
+    // Keeping parser-bound sites exact rather than treating their FQNs as suffix hints
+    if let Some((file, _)) = caller_fqn.split_once("::")
+        && file.ends_with(".rs")
+        && raw.split_once("::").is_some_and(|(scope, _)| scope == file)
+    {
+        return candidates.iter().find(|fqn| fqn.as_str() == raw).cloned();
+    }
+
     // Matching explicit Rust scopes before name uniqueness to avoid linking
     // external calls such as std::fs::read to a local function named read
     if let Some(path) = raw.strip_prefix("crate::") {
@@ -344,7 +357,7 @@ fn resolve_raw_callee(
         let hit = matches.next()?;
         return matches.next().is_none().then(|| hit.clone());
     }
-    if raw.contains("::") && !raw.starts_with("self::") && !raw.starts_with("super::") {
+    if raw.contains("::") {
         let suffix = format!("::{raw}");
         let mut matches = candidates.iter().filter(|fqn| {
             fqn.ends_with(&suffix)
@@ -634,6 +647,72 @@ mod tests {
             resolve_raw_callee("crate::read", "src/lib.rs::caller", &name_idx),
             Some("src/lib.rs::read".to_owned())
         );
+    }
+
+    #[test]
+    fn rust_relative_sites_without_an_exact_target_do_not_fall_back() {
+        let names = HashMap::from([("target".to_owned(), vec!["src/lib.rs::target".to_owned()])]);
+        for raw in ["self::target", "super::target", "src/lib.rs::inner::target"] {
+            assert_eq!(
+                resolve_raw_callee(raw, "src/lib.rs::inner::caller", &names),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rust_relative_calls_resolve_only_in_their_lexical_scope() {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(
+            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
+                .await
+                .unwrap(),
+        );
+        let file = "src/lib.rs";
+        let source = r#"
+            fn target() {}
+            fn call_root() { self::target(); super::parent_only(); }
+            mod outer {
+                fn target() {}
+                fn parent_only() {}
+                const CALLBACK: fn() = target;
+                struct Service;
+                impl Service { fn run() {} }
+                mod inner {
+                    fn target() {}
+                    fn inner_only() {}
+                    fn call_local() { self::target(); self::parent_only(); }
+                    fn call_parent() {
+                        super::target();
+                        super::inner_only();
+                        super::CALLBACK();
+                        super::Service::run();
+                    }
+                }
+            }
+        "#;
+        store
+            .index_file(
+                file,
+                Language::Rust,
+                1,
+                crate::parser::parse_rust(source, file),
+            )
+            .await
+            .unwrap();
+        resolve_call_graph(&store, false).await.unwrap();
+
+        for (caller, target) in [
+            ("call_root", "target"),
+            ("outer::inner::call_local", "outer::inner::target"),
+            ("outer::inner::call_parent", "outer::target"),
+        ] {
+            assert_eq!(
+                store.callees(&format!("{file}::{caller}")).await.unwrap(),
+                vec![(format!("{file}::{target}"), EdgeKind::Calls)],
+                "{caller}"
+            );
+        }
     }
 
     #[tokio::test]
