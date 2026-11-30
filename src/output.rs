@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -51,6 +52,26 @@ pub(crate) fn node_json(node: &Node) -> serde_json::Value {
 /// Converts graph nodes into compact navigation rows.
 pub(crate) fn nodes_json(nodes: &[Node]) -> serde_json::Value {
     serde_json::Value::Array(nodes.iter().map(node_json).collect())
+}
+
+/// Converts file symbols into rows qualified relative to one shared path.
+pub(crate) fn file_symbols_json(file: &str, nodes: &[Node]) -> anyhow::Result<Value> {
+    let prefix = format!("{file}::");
+    let symbols = nodes
+        .iter()
+        .map(|node| {
+            let symbol = node
+                .fqn
+                .strip_prefix(&prefix)
+                .with_context(|| format!("symbol FQN {} does not start with {prefix}", node.fqn))?;
+            Ok(serde_json::json!({
+                "symbol": symbol,
+                "kind": node.kind,
+                "line": node.line,
+            }))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(serde_json::json!({ "file": file, "symbols": symbols }))
 }
 
 /// Converts semantic matches into compact result rows.

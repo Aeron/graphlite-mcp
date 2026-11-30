@@ -293,6 +293,78 @@ fn mcp_force_index_reparses_same_timestamp_source() {
 }
 
 #[test]
+fn file_symbols_share_normalized_path_and_keep_scope() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let file = "server::impl.rs";
+    let source = project.path().join(file);
+    fs::write(
+        &source,
+        "struct Server;\nimpl Server {\n    fn run() {}\n}\n",
+    )
+    .unwrap();
+    let cli_file_symbols = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+            .args(["tool", "file-symbols", "--format", "json"])
+            .arg(&source)
+            .arg("--project-path")
+            .arg(project.path())
+            .arg("--db-dir")
+            .arg(db_dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let empty = json!({"file": file, "symbols": []});
+    assert_eq!(cli_file_symbols(), empty);
+
+    let mut server = ServerProcess::start(
+        project.path(),
+        db_dir.path(),
+        &db_dir.path().join("file-symbols.log"),
+    );
+    server.initialize();
+    let mut call = |id, name, arguments| {
+        let response = server.request(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }));
+        let result = &response["result"];
+        assert!(
+            result.is_object() && result["isError"] != true,
+            "{response}"
+        );
+        serde_toon::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(call(3, "graph_file_symbols", json!({"file": file})), empty);
+    call(4, "graph_index", json!({}));
+    let listing = call(5, "graph_file_symbols", json!({"file": source}));
+    assert_eq!(
+        listing,
+        json!({
+            "file": file,
+            "symbols": [
+                {"symbol": "Server", "kind": "struct", "line": 1},
+                {"symbol": "Server::run", "kind": "method", "line": 3},
+            ],
+        })
+    );
+    let fqn = format!(
+        "{}::{}",
+        listing["file"].as_str().unwrap(),
+        listing["symbols"][1]["symbol"].as_str().unwrap()
+    );
+    assert_eq!(call(6, "graph_find", json!({"name": "run"}))[0]["fqn"], fqn);
+    server.shutdown();
+    assert_eq!(cli_file_symbols(), listing);
+}
+
+#[test]
 fn rejected_project_exits_without_stdin_eof_and_releases_worker() {
     let project = tempfile::tempdir().unwrap();
     let invalid_root = project.path().join("not-a-directory");

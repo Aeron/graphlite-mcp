@@ -15,8 +15,8 @@ use crate::{
     db::NodeKind,
     indexer,
     output::{
-        callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
-        toon_text, traverse_json,
+        callees_json, callers_json, file_symbols_json, hubs_json, neighbors_json, nodes_json,
+        semantic_json, toon_text, traverse_json,
     },
     worker::ProjectHandle,
 };
@@ -150,7 +150,7 @@ impl GraphServer {
 
     /// Returns all symbols in a source file, ordered by line.
     #[tool(
-        description = "Lists all code symbols in a known source file, ordered by line. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Returns flat TOON rows with fqn, kind, and line."
+        description = "Lists all code symbols in a known source file, ordered by line. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Returns a TOON object with the normalized project-relative file and a symbols table (symbol, kind, line). Rebuild an FQN using the returned file + '::' + symbol; symbol retains scopes like Server::run."
     )]
     async fn graph_file_symbols(
         &self,
@@ -163,7 +163,7 @@ impl GraphServer {
             Err(error) => return tool_err(error),
         };
         let nodes = store.file_symbols(&file).await.map_err(tool_err_mcp)?;
-        tool_ok(nodes_json(&nodes))
+        tool_ok(file_symbols_json(&file, &nodes).map_err(tool_err_mcp)?)
     }
 
     /// Returns nodes that have an edge pointing to the given target.

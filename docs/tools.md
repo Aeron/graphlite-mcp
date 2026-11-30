@@ -83,8 +83,23 @@ If only some have vectors, it searches those available.
 
 ## graph_file_symbols
 
-Lists all code symbols in a known source file, ordered by line. Returns
-flat TOON rows with `fqn`, `kind`, and `line`.
+Lists all code symbols in a known source file, ordered by line. Returns the
+normalized project-relative `file` once and a `symbols` table with `symbol`,
+`kind`, and `line`. An empty result has `symbols: []`.
+
+`symbol` keeps the full scope within the file. To use a symbol with another
+graph tool, join the returned `file`, `::`, and `symbol`. For example:
+
+```toon
+file: src/db/store.rs
+symbols[2]{kind,line,symbol}:
+  struct,30,GraphStore
+  method,52,GraphStore::open
+```
+
+The method's FQN is `src/db/store.rs::GraphStore::open`. Use the returned
+`file`, not the input path, which may be absolute or root-prefixed. This
+shape replaces the previous array of `fqn` rows in MCP and both CLI formats.
 
 | Parameter | Required | Description |
 |---|---|---|

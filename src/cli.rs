@@ -19,8 +19,8 @@ use crate::{
         SemanticSearchParams, TraverseParams,
     },
     output::{
-        callees_json, callers_json, hubs_json, neighbors_json, nodes_json, semantic_json,
-        toon_text, traverse_json,
+        callees_json, callers_json, file_symbols_json, hubs_json, neighbors_json, nodes_json,
+        semantic_json, toon_text, traverse_json,
     },
 };
 
@@ -132,7 +132,7 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
 }
 
 async fn stats(config: &Config, format: OutputFormat) -> Result<()> {
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, empty_stats());
     };
     write_value(format, store.stats().await?)
@@ -143,7 +143,7 @@ async fn find(config: &Config, format: OutputFormat, args: FindParams) -> Result
         bail!("name must not be blank");
     }
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(
@@ -171,7 +171,7 @@ async fn semantic_search(
         bail!("kind 'file' is not searchable");
     }
     let limit = args.limit.unwrap_or(20).clamp(1, 100);
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     let query_embedding = embedding(config).embed_owned(args.query).await?;
@@ -190,31 +190,33 @@ async fn file_symbols(
     format: OutputFormat,
     args: FileSymbolsParams,
 ) -> Result<()> {
-    let Some((root, store)) = open_store(config).await? else {
-        return write_value(format, json!([]));
-    };
+    let (root, store) = open_store(config).await?;
     let file = indexer::resolve_project_relative_path(args.file.as_ref(), &root)?
         .to_string_lossy()
         .replace('\\', "/");
-    write_value(format, nodes_json(&store.file_symbols(&file).await?))
+    let nodes = match store {
+        Some(store) => store.file_symbols(&file).await?,
+        None => Vec::new(),
+    };
+    write_value(format, file_symbols_json(&file, &nodes)?)
 }
 
 async fn callers(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, callers_json(&store.callers(&args.fqn).await?))
 }
 
 async fn callees(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, callees_json(&store.callees(&args.fqn).await?))
 }
 
 async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams) -> Result<()> {
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!({ "outgoing": [], "incoming": [] }));
     };
     write_value(
@@ -226,7 +228,7 @@ async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams)
 async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -> Result<()> {
     let direction = args.direction.unwrap_or_default();
     let depth = args.depth.unwrap_or(2).clamp(1, 5) as u32;
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!({ "nodes": [], "edges": [] }));
     };
     write_value(
@@ -237,17 +239,17 @@ async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -
 
 async fn hubs(config: &Config, format: OutputFormat, args: HubsParams) -> Result<()> {
     let top_n = args.top_n.unwrap_or(10).clamp(1, 50);
-    let Some((_, store)) = open_store(config).await? else {
+    let (_, Some(store)) = open_store(config).await? else {
         return write_value(format, json!([]));
     };
     write_value(format, hubs_json(&store.hubs(top_n).await?))
 }
 
-async fn open_store(config: &Config) -> Result<Option<(PathBuf, GraphStore)>> {
+async fn open_store(config: &Config) -> Result<(PathBuf, Option<GraphStore>)> {
     let project_path = config.resolve_project_path(&[])?;
     let db_path = config.db_path_for(&project_path);
     let store = GraphStore::open_read_only(&db_path, &config.embedding_model.to_string()).await?;
-    Ok(store.map(|store| (PathBuf::from(project_path), store)))
+    Ok((PathBuf::from(project_path), store))
 }
 
 fn embedding(config: &Config) -> EmbeddingService {
