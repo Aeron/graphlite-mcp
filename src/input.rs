@@ -10,10 +10,18 @@ pub(crate) struct IndexParams {
     /// Source file or directory under the selected project root. Accepts a
     /// project-relative path, the same path prefixed by the root directory name,
     /// or an absolute path inside the root. Omit to scan the entire project.
+    #[schemars(
+        description = "Source file or directory under project root. Project-relative path,\n\
+            same path prefixed by root directory name, or absolute path inside root.\n\
+            Omit to scan whole project."
+    )]
     pub(crate) path: Option<String>,
     /// Reparse files in scope regardless of mtime and rebuild call edges.
     #[arg(long)]
     #[serde(default)]
+    #[schemars(
+        description = "Forced reparse of files in scope regardless of mtime; rebuilds call edges."
+    )]
     pub(crate) force: bool,
 }
 
@@ -22,7 +30,10 @@ pub(crate) struct IndexParams {
 pub(crate) struct FindParams {
     /// Case-sensitive prefix of an unqualified symbol name, not an FQN or
     /// full-text query.
-    #[schemars(length(min = 1))]
+    #[schemars(
+        description = "Case-sensitive unqualified name prefix. No FQN or full-text query.",
+        length(min = 1)
+    )]
     pub(crate) name: String,
     /// Exact source-language filter: "rust", "go", or "python".
     #[arg(long, value_enum)]
@@ -31,10 +42,18 @@ pub(crate) struct FindParams {
     /// "trait", "interface", "class", "mod", "const", "var", "type", or
     /// "unknown". File nodes are excluded unless kind is "file".
     #[arg(long, value_enum)]
+    #[schemars(
+        description = "Exact node-kind filter: \"file\", \"fn\", \"method\", \"struct\", \"enum\",\n\
+            \"trait\", \"interface\", \"class\", \"mod\", \"const\", \"var\", \"type\", or\n\
+            \"unknown\". No file nodes unless kind is \"file\"."
+    )]
     pub(crate) kind: Option<NodeKind>,
     /// Maximum number of results to return (default 20, max 100).
     #[arg(long)]
-    #[schemars(range(min = 1, max = 100))]
+    #[schemars(
+        description = "Result limit (default 20, max 100).",
+        range(min = 1, max = 100)
+    )]
     pub(crate) limit: Option<i64>,
 }
 
@@ -42,7 +61,7 @@ pub(crate) struct FindParams {
 #[derive(Args, Debug, Deserialize, JsonSchema)]
 pub(crate) struct SemanticSearchParams {
     /// Natural-language intent or concept to find in code.
-    #[schemars(length(min = 1))]
+    #[schemars(description = "Natural-language intent or concept.", length(min = 1))]
     pub(crate) query: String,
     /// Exact source-language filter: "rust", "go", or "python".
     #[arg(long, value_enum)]
@@ -56,7 +75,10 @@ pub(crate) struct SemanticSearchParams {
     pub(crate) kind: Option<NodeKind>,
     /// Maximum number of results to return (default 20, max 100).
     #[arg(long)]
-    #[schemars(range(min = 1, max = 100))]
+    #[schemars(
+        description = "Result limit (default 20, max 100).",
+        range(min = 1, max = 100)
+    )]
     pub(crate) limit: Option<i64>,
 }
 
@@ -66,6 +88,10 @@ pub(crate) struct FileSymbolsParams {
     /// Source file under the selected project root. Accepts a project-relative
     /// path, the same path prefixed by the root directory name, or an absolute
     /// path inside the root.
+    #[schemars(
+        description = "Source file under project root. Project-relative path, same path prefixed\n\
+            by root directory name, or absolute path inside root."
+    )]
     pub(crate) file: String,
 }
 
@@ -75,6 +101,11 @@ pub(crate) struct FqnParams {
     /// Exact FQN returned by another graph tool. Format:
     /// "{relative_file_path}::{container}::{name}" or
     /// "{relative_file_path}::{name}" for a top-level symbol.
+    #[schemars(
+        description = "Exact FQN: \"{relative_file_path}::{container}::{name}\" or\n\
+            \"{relative_file_path}::{name}\" for top-level symbols.\n\
+            For importers, use raw import path."
+    )]
     pub(crate) fqn: String,
 }
 
@@ -82,6 +113,7 @@ pub(crate) struct FqnParams {
 #[derive(Args, Debug, Deserialize, JsonSchema)]
 pub(crate) struct NeighborsParams {
     /// Exact FQN returned by another graph tool.
+    #[schemars(description = "Exact FQN from another graph tool.")]
     pub(crate) fqn: String,
     /// Exact edge-kind filter: "contains" (parent scope to child), "imports"
     /// (file to module or path), or "calls" (caller to callee).
@@ -93,10 +125,14 @@ pub(crate) struct NeighborsParams {
 #[derive(Args, Debug, Deserialize, JsonSchema)]
 pub(crate) struct TraverseParams {
     /// Exact FQN returned by another graph tool.
+    #[schemars(description = "Exact FQN from another graph tool.")]
     pub(crate) fqn: String,
     /// Edge direction: "out" (default) follows dependencies, "in" follows
     /// dependents, and "both" follows the local neighborhood.
     #[arg(long, value_enum)]
+    #[schemars(
+        description = "Edge direction: \"out\" (default, outgoing), \"in\" (incoming), or \"both\"."
+    )]
     pub(crate) direction: Option<TraverseDir>,
     /// Maximum BFS depth (default 2, max 5).
     #[arg(long)]
@@ -109,7 +145,10 @@ pub(crate) struct TraverseParams {
 pub(crate) struct HubsParams {
     /// Number of top hub nodes to return (default 10, max 50).
     #[arg(long)]
-    #[schemars(range(min = 1, max = 50))]
+    #[schemars(
+        description = "Hub count (default 10, max 50).",
+        range(min = 1, max = 50)
+    )]
     pub(crate) top_n: Option<i64>,
 }
 

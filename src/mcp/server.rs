@@ -49,7 +49,7 @@ impl GraphServer {
 
     /// Re-scans the project (or a specific path) and updates the graph.
     #[tool(
-        description = "Scans the project or one source path, repairs stale call edges, and refreshes pending semantic embeddings when enabled. Omit path to scan everything. Set force=true to bypass modification times and rebuild call edges, including after parser upgrades. Returns updated counts as a compact TOON object."
+        description = "Scan project or one source path. Omit `path` for whole project. Repair stale call edges. Refresh pending embeddings when enabled. `force=true` reparses files regardless of mtime and rebuilds call edges. Use force after parser upgrades. TOON object: updated counts."
     )]
     async fn graph_index(
         &self,
@@ -87,7 +87,7 @@ impl GraphServer {
 
     /// Returns aggregate statistics for the code graph.
     #[tool(
-        description = "Returns node, edge, and file counts for the code graph, broken down by language and kind, as a compact TOON object. Call this before other graph tools; if total_nodes is 0, run graph_index first."
+        description = "Check graph first. If `total_nodes=0`, run `graph_index`. TOON object: node, edge, and file totals; node counts by language and kind."
     )]
     async fn graph_stats(
         &self,
@@ -100,7 +100,7 @@ impl GraphServer {
 
     /// Finds nodes by name prefix.
     #[tool(
-        description = "Locates code symbols by case-sensitive unqualified name prefix, not full text. Use graph_semantic_search for concepts and grep for exact text. Optional language and kind filters narrow results; file nodes are excluded unless kind is 'file'. Returns flat TOON rows with fqn, kind, and line."
+        description = "Find symbols by case-sensitive unqualified name prefix. Use `graph_semantic_search` for intent, grep for exact text. Optional `language` and `kind` filters. Skip file nodes unless `kind=file`. TOON rows: `fqn`, `kind`, `line`."
     )]
     async fn graph_find(
         &self,
@@ -122,7 +122,7 @@ impl GraphServer {
 
     /// Finds code symbols by semantic meaning.
     #[tool(
-        description = "Finds code symbols by semantic meaning rather than identifier spelling. Use for intent queries such as 'retry failed requests', then pass returned FQNs to graph_neighbors or graph_traverse. Optional language and non-file kind filters narrow results. Returns flat TOON rows with fqn, kind, file, line, and cosine similarity score; higher scores are better."
+        description = "Find symbols by intent, not name spelling. Example: 'retry failed requests'. Pass FQNs to `graph_neighbors` or `graph_traverse`. Optional `language` and non-file `kind` filters. TOON rows: `fqn`, `kind`, `file`, `line`, `score` (cosine similarity; higher is better)."
     )]
     async fn graph_semantic_search(
         &self,
@@ -150,7 +150,7 @@ impl GraphServer {
 
     /// Returns all symbols in a source file, ordered by line.
     #[tool(
-        description = "Lists all code symbols in a known source file, ordered by line. Accepts a project-relative path, the same path prefixed by the selected root directory name, or an absolute path inside the root. Returns a TOON object with the normalized project-relative file and a symbols table (symbol, kind, line). Rebuild an FQN using the returned file + '::' + symbol; symbol retains scopes like Server::run."
+        description = "List all symbols in known source file, sorted by line. Pass project-relative path, same path prefixed by root directory name, or absolute path inside root. TOON object: normalized project-relative `file`, `symbols` table (`symbol`, `kind`, `line`). FQN = `file + '::' + symbol`; `symbol` keeps scopes like `Server::run`."
     )]
     async fn graph_file_symbols(
         &self,
@@ -168,7 +168,7 @@ impl GraphServer {
 
     /// Returns nodes that have an edge pointing to the given target.
     #[tool(
-        description = "Finds nodes with edges pointing to an exact target: callers ('calls'), importers ('imports'), or parent containers ('contains'). Import targets are raw language-specific paths, not node FQNs; pass the raw path to find importers. Returns flat TOON rows with fqn, node kind, line, edge kind as via, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
+        description = "Find incoming edges: callers (`calls`), importers (`imports`), parent scopes (`contains`). Pass exact target FQN or raw language-specific import path for importers. TOON rows: `fqn`, `kind` (node), `line`, `via` (edge kind), `confidence`. `extracted` = parser. `inferred` = call resolution; may miss polymorphic dispatch."
     )]
     async fn graph_callers(
         &self,
@@ -181,7 +181,7 @@ impl GraphServer {
 
     /// Returns all outgoing edges from the given FQN.
     #[tool(
-        description = "Finds all outgoing edges from an exact FQN: what the node contains, imports, or calls. Returns flat TOON rows with to_fqn, edge kind, and confidence. 'extracted' is parser-derived; 'inferred' is call-resolution-derived and may miss polymorphic dispatch."
+        description = "List all outgoing edges from exact FQN: `contains`, `imports`, `calls`. TOON rows: `to_fqn`, `kind` (edge), `confidence`. `extracted` = parser. `inferred` = call resolution; may miss polymorphic dispatch."
     )]
     async fn graph_callees(
         &self,
@@ -194,7 +194,7 @@ impl GraphServer {
 
     /// Returns direct in/out neighbors of the node with the given FQN.
     #[tool(
-        description = "Returns immediate incoming and outgoing neighbors of an exact FQN; use for one-hop navigation around a known symbol, lighter than graph_traverse. Optional kind filter: 'contains', 'imports', or 'calls'. Flat TOON output has outgoing rows with fqn and edge kind as via; incoming rows also include node kind and line."
+        description = "One hop in and out from exact FQN. Lighter than `graph_traverse`. Optional `kind`: `contains`, `imports`, `calls`. TOON object: `outgoing` rows (`fqn`, `via`), `incoming` rows (`fqn`, `kind`, `line`, `via`). `via` = edge kind."
     )]
     async fn graph_neighbors(
         &self,
@@ -211,7 +211,7 @@ impl GraphServer {
 
     /// Runs BFS traversal from the given FQN.
     #[tool(
-        description = "Traverses deeper dependency chains from an exact start FQN; use after locating a symbol, not for discovery from scratch. direction 'out' (default) follows dependencies, 'in' follows dependents, and 'both' follows the local neighborhood. depth is 1-5 (default 2). Returns TOON node rows with depth, fqn, kind, and line plus edge rows with from_fqn, kind, and to_fqn."
+        description = "Trace deeper chains with BFS. Find symbol first; pass exact start FQN. `direction`: `out` (default, outgoing), `in` (incoming), `both` (both ways). `depth`: 1-5, default 2. TOON object: `nodes` rows (`depth`, `fqn`, `kind`, `line`), `edges` rows (`from_fqn`, `kind`, `to_fqn`)."
     )]
     async fn graph_traverse(
         &self,
@@ -231,7 +231,7 @@ impl GraphServer {
 
     /// Returns the top-N nodes by total edge degree.
     #[tool(
-        description = "Returns the top nodes by total edge degree as flat TOON rows with fqn, kind, line, in_degree, and out_degree. Use early to orient in an unfamiliar project and find architectural hotspots. High out_degree means the node depends on many things; high in_degree means many things depend on it."
+        description = "Rank non-file nodes by total edge degree (incoming + outgoing). Use early to spot architecture hotspots. TOON rows: `fqn`, `kind`, `line`, `in_degree` (incoming edges), `out_degree` (outgoing edges)."
     )]
     async fn graph_hubs(
         &self,
@@ -291,6 +291,25 @@ mod server_tests {
     fn no_semantic_search_removes_mcp_tool() {
         assert!(GraphServer::routes(false).has_route("graph_semantic_search"));
         assert!(!GraphServer::routes(true).has_route("graph_semantic_search"));
+    }
+
+    #[test]
+    fn traverse_schema_uses_compact_descriptions() {
+        let routes = GraphServer::routes(false);
+        let schema = &routes.get("graph_traverse").unwrap().input_schema;
+        assert_eq!(
+            schema["properties"]["direction"]["description"],
+            "Edge direction: \"out\" (default, outgoing), \"in\" (incoming), or \"both\"."
+        );
+        let direction = &schema["$defs"]["TraverseDir"];
+        assert_eq!(direction["description"], "BFS traversal direction.");
+        let both = direction["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["const"] == "both")
+            .unwrap();
+        assert_eq!(both["description"], "Incoming and outgoing edges.");
     }
 }
 

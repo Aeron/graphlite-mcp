@@ -22,12 +22,15 @@ use strum::{Display, EnumString};
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 #[value(rename_all = "snake_case")]
+#[schemars(description = "Code symbol kind.")]
 pub enum NodeKind {
     /// Synthetic node representing a source file.
+    #[schemars(description = "Synthetic source file node.")]
     File,
     /// Free function.
     Fn,
     /// Method defined inside an impl block or class.
+    #[schemars(description = "Method in impl block or class.")]
     Method,
     /// Struct, record, or dataclass.
     Struct,
@@ -69,12 +72,18 @@ pub enum NodeKind {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 #[value(rename_all = "snake_case")]
+#[schemars(description = "Directed graph edge kind.")]
 pub enum EdgeKind {
     /// Parent scope contains a child symbol (file -> top-level, struct -> method).
+    #[schemars(
+        description = "Parent scope to child symbol (file to top-level symbol, struct to method)."
+    )]
     Contains,
     /// File imports or uses another module/path.
+    #[schemars(description = "File to raw import path.")]
     Imports,
     /// Function or method directly invokes another.
+    #[schemars(description = "Caller to callee (inferred).")]
     Calls,
 }
 
@@ -95,6 +104,7 @@ impl EdgeKind {
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 #[value(rename_all = "lowercase")]
+#[schemars(description = "Source language.")]
 pub enum Language {
     Rust,
     Go,
@@ -196,13 +206,17 @@ pub struct Neighbors {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 #[value(rename_all = "lowercase")]
+#[schemars(description = "BFS traversal direction.")]
 pub enum TraverseDir {
     /// Follow outgoing edges only.
+    #[schemars(description = "Outgoing edges only.")]
     #[default]
     Out,
     /// Follow incoming edges only.
+    #[schemars(description = "Incoming edges only.")]
     In,
     /// Follow both directions.
+    #[schemars(description = "Incoming and outgoing edges.")]
     Both,
 }
 
