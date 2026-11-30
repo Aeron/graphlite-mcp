@@ -16,8 +16,8 @@ use tracing_subscriber::{EnvFilter, fmt};
 /// Local-only MCP server for code graph indexing and traversal.
 #[derive(Args)]
 pub struct Config {
-    /// Project root directory to index. Defaults to the first workspace root
-    /// reported by the MCP client, or the current working directory.
+    /// Project root directory to index. Defaults to the first usable legacy MCP
+    /// root, or the current working directory.
     #[arg(long = "project-path", env = "GRAPHLITE_PROJECT_PATH", global = true)]
     project_path: Option<String>,
 

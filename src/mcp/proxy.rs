@@ -40,7 +40,7 @@ impl ProxyServer {
     pub async fn run(self) -> anyhow::Result<()> {
         let shutdown = Arc::clone(&self.shutdown);
         let service = self.serve((stdin_reader()?, tokio::io::stdout())).await?;
-        tracing::info!("graphlite listening; project root resolves on initialize");
+        tracing::info!("graphlite serving MCP requests");
 
         tokio::select! {
             result = service.waiting() => {
@@ -62,7 +62,19 @@ impl ProxyServer {
         }
     }
 
-    async fn upstream(&self) -> Result<&Arc<Remote>, McpError> {
+    async fn upstream(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<&Arc<Remote>, McpError> {
+        // Only the legacy initialize handshake sets peer info and can supply roots
+        if context.peer.peer_info().is_none() {
+            return self
+                .upstream
+                .get_or_try_init(|| self.connect(&[]))
+                .await
+                .map_err(internal_error);
+        }
+
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let notified = self.ready.notified();
@@ -77,20 +89,26 @@ impl ProxyServer {
             McpError::internal_error("shared worker unavailable after 10s".to_owned(), None)
         })
     }
+
+    async fn connect(&self, root_uris: &[String]) -> anyhow::Result<Arc<Remote>> {
+        let project_path = self.config.resolve_project_path(root_uris)?;
+        let db_dir = self.config.prepare_db_dir()?;
+        Remote::connect(db_dir, ProjectSpec::new(&self.config, project_path)).await
+    }
 }
 
 impl ServerHandler for ProxyServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         server_info()
     }
 
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let peer = self
-            .upstream()
+            .upstream(context)
             .await?
             .peer()
             .await
@@ -101,69 +119,61 @@ impl ServerHandler for ProxyServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
         let peer = self
-            .upstream()
+            .upstream(context)
             .await?
             .peer()
             .await
             .map_err(internal_error)?;
-        peer.call_tool(request).await.map_err(forward_error)
+        peer.call_tool(request)
+            .await
+            .map(CallToolResponse::Complete)
+            .map_err(forward_error)
     }
 
     #[allow(deprecated)]
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        if self.upstream.get().is_some() {
+        let Some(info) = context
+            .peer
+            .peer_info()
+            .filter(|info| info.protocol_version.has_initialize())
+        else {
             return;
-        }
-
-        let peer = context.peer.peer_info();
-        let supports_roots = peer.is_some_and(|info| info.capabilities.roots.is_some());
-        const LIST_ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
-        let root_uris = if self.config.explicit_project_path().is_some() {
-            vec![]
-        } else if supports_roots {
-            match tokio::time::timeout(LIST_ROOTS_TIMEOUT, context.peer.list_roots()).await {
-                Ok(Ok(result)) => result.roots.into_iter().map(|root| root.uri).collect(),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "list_roots failed");
-                    vec![]
-                }
-                Err(_) => {
-                    tracing::warn!("list_roots timed out; falling back to CWD");
-                    vec![]
-                }
-            }
-        } else {
-            vec![]
         };
 
-        let project_path = match self.config.resolve_project_path(&root_uris) {
-            Ok(path) => path,
+        let result = self
+            .upstream
+            .get_or_try_init(|| async {
+                const LIST_ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
+                let root_uris = if self.config.explicit_project_path().is_none()
+                    && info.capabilities.roots.is_some()
+                {
+                    match tokio::time::timeout(LIST_ROOTS_TIMEOUT, context.peer.list_roots()).await
+                    {
+                        Ok(Ok(result)) => result.roots.into_iter().map(|root| root.uri).collect(),
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "list_roots failed; falling back to CWD");
+                            vec![]
+                        }
+                        Err(_) => {
+                            tracing::warn!("list_roots timed out; falling back to CWD");
+                            vec![]
+                        }
+                    }
+                } else {
+                    vec![]
+                };
+                self.connect(&root_uris).await
+            })
+            .await;
+
+        match result {
+            Ok(_) => self.ready.notify_waiters(),
             Err(error) => {
                 self.fail_initialization(&context, format!("{error:#}"))
-                    .await;
-                return;
-            }
-        };
-        let db_dir = match self.config.prepare_db_dir() {
-            Ok(path) => path,
-            Err(error) => {
-                self.fail_initialization(&context, format!("{error:#}"))
-                    .await;
-                return;
-            }
-        };
-        let project = ProjectSpec::new(&self.config, project_path);
-        match Remote::connect(db_dir, project).await {
-            Ok(upstream) => {
-                let _ = self.upstream.set(upstream);
-                self.ready.notify_waiters();
-            }
-            Err(error) => {
-                self.fail_initialization(&context, format!("{error:#}"))
-                    .await;
+                    .await
             }
         }
     }

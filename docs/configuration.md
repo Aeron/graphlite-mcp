@@ -14,7 +14,7 @@ Run `graphlite --help` for Clap's own generated usage listing.
 
 | Flag | Env var | Default | Description |
 |---|---|---|---|
-| `--project-path` | `GRAPHLITE_PROJECT_PATH` | first MCP workspace root, or CWD | Project root to index |
+| `--project-path` | `GRAPHLITE_PROJECT_PATH` | first usable legacy MCP root, or CWD | Project root to index |
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
 | `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Disable embeddings and remove `graph_semantic_search` from MCP tools |
 | `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; see [embedding models](#embedding-models) below |
@@ -34,11 +34,13 @@ indexed files with the current rules.
 
 ## Project identity
 
-GraphLite and MemLite use the same resolution order: explicit CLI flag or env
-var, then the first usable local `file://` MCP root, then the current working
-directory. An explicit project path skips the MCP roots request entirely.
-Localhost authorities and percent-encoded UTF-8 names are supported; remote
-hosts, other schemes, malformed escapes, and URI queries or fragments are skipped.
+GraphLite and MemLite support MCP `2026-07-28` and legacy `initialize` sessions.
+Both prefer an explicit project path from the CLI flag or env var. Otherwise,
+only legacy `serve` sessions that advertise `roots` can use the first usable
+local `file://` root. All other cases use the current working directory, including
+`2026-07-28` sessions and direct CLI calls. Localhost authorities and
+percent-encoded UTF-8 names are supported; remote hosts, other schemes,
+malformed escapes, and URI queries or fragments are skipped.
 
 Relative paths become absolute before database hashing. Parent segments such
 as `/..` are resolved before hashing and validation, using filesystem resolution
