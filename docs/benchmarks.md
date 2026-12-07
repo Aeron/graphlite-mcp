@@ -1,8 +1,8 @@
 # Benchmarks
 
-This document covers GraphLite's Criterion benchmarks: what each one measures,
-how to run it, and reference numbers from a real run. Each bench gets its own
-section below.
+This document covers GraphLite's Criterion embedding benchmark. The separate
+[semantic search replay](search-replay.md) measures navigation benefit and
+whole-worker cost on real repositories.
 
 ## Embedding Models
 
@@ -175,7 +175,8 @@ Among the BGE variants, it has the best cross-lingual recall@1 and MRR, but
 `jina` still leads this suite overall: tied recall@1, higher recall@3, higher
 MRR, and a wider margin. `jina` also ties the best semantic-code recall and MRR
 with the widest margin. `bge-base` leads prose recall and MRR, while `jina` has
-the widest prose margin. These results favor keeping `jina` as the default.
+the widest prose margin. These results favor `jina` among the tested models;
+they do not establish whether semantic search should be enabled by default.
 Consider `bge-m3` only when its broader multilingual training matters beyond
 this small suite and its batch cap of 8 plus multi-gigabyte footprint fit your
 deployment.
