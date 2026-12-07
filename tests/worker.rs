@@ -10,11 +10,14 @@ use std::{
 
 use serde_json::{Value, json};
 
+mod search_replay;
+
 struct ServerProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: Receiver<String>,
     log: PathBuf,
+    timeout: Duration,
 }
 
 impl ServerProcess {
@@ -31,14 +34,19 @@ impl ServerProcess {
         if let Some(project) = project {
             command.arg("--project-path").arg(project);
         }
-        let mut child = command
+        command
             .arg("--db-dir")
             .arg(db_dir)
-            .arg("--log-file")
-            .arg(log)
             .env("GRAPHLITE_NO_SEMANTIC_SEARCH", "true")
             .env("GRAPHLITE_SCAN_ON_START", "false")
-            .env("GRAPHLITE_WATCH", "false")
+            .env("GRAPHLITE_WATCH", "false");
+        Self::spawn(command, log, Duration::from_secs(15))
+    }
+
+    fn spawn(mut command: Command, log: &Path, timeout: Duration) -> Self {
+        let mut child = command
+            .arg("--log-file")
+            .arg(log)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -59,6 +67,7 @@ impl ServerProcess {
             stdin: Some(stdin),
             stdout: rx,
             log: log.to_path_buf(),
+            timeout,
         }
     }
 
@@ -131,7 +140,7 @@ impl ServerProcess {
     fn receive(&self) -> Value {
         let line = self
             .stdout
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(self.timeout)
             .unwrap_or_else(|error| {
                 let log = fs::read_to_string(&self.log).unwrap_or_default();
                 panic!("failed to receive MCP message: {error}\n{log}")
