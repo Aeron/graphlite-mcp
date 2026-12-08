@@ -158,6 +158,10 @@ fills in missing ones.
 The default embedding model is `jina-embeddings-v2-base-code`. BGE Small,
 Base, and Large v1.5 remain available, along with multilingual `bge-m3`.
 
+Embeddings run locally. ONNX Runtime selects the execution backend automatically.
+On supported Macs, Core ML can run parts of the model, with the CPU handling
+operations Core ML does not support. Performance varies by model and workload.
+
 `--embedding-max-batch-size` sets a user cap. The effective inference batch
 size is the smaller of that value and the selected model's tier cap:
 
