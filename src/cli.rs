@@ -123,7 +123,7 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     // Updating parsed nodes before derived graph data
     indexer::scan_project(&target, &root, &store, args.force).await?;
     indexer::resolve_call_graph(&store, args.force).await?;
-    if !config.no_semantic_search {
+    if config.semantic_search() {
         indexer::refresh_embeddings(&store, &embedding(config))
             .await
             .context("structural index is available, but semantic embedding refresh failed")?;
@@ -161,8 +161,10 @@ async fn semantic_search(
     format: OutputFormat,
     args: SemanticSearchParams,
 ) -> Result<()> {
-    if config.no_semantic_search {
-        bail!("semantic search is disabled by --no-semantic-search");
+    if !config.semantic_search() {
+        bail!(
+            "semantic search is disabled; enable it with --semantic-search or GRAPHLITE_SEMANTIC_SEARCH=true, and remove any --no-semantic-search or GRAPHLITE_NO_SEMANTIC_SEARCH=true override"
+        );
     }
     if args.query.trim().is_empty() {
         bail!("query must not be blank");
@@ -335,12 +337,6 @@ mod tests {
             assert_eq!(cli.config.watch(), enabled, "{flags:?}");
             assert_eq!(cli.config.scan_on_start(), enabled, "{flags:?}");
         }
-    }
-
-    #[test]
-    fn parses_no_semantic_search() {
-        let cli = Cli::try_parse_from(["graphlite", "serve", "--no-semantic-search"]).unwrap();
-        assert!(cli.config.no_semantic_search);
     }
 
     #[test]

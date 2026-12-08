@@ -53,9 +53,9 @@ tools; if `total_nodes` is 0, run `graph_index` first. Takes no parameters.
 ## graph_find
 
 Locates code symbols by case-sensitive unqualified name prefix, not full
-text. Use `graph_semantic_search` for concepts and grep for exact text.
-File nodes are excluded unless `kind` is `file`. Returns flat TOON rows with
-`fqn`, `kind`, and `line`.
+text. Use grep for exact text or `graph_semantic_search` for concepts when
+enabled. File nodes are excluded unless `kind` is `file`. Returns flat TOON
+rows with `fqn`, `kind`, and `line`.
 
 | Parameter | Required | Description |
 |---|---|---|
@@ -68,11 +68,12 @@ File nodes are excluded unless `kind` is `file`. Returns flat TOON rows with
 
 Finds code symbols by semantic meaning rather than identifier spelling. Use
 for intent queries such as "retry failed requests", then pass returned FQNs
-to `graph_neighbors` or `graph_traverse`. Unavailable with
-`--no-semantic-search`. Returns flat TOON rows with `fqn`, `kind`, `file`,
-`line`, and cosine similarity `score`; higher scores are better. If matching
-symbols exist but none have vectors, the tool asks you to build embeddings.
-If only some have vectors, it searches those available.
+to `graph_neighbors` or `graph_traverse`. Only available when
+[semantic search is enabled](configuration.md#semantic-search). Returns flat
+TOON rows with `fqn`, `kind`, `file`, `line`, and cosine similarity `score`;
+higher scores are better. If matching symbols exist but none have vectors,
+the tool asks you to build embeddings. If only some have vectors, it searches
+those available.
 
 | Parameter | Required | Description |
 |---|---|---|

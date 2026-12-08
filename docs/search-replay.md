@@ -168,8 +168,8 @@ A follow-up could use real navigation tasks on larger, unfamiliar repositories,
 including cases where reformulating lexical searches fails. Repeated sessions
 with live semantic queries would test whether access to semantic search
 increases task success or reduces navigation effort. A separate CoreML replay
-would test the cost of the default provider. This study did not change
-GraphLite's defaults.
+would test the cost of the default provider. GraphLite subsequently made
+[semantic search opt-in](configuration.md#semantic-search).
 
 ## Reproduction
 
@@ -177,6 +177,8 @@ Run the command from the GraphLite repository with a cached Jina model. The
 reported timings exclude the first model download. To reproduce the CPU
 configuration, build a release binary with the provider change described above
 and set `GRAPHLITE_REPLAY_BINARY` to its absolute path when running the test.
+Use a revision that supports `--semantic-search`; the runner explicitly sets
+both arms rather than relying on the binary's default.
 
 ```sh
 corpus=$(mktemp -d)

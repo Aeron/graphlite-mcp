@@ -37,7 +37,8 @@ Examples:
 
 ## Semantic search
 
-Each code symbol is one semantic chunk. Indexing embeds its language, kind,
+With [semantic search enabled](configuration.md#semantic-search), each code
+symbol is one semantic chunk. Indexing embeds its language, kind,
 FQN, and up to 2,000 characters of exact AST node source using fastembed
 locally. Full AST node source remains in the node row; embeddings are stored
 as `f32_blob` values in the same libsql database as the graph.
@@ -47,12 +48,11 @@ nearest neighbor retrieval. Searches filtered by language or kind use an
 exact cosine scan. Both paths return cosine similarity scores, where higher
 values indicate better matches.
 
-The shared worker refreshes pending embeddings on startup and after
-`graph_index` or direct `tool index`, even when a scan finds no source changes.
-Watcher batches also refresh pending embeddings. Set `--no-semantic-search`
-to disable this work. A failed embedding refresh leaves committed source and
-call data available. See [configuration.md](configuration.md#embedding-models)
-for model compatibility and switching models.
+When opted in, worker startup, watcher batches, `graph_index`, and direct
+`tool index` refresh pending embeddings, even when source files are unchanged.
+A failed embedding refresh leaves committed source and call data available.
+See [configuration.md](configuration.md#embedding-models) for model
+compatibility and switching models.
 
 ## Call-graph resolution
 

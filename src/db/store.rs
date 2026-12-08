@@ -475,7 +475,9 @@ impl GraphStore {
                 } else {
                     "semantic index is empty for matching symbols"
                 };
-                bail!("{state}; run graph_index or tool index to build embeddings");
+                bail!(
+                    "{state}; run graph_index or tool index --semantic-search to build embeddings"
+                );
             }
         }
         Ok(results)
@@ -1112,7 +1114,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "semantic index is empty; run graph_index or tool index to build embeddings"
+            "semantic index is empty; run graph_index or tool index --semantic-search to build embeddings"
         );
         let nodes = store.file_symbols("src/lib.rs").await.unwrap();
         let foo_id = nodes
@@ -1192,7 +1194,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "semantic index is empty for matching symbols; run graph_index or tool index to build embeddings"
+            "semantic index is empty for matching symbols; run graph_index or tool index --semantic-search to build embeddings"
         );
         let rust = store
             .semantic_search(&query, Some(Language::Rust), None, 5)

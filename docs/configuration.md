@@ -16,7 +16,8 @@ Run `graphlite --help` for Clap's own generated usage listing.
 |---|---|---|---|
 | `--project-path` | `GRAPHLITE_PROJECT_PATH` | first usable legacy MCP root, or CWD | Project root to index |
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
-| `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Disable embeddings and remove `graph_semantic_search` from MCP tools |
+| `--semantic-search` | `GRAPHLITE_SEMANTIC_SEARCH` | `false` | Generate embeddings and enable semantic search |
+| `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Legacy disable override; wins over either way of enabling semantic search |
 | `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; see [embedding models](#embedding-models) below |
 | `--embedding-max-batch-size` | `GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE` | `128` | Requested inference batch cap; effective size also respects the model tier cap |
 | `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
@@ -135,6 +136,23 @@ prevents direct `tool index` from writing while the shared worker owns that
 project. Direct `tool index` acquires this lock before opening the store;
 contention exits with an error. Other direct commands do not acquire it.
 
+## Semantic search
+
+Semantic search is off by default. Enable it with `--semantic-search` or
+`GRAPHLITE_SEMANTIC_SEARCH=true` for either `serve` or `tool`.
+`--no-semantic-search` and `GRAPHLITE_NO_SEMANTIC_SEARCH=true` take precedence
+over both opt-in settings. Setting the legacy environment variable to `false`
+does not enable the feature.
+
+When off, `graph_semantic_search` is omitted from MCP, direct semantic queries
+are rejected, and indexing and watcher updates skip embedding refresh. There
+is no model load or download. Structural indexing and lookup still work.
+
+When upgrading from default-on, opt in explicitly and restart all `serve`
+processes for the project with matching settings. Existing databases need no
+migration. With the same model, valid vectors are reused and normal refresh
+fills in missing ones.
+
 ## Embedding models
 
 The default embedding model is `jina-embeddings-v2-base-code`. BGE Small,
@@ -155,8 +173,8 @@ size is the smaller of that value and the selected model's tier cap:
 8192-token context. Its roughly 2.3 GB download and higher runtime cost make
 it an opt-in alternative to the default code-specific Jina model.
 
-The model is recorded when a project database is initialized, even with
-`--no-semantic-search`. A different `--embedding-model` is rejected on existing
+The model is recorded when a project database is initialized, even when
+semantic search is off. A different `--embedding-model` is rejected on existing
 databases. To switch models, use a fresh `--db-dir` and reindex. A database using
 the former BGE Small default can still be opened with `--embedding-model bge-small-en-v1.5`.
 
@@ -183,7 +201,8 @@ graphlite serve
 ```
 
 MCP host configurations should invoke this subcommand directly. The server
-exposes 10 `graph_*` tools, documented in [tools.md](tools.md).
+exposes nine `graph_*` tools by default, plus `graph_semantic_search` when
+enabled. See [tools.md](tools.md).
 
 ### `tool`
 
@@ -254,10 +273,12 @@ graphlite tool find <NAME> [OPTIONS]
 #### `tool semantic-search`
 
 Finds symbols by semantic meaning. Wraps
-[`graph_semantic_search`](tools.md#graph_semantic_search).
+[`graph_semantic_search`](tools.md#graph_semantic_search). Requires
+[semantic search opt-in](#semantic-search). Run `graphlite tool index
+--semantic-search` first if the database lacks embeddings.
 
-```
-graphlite tool semantic-search <QUERY> [OPTIONS]
+```sh
+graphlite tool semantic-search <QUERY> --semantic-search [OPTIONS]
 ```
 
 | Argument | Kind | Description |

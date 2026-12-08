@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, env, thread, time::Instant};
 
 use serde::Deserialize;
 
-use super::{Command, Duration, Path, ServerProcess, Value, fs, json};
+use super::{Command, Duration, Path, ServerProcess, Value, call, fs, json};
 
 const MODEL: &str = "jina-embeddings-v2-base-code";
 const SAMPLES: usize = 5;
@@ -139,26 +139,17 @@ fn start_worker(project: &Path, db: &Path, semantic: bool) -> ServerProcess {
             MODEL,
         ])
         .args(["--embedding-max-batch-size", "128", "--log-level", "info"])
-        .env(
-            "GRAPHLITE_NO_SEMANTIC_SEARCH",
-            if semantic { "false" } else { "true" },
-        );
+        .arg(if semantic {
+            "--semantic-search"
+        } else {
+            "--no-semantic-search"
+        })
+        .env_remove("GRAPHLITE_SEMANTIC_SEARCH")
+        .env_remove("GRAPHLITE_NO_SEMANTIC_SEARCH");
     let mut server =
         ServerProcess::spawn(command, &db.join("worker.log"), Duration::from_secs(900));
     server.initialize();
     server
-}
-
-fn call(server: &mut ServerProcess, name: &str, arguments: Value) -> Value {
-    let response = server.request(json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    }));
-    assert_ne!(response["result"]["isError"], true, "{response}");
-    let text = response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{response}"));
-    serde_toon::from_str(text).unwrap_or_else(|error| panic!("{name}: {error}: {text}"))
 }
 
 fn validate_corpus(server: &mut ServerProcess, corpus: &Corpus, stats: &Value) {

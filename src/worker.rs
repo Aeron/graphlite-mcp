@@ -56,7 +56,7 @@ impl ProjectSpec {
             project_path,
             scan_on_start: config.scan_on_start(),
             watch: config.watch(),
-            no_semantic_search: config.no_semantic_search,
+            no_semantic_search: !config.semantic_search(),
             embedding_model: config.embedding_model,
             embedding_max_batch_size: config.embedding_max_batch_size,
             embedding_cache_dir: config.embedding_cache_dir(),
@@ -544,7 +544,6 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
     }
 
     let project_spec: ProjectSpec = serde_json::from_value(handshake.project)?;
-    let no_semantic_search = project_spec.no_semantic_search;
     let project = match registry.project(&project_spec).await {
         Ok(project) => project,
         Err(error) => {
@@ -560,9 +559,7 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
     };
     write_frame(&mut stream, &HandshakeResponse { error: None }).await?;
 
-    let service = GraphServer::new(project, no_semantic_search)
-        .serve(stream)
-        .await?;
+    let service = GraphServer::new(project).serve(stream).await?;
     let result = service.waiting().await;
     tracing::debug!(?result, "shared worker session stopped");
     Ok(())
@@ -815,14 +812,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_reuses_project_handle() {
+    async fn registry_reuses_only_compatible_project_handles() {
         let project = tempdir().unwrap();
         let db_dir = tempdir().unwrap();
-        let spec = spec(project.path(), db_dir.path());
+        let mut spec = spec(project.path(), db_dir.path());
         let registry = Registry::default();
         let first = registry.project(&spec).await.unwrap();
         let second = registry.project(&spec).await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+
+        spec.no_semantic_search = false;
+        let error = registry.project(&spec).await.err().unwrap();
+        assert!(error.to_string().contains("different shared settings"));
     }
 
     #[tokio::test]

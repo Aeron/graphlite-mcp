@@ -1,12 +1,12 @@
 # GraphLite MCP
 
-A local MCP server and CLI that gives AI agents structural and semantic understanding of a codebase through an AST-derived code graph and local code embeddings, backed by **libsql** (SQLite), **tree-sitter**, and **fastembed**.
+A local MCP server and CLI that gives AI agents structural and semantic understanding of a codebase through an AST-derived code graph and optional local code embeddings, backed by **libsql** (SQLite), **tree-sitter**, and **fastembed**.
 
 Companion to [memlite-mcp](https://github.com/Aeron/memlite-mcp). Where memlite stores agent memories, graphlite indexes the project's source code. They cross-link via memlite's `refs` field: memory entries can point to FQNs that graphlite resolves to real graph nodes.
 
 ## What it does
 
-GraphLite parses Rust, Go, and Python source files using tree-sitter. It builds a directed graph of code symbols and their relationships, then treats each symbol as a semantic code chunk for intent-based search:
+GraphLite parses Rust, Go, and Python source files using tree-sitter. It builds a directed graph of code symbols and their relationships:
 
 - **Structural edges** (extracted): `contains` (scope hierarchy), `imports` (module imports)
 - **Call edges** (inferred): `calls`, resolved from persisted call sites by name uniqueness across all indexed files after scans that change the graph
@@ -14,7 +14,7 @@ GraphLite parses Rust, Go, and Python source files using tree-sitter. It builds 
 Agents can:
 
 - Find symbol definitions by name without grepping
-- Find code by intent when names are unknown
+- Find code by intent when names are unknown (opt-in)
 - See all symbols in a file (outline)
 - Trace who imports a module or calls a function
 - Navigate the architecture from high-degree hub nodes
@@ -27,12 +27,12 @@ For the code graph schema and FQN format, see [docs/graph.md](docs/graph.md).
 - **Local search, no API keys**: source code and queries stay on the machine; fastembed downloads the selected model once on first embedding use
 - **Single local database**: graph data and `f32_blob` embeddings share one libsql SQLite file per project
 - **Three languages**: Rust, Go, Python (via tree-sitter)
-- **Semantic code search**: symbol language, kind, FQN, and up to 2,000 characters of exact AST node source are embedded locally
+- **Opt-in semantic code search**: symbol language, kind, FQN, and up to 2,000 characters of exact AST node source are embedded locally
 - **Incremental indexing**: re-indexes only files whose mtime changed
 - **File watching**: the shared worker automatically re-indexes changed files (opt-out with `--no-watch`)
 - **Scan on start**: the shared worker indexes the project on first use (opt-out with `--no-scan-on-start`)
 - **On-demand indexing**: `graph_index` or `tool index` triggers a scan at any time when maintenance ownership is available
-- **Automatic embedding refresh**: the shared worker recovers pending work on startup and after every explicit index, even when source files are unchanged
+- **Automatic embedding refresh when enabled**: the shared worker recovers pending work on startup, after explicit indexing, and during watcher updates
 - **Direct CLI access**: runs every graph tool without an MCP client
 - **Call-graph resolution**: scans persist call sites; changed scans and watcher batches infer `calls` edges without reparsing source during resolution
 - **Shared worker election**: ordinary `serve` processes elect one worker per database directory; the rest become lightweight proxies and promote automatically if the worker exits
@@ -84,12 +84,14 @@ install, lint, test, and benchmark recipes forward extra arguments to Cargo;
 
 ## Configuration
 
-The defaults are fine for most setups. Run the MCP server with
-`graphlite serve`. The main option worth a look is `--embedding-model`
-(`GRAPHLITE_EMBEDDING_MODEL`): the default `jina-embeddings-v2-base-code`
-model is tuned for source code, and multilingual `bge-m3` remains available
-for codebases spanning many languages. `--embedding-max-batch-size` caps
-inference batches below each model's conservative tier limit.
+Run the MCP server with `graphlite serve`. Structural indexing, watching,
+and symbol lookup work without loading an embedding model.
+
+**Upgrading:** Semantic search is off by default. To keep using it, add
+`--semantic-search` to the MCP command or set `GRAPHLITE_SEMANTIC_SEARCH=true`.
+Remove any legacy disable override. Existing databases need no migration;
+GraphLite reuses valid vectors and fills in missing ones when enabled. See
+[semantic search configuration](docs/configuration.md#semantic-search).
 
 For all flags, env vars, and the full CLI reference, see
 [docs/configuration.md](docs/configuration.md).
@@ -102,9 +104,9 @@ MCP host configurations must invoke the `serve` subcommand:
 graphlite serve
 ```
 
-The server exposes 10 `graph_*` tools: indexing, symbol lookup, semantic
-search, file outline, callers/callees, neighbors, traversal, and hub
-detection. See [docs/tools.md](docs/tools.md) for the full reference.
+The server exposes nine `graph_*` tools by default. Enabling semantic search
+adds `graph_semantic_search`. See [docs/tools.md](docs/tools.md) for the full
+reference.
 
 All `serve` processes are peers. The first process for a database directory
 elects itself as the shared worker; later processes keep their MCP sessions
@@ -123,9 +125,15 @@ names omit the redundant `graph_` prefix:
 ```sh
 graphlite tool index
 graphlite tool find GraphStore --kind struct
-graphlite tool semantic-search 'intent query' --language rust --kind fn --limit 20
 graphlite tool callers 'src/db/store.rs::GraphStore::open'
 graphlite tool stats --format json
+```
+
+To index embeddings and query them from the CLI:
+
+```sh
+graphlite tool index --semantic-search
+graphlite tool semantic-search 'intent query' --semantic-search --language rust --kind fn --limit 20
 ```
 
 Text output (TOON) is the default. Add `--format json` for scripts. Global

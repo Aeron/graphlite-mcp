@@ -26,22 +26,22 @@ const INSTRUCTIONS: &str = include_str!("instructions.md");
 pub struct GraphServer {
     project: Arc<ProjectHandle>,
 
-    #[allow(dead_code)]
     tool_router: ToolRouter<GraphServer>,
 }
 
 #[tool_router]
 impl GraphServer {
-    pub(crate) fn new(project: Arc<ProjectHandle>, no_semantic_search: bool) -> Self {
+    pub(crate) fn new(project: Arc<ProjectHandle>) -> Self {
+        let tool_router = Self::routes(project.embedding().is_some());
         Self {
             project,
-            tool_router: Self::routes(no_semantic_search),
+            tool_router,
         }
     }
 
-    fn routes(no_semantic_search: bool) -> ToolRouter<Self> {
+    fn routes(semantic_search: bool) -> ToolRouter<Self> {
         let mut tool_router = Self::tool_router();
-        if no_semantic_search {
+        if !semantic_search {
             tool_router.remove_route("graph_semantic_search");
         }
         tool_router
@@ -100,7 +100,7 @@ impl GraphServer {
 
     /// Finds nodes by name prefix.
     #[tool(
-        description = "Find symbols by case-sensitive unqualified name prefix. Use `graph_semantic_search` for intent, grep for exact text. Optional `language` and `kind` filters. Skip file nodes unless `kind=file`. TOON rows: `fqn`, `kind`, `line`."
+        description = "Find symbols by case-sensitive unqualified name prefix. Use grep for exact text. Optional `language` and `kind` filters. Skip file nodes unless `kind=file`. TOON rows: `fqn`, `kind`, `line`."
     )]
     async fn graph_find(
         &self,
@@ -244,17 +244,26 @@ impl GraphServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for GraphServer {
     fn get_info(&self) -> ServerConfig {
-        server_info()
+        server_info(self.project.embedding().is_some())
     }
 }
 
-pub(crate) fn server_info() -> ServerConfig {
+pub(crate) fn server_info(semantic_search: bool) -> ServerConfig {
+    let instructions = if semantic_search {
+        concat!(
+            include_str!("instructions.md"),
+            "\n",
+            include_str!("semantic-search.md")
+        )
+    } else {
+        INSTRUCTIONS
+    };
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new("graphlite", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS.to_string())
+        .with_instructions(instructions.to_owned())
 }
 
 /// Encodes uniform structured output as TOON text.
@@ -288,9 +297,9 @@ mod server_tests {
     }
 
     #[test]
-    fn no_semantic_search_removes_mcp_tool() {
-        assert!(GraphServer::routes(false).has_route("graph_semantic_search"));
-        assert!(!GraphServer::routes(true).has_route("graph_semantic_search"));
+    fn semantic_search_route_requires_opt_in() {
+        assert!(!GraphServer::routes(false).has_route("graph_semantic_search"));
+        assert!(GraphServer::routes(true).has_route("graph_semantic_search"));
     }
 
     #[test]

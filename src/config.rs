@@ -81,14 +81,13 @@ pub struct Config {
     #[arg(long, global = true)]
     no_watch: bool,
 
-    /// Disables semantic embeddings and semantic search.
-    #[arg(
-        long = "no-semantic-search",
-        env = "GRAPHLITE_NO_SEMANTIC_SEARCH",
-        action = clap::ArgAction::SetTrue,
-        global = true
-    )]
-    pub no_semantic_search: bool,
+    /// Enables semantic embeddings and semantic search.
+    #[arg(long, env = "GRAPHLITE_SEMANTIC_SEARCH", global = true)]
+    semantic_search: bool,
+
+    /// Disables semantic search even when it is enabled elsewhere.
+    #[arg(long, env = "GRAPHLITE_NO_SEMANTIC_SEARCH", global = true)]
+    no_semantic_search: bool,
 
     /// Local embedding model for code chunks.
     #[arg(
@@ -203,6 +202,11 @@ impl Config {
     /// Reports whether to watch source files.
     pub fn watch(&self) -> bool {
         self.watch && !self.no_watch
+    }
+
+    /// Reports whether to generate embeddings and expose semantic search.
+    pub fn semantic_search(&self) -> bool {
+        self.semantic_search && !self.no_semantic_search
     }
 
     /// Returns the resolved embedding model cache directory.
@@ -430,6 +434,7 @@ mod tests {
             no_scan_on_start: false,
             watch: true,
             no_watch: false,
+            semantic_search: false,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
@@ -449,6 +454,7 @@ mod tests {
             no_scan_on_start: false,
             watch: true,
             no_watch: false,
+            semantic_search: false,
             no_semantic_search: false,
             embedding_model: EmbeddingModel::JinaCode,
             embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
