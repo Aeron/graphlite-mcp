@@ -55,8 +55,6 @@ Resolve `calls` from saved parser call sites using same-language names and scope
 
 When enabled, watcher updates graph on file changes. Startup scan runs on first project use if enabled. Maintenance repairs stale call edges from saved call sites, even if source unchanged. Incremental scans compare nanosecond mtimes. Use `graph_index` with `force: true` after parser upgrade or edits that preserve mtimes.
 
-## Shared worker
+## Caveats
 
-One elected worker per database directory. Other servers proxy graph work; MCP client sessions stay local. Worker keeps one database and optional watcher per active project.
-
-Worker exits: one proxy takes over automatically. Others reconnect. No replay for in-flight requests. Check whether the write took effect before retrying.
+- Transport error during write? Write may have taken effect. Check graph state before retrying.
