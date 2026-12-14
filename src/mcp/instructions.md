@@ -12,15 +12,15 @@ Structured results: TOON v4.1. Rows use tables. `graph_stats` and `graph_index` 
 
 1. `graph_stats`: if `total_nodes=0`, run `graph_index` first.
 2. `graph_hubs`: spot architecture hotspots.
-3. `graph_find` or `graph_file_symbols`: locate known symbols.
+3. `graph_find`: find by name. `graph_file_symbols`: outline a candidate file.
 4. `graph_callers` or `graph_callees`: trace incoming or outgoing edges.
 
-### Graph vs grep
+### Code discovery
 
 Graph for structure. Grep for exact text.
 
 - Known name: `graph_find`.
-- Known file: `graph_file_symbols`.
+- Candidate file, not sure it matters? Run `graph_file_symbols` before reading. Skip irrelevant files. Need source? Use line numbers to read only relevant ranges.
 - Incoming edges: `graph_callers`. Pass raw import path for importers.
 - Outgoing edges: `graph_callees`.
 - Architecture: `graph_hubs`, then `graph_traverse`.

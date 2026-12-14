@@ -150,7 +150,7 @@ impl GraphServer {
 
     /// Returns all symbols in a source file, ordered by line.
     #[tool(
-        description = "List all symbols in known source file, sorted by line. Pass project-relative path, same path prefixed by root directory name, or absolute path inside root. TOON object: normalized project-relative `file`, `symbols` table (`symbol`, `kind`, `line`). FQN = `file + '::' + symbol`; `symbol` keeps scopes like `Server::run`."
+        description = "Outline indexed source file. Unsure it matters? Call before reading. Use line numbers to read only needed ranges. Path: project-relative, root-prefixed, or absolute inside root. TOON object: normalized project-relative `file`, `symbols` table (`symbol`, `kind`, `line`) sorted by line. FQN = `file + '::' + symbol`; `symbol` keeps scopes like `Server::run`."
     )]
     async fn graph_file_symbols(
         &self,
