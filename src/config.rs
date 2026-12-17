@@ -243,7 +243,7 @@ impl Config {
 
         if let Some(log_path) = &self.log_file {
             if let Some(parent) = log_path.parent() {
-                std::fs::create_dir_all(parent)?;
+                create_private_dir_all(parent)?;
             }
             let file = OpenOptions::new()
                 .create(true)
@@ -265,7 +265,10 @@ impl Config {
 }
 
 fn local_file_uri_path(uri: &str) -> Option<String> {
-    let path = uri.strip_prefix("file://")?;
+    let (prefix, path) = uri.split_at_checked("file://".len())?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
     let path = path
         .get(..9)
         .filter(|host| host.eq_ignore_ascii_case("localhost"))
@@ -439,8 +442,10 @@ mod tests {
     #[test]
     fn resolve_uses_first_root_uri() {
         let c = config_no_path();
-        let uris = vec!["file:///first".to_string(), "file:///second".to_string()];
-        assert_eq!(c.resolve_project_path(&uris).unwrap(), "/first");
+        for first in ["file:///First", "FILE:///First", "FiLe://LOCALHOST/First"] {
+            let uris = [first, "file:///second"].map(str::to_owned);
+            assert_eq!(c.resolve_project_path(&uris).unwrap(), "/First");
+        }
     }
 
     #[test]

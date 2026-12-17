@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver},
@@ -446,6 +447,22 @@ fn rejected_project_exits_without_stdin_eof_and_releases_worker() {
     let mut restarted = ServerProcess::start(project.path(), db_dir.path(), &log);
     restarted.initialize();
     restarted.shutdown();
+}
+
+#[test]
+fn fresh_database_directory_with_log_is_private() {
+    let project = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let db_dir = temp.path().join("db");
+    let log = db_dir.join("logs/worker.log");
+    let mut server = ServerProcess::start_in(project.path(), Some(project.path()), &db_dir, &log);
+    server.initialize();
+
+    for path in [&db_dir, &db_dir.join("logs")] {
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    assert!(log.is_file());
+    server.shutdown();
 }
 
 #[test]

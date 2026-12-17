@@ -54,9 +54,10 @@ GraphLite and MemLite support MCP `2026-07-28` and legacy `initialize` sessions.
 Both prefer an explicit project path from the CLI flag or env var. Otherwise,
 only legacy `serve` sessions that advertise `roots` can use the first usable
 local `file://` root. All other cases use the current working directory, including
-`2026-07-28` sessions and direct CLI calls. Localhost authorities and
-percent-encoded UTF-8 names are supported; remote hosts, other schemes,
-malformed escapes, and URI queries or fragments are skipped.
+`2026-07-28` sessions and direct CLI calls. The `file://` scheme and `localhost`
+authority are case-insensitive; GraphLite preserves path case and decodes
+percent-encoded UTF-8 names. Remote hosts, other schemes, malformed escapes,
+and URI queries or fragments are skipped.
 
 Relative paths become absolute before database hashing. Parent segments such
 as `/..` are resolved before hashing and validation, using filesystem resolution
@@ -86,10 +87,11 @@ It is capped at 80 characters (without a trailing hyphen), falling back to
 ### Database permissions and compatibility
 
 New storage directories use mode 0700 and new graph databases use mode 0600
-(subject to the process umask). Existing permissions are not changed. The
-SQLite database and its `-wal`, `-shm`, and `-journal` sidecars must be regular
-files, not symlinks. Direct query commands open an existing database read-only;
-SQLite can still create or use transient sidecars for a WAL database.
+(subject to the process umask). Missing log-file parent directories also use
+mode 0700. Existing permissions are not changed. The SQLite database and its
+`-wal`, `-shm`, and `-journal` sidecars must be regular files, not symlinks.
+Direct query commands open an existing database read-only; SQLite can still
+create or use transient sidecars for a WAL database.
 
 GraphLite rejects incompatible schemas without changing their version. Use a
 new `--db-dir` and reindex from source. Before moving or backing up a graph,
