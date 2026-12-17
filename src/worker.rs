@@ -34,6 +34,7 @@ const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
+const PROJECT_PRUNE_INTERVAL: usize = 64;
 
 /// Describes one project session without serializing unrelated process config.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -110,17 +111,23 @@ impl ProjectHandle {
     }
 }
 
+#[derive(Default)]
+struct ProjectEntries {
+    handles: HashMap<PathBuf, Weak<ProjectHandle>>,
+    insertions_since_prune: usize,
+}
+
 /// Shares project resources inside the elected worker.
 #[derive(Default)]
 pub(crate) struct Registry {
-    projects: Mutex<HashMap<PathBuf, Weak<ProjectHandle>>>,
+    projects: Mutex<ProjectEntries>,
 }
 
 impl Registry {
     /// Opens or reuses one project resource set.
     pub(crate) async fn project(&self, spec: &ProjectSpec) -> Result<Arc<ProjectHandle>> {
         let mut projects = self.projects.lock().await;
-        if let Some(project) = projects.get(&spec.db_path).and_then(Weak::upgrade) {
+        if let Some(project) = projects.handles.get(&spec.db_path).and_then(Weak::upgrade) {
             project.ensure_compatible(spec)?;
             return Ok(project);
         }
@@ -159,7 +166,18 @@ impl Registry {
             _leader: leader,
             _watcher: watcher,
         });
-        projects.insert(spec.db_path.clone(), Arc::downgrade(&project));
+        projects
+            .handles
+            .insert(spec.db_path.clone(), Arc::downgrade(&project));
+
+        // Amortizing the sweep across new handles without scanning on reuse
+        projects.insertions_since_prune += 1;
+        if projects.insertions_since_prune == PROJECT_PRUNE_INTERVAL {
+            projects
+                .handles
+                .retain(|_, handle| handle.strong_count() > 0);
+            projects.insertions_since_prune = 0;
+        }
 
         // Keeping project ownership through detached startup maintenance
         tokio::spawn({
@@ -814,6 +832,50 @@ mod tests {
         spec.scan_on_start = true;
         let error = registry.project(&spec).await.err().unwrap();
         assert!(error.to_string().contains("different shared settings"));
+    }
+
+    #[tokio::test]
+    async fn registry_prunes_expired_projects_and_keeps_live_handles() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let active = spec(project.path(), db_dir.path());
+        let registry = Registry::default();
+        let handle = registry.project(&active).await.unwrap();
+
+        let mut stale = Vec::new();
+        let mut other = active.clone();
+        for index in 1..PROJECT_PRUNE_INTERVAL - 1 {
+            other.db_path = db_dir.path().join(format!("stale-{index}.db"));
+            stale.push(Arc::downgrade(&registry.project(&other).await.unwrap()));
+        }
+        // Waiting until detached startup jobs release the stale handles
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stale.iter().any(|handle| handle.strong_count() > 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("startup jobs did not release project handles");
+        assert!(Arc::ptr_eq(
+            &handle,
+            &registry.project(&active).await.unwrap()
+        ));
+        assert_eq!(
+            registry.projects.lock().await.handles.len(),
+            PROJECT_PRUNE_INTERVAL - 1
+        );
+
+        other.db_path = db_dir.path().join("new.db");
+        let newest = registry.project(&other).await.unwrap();
+        assert_eq!(registry.projects.lock().await.handles.len(), 2);
+        assert!(Arc::ptr_eq(
+            &handle,
+            &registry.project(&active).await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &newest,
+            &registry.project(&other).await.unwrap()
+        ));
     }
 
     #[tokio::test]

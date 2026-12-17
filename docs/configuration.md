@@ -128,6 +128,8 @@ reindexing compatible caches.
 The worker opens one database per active project. It also starts one watcher
 per project if watching is on. Sessions on the same project must agree on
 scan and watch settings. Sessions with different settings fail to initialize.
+The worker prunes expired project entries after every 64 new project handles.
+Reusing an active project does not count toward the next sweep.
 
 On normal shutdown, the worker removes its socket while holding the election
 lock, before the operating system releases that lock. The lock file stays in
