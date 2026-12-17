@@ -10,8 +10,6 @@ use std::{
 
 use serde_json::{Value, json};
 
-mod search_replay;
-
 struct ServerProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -37,8 +35,6 @@ impl ServerProcess {
             .arg("serve")
             .current_dir(cwd)
             .env_remove("GRAPHLITE_PROJECT_PATH")
-            .env_remove("GRAPHLITE_SEMANTIC_SEARCH")
-            .env_remove("GRAPHLITE_NO_SEMANTIC_SEARCH")
             .env_remove("GRAPHLITE_SCAN_ON_START")
             .env_remove("GRAPHLITE_WATCH");
         if let Some(project) = project {
@@ -278,30 +274,13 @@ fn call(server: &mut ServerProcess, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
-fn semantic_search_is_opt_in_per_shared_project() {
+fn startup_and_watcher_maintain_graph() {
     let project = tempfile::tempdir().unwrap();
-    let empty_project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir_in("/tmp").unwrap();
     let db = db_dir.path();
-    let cache = db.join("model-cache");
     let worker_log = db.join("worker.log");
-    let proxy_log = db.join("proxy.log");
     fs::write(project.path().join("startup.rs"), "fn startup() {}\n").unwrap();
 
-    let assert_semantic_search = |server: &mut ServerProcess, enabled| {
-        let init = server.begin_initialize(json!({}));
-        let instructions = init["result"]["instructions"].as_str().unwrap();
-        assert_eq!(instructions.contains("graph_semantic_search"), enabled);
-        let tools = server.list_tools(json!({}));
-        assert_eq!(
-            tools
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == "graph_semantic_search"),
-            enabled,
-        );
-    };
     let wait_for_symbol = |server: &mut ServerProcess, name| {
         let fqn = format!("{name}.rs::{name}");
         let start = Instant::now();
@@ -311,36 +290,16 @@ fn semantic_search_is_opt_in_per_shared_project() {
         }
     };
 
-    let mut command = ServerProcess::command(db, Some(project.path()), db);
-    command.arg("--embedding-cache-dir").arg(&cache);
+    let command = ServerProcess::command(db, Some(project.path()), db);
     let mut worker = ServerProcess::spawn(command, &worker_log, Duration::from_secs(15));
-    assert_semantic_search(&mut worker, false);
-    let response = worker.request(json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": "graph_semantic_search", "arguments": {"query": ""}},
-    }));
-    assert_eq!(response["error"]["message"], "tool not found", "{response}");
+    worker.begin_initialize(json!({}));
+    assert_eq!(worker.list_tools(json!({})).as_array().unwrap().len(), 9);
     wait_for_symbol(&mut worker, "startup");
     fs::write(project.path().join("watched.rs"), "fn watched() {}\n").unwrap();
     wait_for_symbol(&mut worker, "watched");
     assert_eq!(
         call(&mut worker, "graph_index", json!({}))["total_files"],
         2
-    );
-    assert!(!cache.exists());
-    let logs = fs::read_to_string(&worker_log).unwrap();
-    assert!(!logs.contains("loading embedding model"), "{logs}");
-    assert!(!logs.contains("semantic embedding refresh"), "{logs}");
-
-    let mut command = ServerProcess::command(db, Some(empty_project.path()), db);
-    command.arg("--semantic-search");
-    let mut proxy = ServerProcess::spawn(command, &proxy_log, Duration::from_secs(15));
-    assert_semantic_search(&mut proxy, true);
-    proxy.shutdown();
-    assert!(
-        !fs::read_to_string(proxy_log)
-            .unwrap()
-            .contains("shared worker elected")
     );
     worker.shutdown();
 }

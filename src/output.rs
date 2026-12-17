@@ -74,24 +74,6 @@ pub(crate) fn file_symbols_json(file: &str, nodes: &[Node]) -> anyhow::Result<Va
     Ok(serde_json::json!({ "file": file, "symbols": symbols }))
 }
 
-/// Converts semantic matches into compact result rows.
-pub(crate) fn semantic_json(matches: &[(Node, f64)]) -> serde_json::Value {
-    serde_json::Value::Array(
-        matches
-            .iter()
-            .map(|(node, score)| {
-                serde_json::json!({
-                    "fqn": node.fqn,
-                    "kind": node.kind,
-                    "file": node.file,
-                    "line": node.line,
-                    "score": (*score * 1000.0).round() / 1000.0,
-                })
-            })
-            .collect(),
-    )
-}
-
 /// Converts incoming graph edges into compact caller rows.
 pub(crate) fn callers_json(callers: &[EdgeWithNode]) -> serde_json::Value {
     serde_json::Value::Array(
@@ -189,7 +171,6 @@ pub(crate) fn hubs_json(hubs: &[NodeWithDegree]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::types::NodeKind;
 
     #[test]
     fn toon_text_escapes_controls_in_values_without_breaking_tables() {
@@ -207,20 +188,5 @@ mod tests {
                 "fqn": "ta\\u{85}rget.rs::run\u{1b}\n",
             }])
         );
-    }
-
-    #[test]
-    fn semantic_json_rounds_scores_to_three_decimal_places() {
-        let node = Node {
-            id: 1,
-            kind: NodeKind::Fn,
-            fqn: "src/main.rs::main".into(),
-            file: "src/main.rs".into(),
-            line: 1,
-        };
-
-        let result = semantic_json(&[(node, 0.419_962_346_553_802_5)]);
-
-        assert_eq!(result[0]["score"], serde_json::json!(0.42));
     }
 }

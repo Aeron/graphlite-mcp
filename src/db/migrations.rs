@@ -1,10 +1,8 @@
 use anyhow::{Result, anyhow, bail};
 use libsql::Connection;
 
-const SCHEMA_VERSION: i64 = 1;
-
-/// SQL statements for the compressed graph schema
-const SCHEMA: &[&str] = &[
+/// SQL batches for initializing the graph schema
+const MIGRATIONS: &[&[&str]] = &[&[
     "create table files (
         path     text    primary key,
         language text    not null,
@@ -18,8 +16,7 @@ const SCHEMA: &[&str] = &[
         file     text    not null,
         line     integer not null,
         col      integer not null default 0,
-        language text    not null,
-        content  text    not null default ''
+        language text    not null
     )",
     "create unique index nodes_fqn_uq on nodes(fqn)",
     "create index nodes_name_idx on nodes(name)",
@@ -32,13 +29,6 @@ const SCHEMA: &[&str] = &[
     )",
     "create index edges_from_idx on edges(from_id)",
     "create index edges_to_idx on edges(to_fqn)",
-    "create table node_embeddings (
-        node_id   integer primary key references nodes(id) on delete cascade,
-        embedding f32_blob({embedding_dimensions}) not null
-    )",
-    "create index node_embeddings_embedding_idx on node_embeddings (
-        libsql_vector_idx(embedding, 'metric=cosine')
-    )",
     "create table meta (
         key   text primary key,
         value text not null
@@ -48,14 +38,12 @@ const SCHEMA: &[&str] = &[
         raw_callee text    not null
     )",
     "create index call_sites_caller_idx on call_sites(caller_id)",
-];
+]];
 
-/// Initializes an empty database or validates the existing schema and model.
-pub async fn run(
-    conn: &libsql::Connection,
-    model_name: &str,
-    embedding_dimensions: usize,
-) -> Result<()> {
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// Initializes an empty database or validates the existing schema.
+pub async fn run(conn: &Connection) -> Result<()> {
     let tx = conn
         .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
         .await?;
@@ -70,39 +58,26 @@ pub async fn run(
         {
             bail!("unversioned database is not empty; use a fresh --db-dir and reindex");
         }
-        if embedding_dimensions == 0 {
-            bail!("embedding dimensions must be greater than zero");
-        }
-        let embedding_dimensions = embedding_dimensions.to_string();
-        for statement in SCHEMA {
-            tx.execute(
-                &statement.replace("{embedding_dimensions}", &embedding_dimensions),
-                (),
-            )
-            .await?;
+        for &migration in MIGRATIONS {
+            for &statement in migration {
+                tx.execute(statement, ()).await?;
+            }
         }
         tx.execute(&format!("pragma user_version = {SCHEMA_VERSION}"), ())
             .await?;
-        tx.execute(
-            "insert into meta (key, value) values ('embedding_model', ?)",
-            libsql::params![model_name],
-        )
-        .await?;
     } else {
-        check_schema_and_model(&tx, model_name).await?;
+        check_schema(&tx).await?;
     }
     tx.commit().await?;
     Ok(())
 }
 
-/// Checks the compressed layout and model without writing to an existing database.
-pub(super) async fn check_schema_and_model(conn: &Connection, model_name: &str) -> Result<()> {
-    // Distinguishing compressed v1 from the old development schema with the same version
+/// Checks the graph layout without writing to an existing database.
+pub(super) async fn check_schema(conn: &Connection) -> Result<()> {
     for (table, expected) in [
         ("files", "path,language,mtime"),
-        ("nodes", "id,kind,name,fqn,file,line,col,language,content"),
+        ("nodes", "id,kind,name,fqn,file,line,col,language"),
         ("edges", "id,from_id,to_fqn,kind"),
-        ("node_embeddings", "node_id,embedding"),
         ("meta", "key,value"),
         ("call_sites", "caller_id,raw_callee"),
     ] {
@@ -121,23 +96,6 @@ pub(super) async fn check_schema_and_model(conn: &Connection, model_name: &str) 
         if columns.as_deref() != Some(expected) {
             bail!("incompatible graph database layout ({table}); use a fresh --db-dir and reindex");
         }
-    }
-    let mut rows = conn
-        .query("select value from meta where key = 'embedding_model'", ())
-        .await?;
-    let stored: String = rows
-        .next()
-        .await?
-        .ok_or_else(|| {
-            anyhow!("embedding model metadata is missing; use a fresh --db-dir and reindex")
-        })?
-        .get(0)?;
-    if stored != model_name {
-        return Err(anyhow!(
-            "embedding model mismatch: DB was created with '{}' but '{}' was requested; use the original model or use a fresh --db-dir and reindex",
-            stored,
-            model_name,
-        ));
     }
     Ok(())
 }
@@ -179,16 +137,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_bumps_version_to_one() {
+    async fn run_sets_current_version() {
         let conn = mem_conn().await;
-        run(&conn, "test-model", 2).await.unwrap();
-        assert_eq!(check_version(&conn).await.unwrap(), 1);
+        run(&conn).await.unwrap();
+        assert_eq!(check_version(&conn).await.unwrap(), SCHEMA_VERSION as usize);
     }
 
     #[tokio::test]
     async fn run_is_idempotent() {
         let conn = mem_conn().await;
-        run(&conn, "test-model", 2).await.unwrap();
+        run(&conn).await.unwrap();
         conn.execute(
             "insert into files (path, language, mtime) values ('src/lib.rs', 'rust', 123)",
             (),
@@ -196,9 +154,9 @@ mod tests {
         .await
         .unwrap();
 
-        run(&conn, "test-model", 2).await.unwrap();
+        run(&conn).await.unwrap();
 
-        assert_eq!(check_version(&conn).await.unwrap(), 1);
+        assert_eq!(check_version(&conn).await.unwrap(), SCHEMA_VERSION as usize);
         let mut rows = conn.query("select mtime from files", ()).await.unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
@@ -209,7 +167,7 @@ mod tests {
     #[tokio::test]
     async fn run_creates_call_sites() {
         let conn = mem_conn().await;
-        run(&conn, "test-model", 2).await.unwrap();
+        run(&conn).await.unwrap();
 
         let mut rows = conn
             .query("pragma foreign_key_list(call_sites)", ())
@@ -237,18 +195,17 @@ mod tests {
     #[tokio::test]
     async fn run_creates_current_schema() {
         let conn = mem_conn().await;
-        run(&conn, "test-model", 2).await.unwrap();
+        run(&conn).await.unwrap();
 
         for (table, expected) in [
             ("files", &["path", "language", "mtime"][..]),
             (
                 "nodes",
                 &[
-                    "id", "kind", "name", "fqn", "file", "line", "col", "language", "content",
+                    "id", "kind", "name", "fqn", "file", "line", "col", "language",
                 ][..],
             ),
             ("edges", &["id", "from_id", "to_fqn", "kind"][..]),
-            ("node_embeddings", &["node_id", "embedding"][..]),
             ("meta", &["key", "value"][..]),
             ("call_sites", &["caller_id", "raw_callee"][..]),
         ] {
@@ -265,32 +222,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_creates_nodes_and_vector_index() {
+    async fn run_creates_only_graph_tables() {
         let conn = mem_conn().await;
-        run(&conn, "test-model", 2).await.unwrap();
-        let mut rows = conn
-            .query("pragma table_info(node_embeddings)", ())
-            .await
-            .unwrap();
-        let mut embedding_type = None;
-        while let Some(row) = rows.next().await.unwrap() {
-            if row.get::<String>(1).unwrap() == "embedding" {
-                embedding_type = Some(row.get::<String>(2).unwrap());
-            }
-        }
-        assert_eq!(embedding_type.as_deref(), Some("f32_blob(2)"));
-
+        run(&conn).await.unwrap();
         let mut rows = conn
             .query(
-                "select count(*) from sqlite_master
-                 where type = 'index' and name = 'node_embeddings_embedding_idx'",
+                "select name from sqlite_schema where type = 'table' and name not glob 'sqlite_*' order by name",
                 (),
             )
             .await
             .unwrap();
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            1
-        );
+        let mut tables = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            tables.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(tables, ["call_sites", "edges", "files", "meta", "nodes"]);
     }
 }

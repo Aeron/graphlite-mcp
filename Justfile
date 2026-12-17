@@ -1,7 +1,5 @@
 set positional-arguments
 
-# Minimum macOS version shared by Rust and native dependencies
-export MACOSX_DEPLOYMENT_TARGET := env("MACOSX_DEPLOYMENT_TARGET", "13.4")
 
 # Lists available development commands
 default:
@@ -39,9 +37,6 @@ lint *args:
 test *args:
     cargo test --locked "$@"
 
-# Runs Criterion suites with optional Cargo and benchmark arguments
-bench *args:
-    cargo bench --locked "$@"
 
 # Checks formatting, lints all targets, and runs tests
 check: fmt-check lint test

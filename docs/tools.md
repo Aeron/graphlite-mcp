@@ -1,8 +1,8 @@
 # Tools Reference
 
-This document describes every MCP tool the server exposes. For the code
-graph schema and FQN format, see [graph.md](graph.md). For installation, the
-full CLI shape, and configuration, see [configuration.md](configuration.md).
+GraphLite exposes nine MCP tools. See [graph.md](graph.md) for the schema and
+symbol names, and [configuration.md](configuration.md) for CLI commands and
+settings.
 
 MCP requests and tool arguments use JSON. Structured tool results are
 encoded as [TOON](https://toonformat.dev). Row-oriented results use tables
@@ -16,8 +16,7 @@ Caller and neighbor rows are intentionally flat. Caller rows contain `fqn`,
 node `kind`, `line`, edge kind as `via`, and `confidence`. Neighbor output
 separates uniform `outgoing` and `incoming` tables. Edge confidence is
 always present as `extracted` or `inferred` so TOON retains tabular
-encoding. Semantic search rows carry `fqn`, `kind`, `file`, `line`, and
-`score` (cosine similarity; higher is better).
+encoding.
 
 ## Direct CLI
 
@@ -27,13 +26,11 @@ full command and flag reference.
 
 ## graph_index
 
-Scans the project or a source path and repairs stale call edges. Pending
-semantic embeddings refresh when enabled, even when the scan is unchanged.
+Scans the project or a source path and repairs stale call edges.
 Incremental scans use nanosecond mtimes. Use `force: true` after parser
 upgrades or for changes that kept the same mtime. Returns updated counts as
 a compact TOON object. Incomplete walks retain unseen indexed files instead of
-treating filesystem errors as deletions. If embedding refresh fails, the tool
-reports the failure and keeps the committed structural index and vectors.
+treating filesystem errors as deletions.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
 worker that owns project maintenance. Direct `tool index` exits with an error
@@ -52,34 +49,15 @@ tools; if `total_nodes` is 0, run `graph_index` first. Takes no parameters.
 
 ## graph_find
 
-Locates code symbols by case-sensitive unqualified name prefix, not full
-text. Use grep for exact text or `graph_semantic_search` for concepts when
-enabled. File nodes are excluded unless `kind` is `file`. Returns flat TOON
-rows with `fqn`, `kind`, and `line`.
+Matches the start of a symbol's unqualified name, with case sensitivity.
+Use grep to search source text. The tool skips file nodes unless `kind` is
+`file`. It returns TOON rows with `fqn`, `kind`, and `line`.
 
 | Parameter | Required | Description |
 |---|---|---|
 | `name` | yes | Case-sensitive prefix of an unqualified symbol name, not an FQN or full-text query |
 | `language` | no | Exact source-language filter: `rust`, `go`, or `python` |
 | `kind` | no | Exact node-kind filter: `file`, `fn`, `method`, `struct`, `enum`, `trait`, `interface`, `class`, `mod`, `const`, `var`, `type`, or `unknown` |
-| `limit` | no | Maximum number of results to return (default 20, max 100) |
-
-## graph_semantic_search
-
-Finds code symbols by semantic meaning rather than identifier spelling. Use
-for intent queries such as "retry failed requests", then pass returned FQNs
-to `graph_neighbors` or `graph_traverse`. Only available when
-[semantic search is enabled](configuration.md#semantic-search). Returns flat
-TOON rows with `fqn`, `kind`, `file`, `line`, and cosine similarity `score`;
-higher scores are better. If matching symbols exist but none have vectors,
-the tool asks you to build embeddings. If only some have vectors, it searches
-those available.
-
-| Parameter | Required | Description |
-|---|---|---|
-| `query` | yes | Natural-language intent or concept to find in code |
-| `language` | no | Exact source-language filter: `rust`, `go`, or `python` |
-| `kind` | no | Exact non-file node-kind filter; `file` is rejected, it is not searchable |
 | `limit` | no | Maximum number of results to return (default 20, max 100) |
 
 ## graph_file_symbols

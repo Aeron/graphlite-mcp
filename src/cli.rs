@@ -4,23 +4,22 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
     config::Config,
-    db::{GraphStore, LeaderGuard, NodeKind},
-    embedding::EmbeddingService,
+    db::{GraphStore, LeaderGuard},
     indexer,
     input::{
         FileSymbolsParams, FindParams, FqnParams, HubsParams, IndexParams, NeighborsParams,
-        SemanticSearchParams, TraverseParams,
+        TraverseParams,
     },
     output::{
         callees_json, callers_json, file_symbols_json, hubs_json, neighbors_json, nodes_json,
-        semantic_json, toon_text, traverse_json,
+        toon_text, traverse_json,
     },
 };
 
@@ -64,8 +63,6 @@ enum ToolCommand {
     Stats,
     /// Finds symbols by case-sensitive name prefix.
     Find(FindParams),
-    /// Finds symbols by semantic meaning.
-    SemanticSearch(SemanticSearchParams),
     /// Lists all symbols in one source file.
     FileSymbols(FileSymbolsParams),
     /// Lists nodes with edges pointing to one symbol.
@@ -93,7 +90,6 @@ pub(crate) async fn run(config: &Config, args: ToolArgs) -> Result<()> {
         ToolCommand::Index(args) => index(config, format, args).await,
         ToolCommand::Stats => stats(config, format).await,
         ToolCommand::Find(args) => find(config, format, args).await,
-        ToolCommand::SemanticSearch(args) => semantic_search(config, format, args).await,
         ToolCommand::FileSymbols(args) => file_symbols(config, format, args).await,
         ToolCommand::Callers(args) => callers(config, format, args).await,
         ToolCommand::Callees(args) => callees(config, format, args).await,
@@ -114,20 +110,11 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     let _leader = LeaderGuard::try_acquire(&db_path)?.ok_or_else(|| {
         anyhow::anyhow!("cannot index: another process owns database maintenance")
     })?;
-    let model = config.embedding_model;
-    let dimensions = fastembed::TextEmbedding::get_model_info(&model.into())
-        .map_err(|error| anyhow::anyhow!("configured embedding model is not supported: {error}"))?
-        .dim;
-    let store = Arc::new(GraphStore::open(&db_path, &model.to_string(), dimensions).await?);
+    let store = Arc::new(GraphStore::open(&db_path).await?);
 
     // Updating parsed nodes before derived graph data
     indexer::scan_project(&target, &root, &store, args.force).await?;
     indexer::resolve_call_graph(&store, args.force).await?;
-    if config.semantic_search() {
-        indexer::refresh_embeddings(&store, &embedding(config))
-            .await
-            .context("structural index is available, but semantic embedding refresh failed")?;
-    }
     write_value(format, store.stats().await?)
 }
 
@@ -151,37 +138,6 @@ async fn find(config: &Config, format: OutputFormat, args: FindParams) -> Result
         nodes_json(
             &store
                 .find_nodes(&args.name, args.language, args.kind, limit)
-                .await?,
-        ),
-    )
-}
-
-async fn semantic_search(
-    config: &Config,
-    format: OutputFormat,
-    args: SemanticSearchParams,
-) -> Result<()> {
-    if !config.semantic_search() {
-        bail!(
-            "semantic search is disabled; enable it with --semantic-search or GRAPHLITE_SEMANTIC_SEARCH=true, and remove any --no-semantic-search or GRAPHLITE_NO_SEMANTIC_SEARCH=true override"
-        );
-    }
-    if args.query.trim().is_empty() {
-        bail!("query must not be blank");
-    }
-    if args.kind == Some(NodeKind::File) {
-        bail!("kind 'file' is not searchable");
-    }
-    let limit = args.limit.unwrap_or(20).clamp(1, 100);
-    let (_, Some(store)) = open_store(config).await? else {
-        return write_value(format, json!([]));
-    };
-    let query_embedding = embedding(config).embed_owned(args.query).await?;
-    write_value(
-        format,
-        semantic_json(
-            &store
-                .semantic_search(&query_embedding, args.language, args.kind, limit)
                 .await?,
         ),
     )
@@ -250,16 +206,8 @@ async fn hubs(config: &Config, format: OutputFormat, args: HubsParams) -> Result
 async fn open_store(config: &Config) -> Result<(PathBuf, Option<GraphStore>)> {
     let project_path = config.resolve_project_path(&[])?;
     let db_path = config.db_path_for(&project_path);
-    let store = GraphStore::open_read_only(&db_path, &config.embedding_model.to_string()).await?;
+    let store = GraphStore::open_read_only(&db_path).await?;
     Ok((PathBuf::from(project_path), store))
-}
-
-fn embedding(config: &Config) -> EmbeddingService {
-    EmbeddingService::new(
-        config.embedding_model,
-        config.embedding_cache_dir(),
-        config.embedding_max_batch_size,
-    )
 }
 
 fn empty_stats() -> Value {
@@ -301,15 +249,6 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Tool(_)
-        ));
-    }
-
-    #[test]
-    fn defaults_to_jina_code_embeddings() {
-        let cli = Cli::try_parse_from(["graphlite", "serve"]).unwrap();
-        assert!(matches!(
-            cli.config.embedding_model,
-            crate::config::EmbeddingModel::JinaCode
         ));
     }
 
@@ -359,18 +298,7 @@ mod tests {
             panic!("expected find command")
         };
         assert_eq!(args.language, Some(crate::db::Language::Rust));
-        assert_eq!(args.kind, Some(NodeKind::Fn));
-        assert!(
-            Cli::try_parse_from([
-                "graphlite",
-                "tool",
-                "semantic-search",
-                "run",
-                "--kind",
-                "file"
-            ])
-            .is_err()
-        );
+        assert_eq!(args.kind, Some(crate::db::NodeKind::Fn));
         for (command, option) in [
             ("find", "--language"),
             ("find", "--kind"),
@@ -382,16 +310,6 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    #[test]
-    fn embedding_batch_size_requires_positive_value() {
-        let cli =
-            Cli::try_parse_from(["graphlite", "serve", "--embedding-max-batch-size", "1"]).unwrap();
-        assert_eq!(cli.config.embedding_max_batch_size.get(), 1);
-        assert!(
-            Cli::try_parse_from(["graphlite", "serve", "--embedding-max-batch-size", "0"]).is_err()
-        );
     }
 
     #[test]

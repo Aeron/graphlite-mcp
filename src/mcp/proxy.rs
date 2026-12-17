@@ -99,7 +99,7 @@ impl ProxyServer {
 
 impl ServerHandler for ProxyServer {
     fn get_info(&self) -> ServerConfig {
-        server_info(self.config.semantic_search())
+        server_info()
     }
 
     async fn list_tools(

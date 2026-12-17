@@ -8,12 +8,17 @@ same underlying store.
 
 ## Graph schema
 
-- **nodes**: id, kind, name, fqn, file, line, col, language, exact AST node content
-- **edges**: from_id, to_fqn, kind (cascade-deleted when the source node is removed)
-  - Edge kinds: `contains`, `imports`, `calls`
-- **call_sites**: parser-extracted caller and raw callee pairs persisted with indexed nodes
-- **files**: path, language, mtime (staleness tracking)
-- **node_embeddings**: one `f32_blob` vector per semantic code chunk, keyed to its node
+The graph schema stores symbols, source locations, and relationships. It does
+not store source text.
+
+- `nodes`: `id`, `kind`, `name`, `fqn`, `file`, `line`, `col`, `language`
+- `edges`: `id`, `from_id`, `to_fqn`, `kind`
+- `call_sites`: `caller_id` and `raw_callee` pairs from the parser
+- `files`: `path`, `language`, `mtime`. Scans use `mtime` to detect changes.
+- `meta`: `key` and `value` entries that track whether saved call edges are current.
+
+Edge kinds are `contains`, `imports`, and `calls`. Deleting a node also
+removes its outgoing edges.
 
 Structural edges (`contains`, `imports`) and call sites are extracted directly
 from the AST during parsing. Import targets are raw language-specific paths,
@@ -34,25 +39,6 @@ Examples:
 - `src/models.rs::User::Display::fmt`: trait-impl method
 - `cmd/main.go::main`: Go function
 - `mymodule/utils.py::MyClass::process`: Python method
-
-## Semantic search
-
-With [semantic search enabled](configuration.md#semantic-search), each code
-symbol is one semantic chunk. Indexing embeds its language, kind,
-FQN, and up to 2,000 characters of exact AST node source using fastembed
-locally. Full AST node source remains in the node row; embeddings are stored
-as `f32_blob` values in the same libsql database as the graph.
-
-Unfiltered searches use the `libsql_vector_idx` DiskANN index for approximate
-nearest neighbor retrieval. Searches filtered by language or kind use an
-exact cosine scan. Both paths return cosine similarity scores, where higher
-values indicate better matches.
-
-When opted in, worker startup, watcher batches, `graph_index`, and direct
-`tool index` refresh pending embeddings, even when source files are unchanged.
-A failed embedding refresh leaves committed source and call data available.
-See [configuration.md](configuration.md#embedding-models) for model
-compatibility and switching models.
 
 ## Call-graph resolution
 
@@ -77,7 +63,7 @@ Watcher and explicit scans use the same project ignore rules and index only
 regular source files. The watcher reconciles directory moves and rescans after
 backend errors or missed-event notifications.
 
-One elected worker owns project maintenance and shares each project database,
-watcher, and lazy embedding model with lightweight MCP proxies. Proxies elect
-a replacement automatically when the worker exits. See
-[configuration.md](configuration.md#shared-worker-election).
+The elected worker manages one database per active project and starts one
+watcher per project if watching is on. MCP proxies forward graph operations
+to the worker. When it exits, the proxies elect a replacement. See
+[shared worker election](configuration.md#shared-worker-election).

@@ -126,10 +126,10 @@ fn walk_definitions(
                 {
                     continue;
                 }
-                handle_function(src, definition, child, container_fqn, kind, result);
+                handle_function(src, definition, container_fqn, kind, result);
             }
             "class_definition" => {
-                handle_class(src, definition, child, container_fqn, overloads, result);
+                handle_class(src, definition, container_fqn, overloads, result);
             }
             "import_statement" if module => {
                 handle_import(src, child, container_fqn, result);
@@ -145,7 +145,6 @@ fn walk_definitions(
 fn handle_function(
     src: &[u8],
     node: Node<'_>,
-    content_node: Node<'_>,
     container_fqn: &str,
     kind: NodeKind,
     result: &mut ParseResult,
@@ -163,7 +162,6 @@ fn handle_function(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(content_node, src).to_owned(),
     });
     // Collecting calls only from definitions selected for indexing
     if let Some(body) = node.child_by_field_name("body") {
@@ -179,7 +177,6 @@ fn handle_function(
 fn handle_class(
     src: &[u8],
     node: Node<'_>,
-    content_node: Node<'_>,
     container_fqn: &str,
     overloads: &OverloadImports<'_>,
     result: &mut ParseResult,
@@ -197,7 +194,6 @@ fn handle_class(
         fqn: fqn.clone(),
         line: pos.row as u32 + 1,
         col: pos.column as u32,
-        content: node_text(content_node, src).to_owned(),
     });
     result.edges.push(ParsedEdge {
         from_fqn: container_fqn.to_owned(),
@@ -338,14 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn function_content_includes_docstring() {
-        let src = "def hello():\n    \"\"\"Greets one user.\"\"\"\n    pass";
-        let r = parse_python(src, "src/foo.py");
-        let node = find_node(&r, "hello").unwrap();
-        assert_eq!(node.content, src);
-    }
-
-    #[test]
     fn column_offset_recorded() {
         let src = "class C:\n    def m(self):\n        pass";
         let r = parse_python(src, "src/foo.py");
@@ -392,7 +380,7 @@ mod tests {
         assert_eq!(inner.fqn, "src/foo.py::Outer::Inner");
         assert_eq!(method.kind, NodeKind::Method);
         assert_eq!(method.fqn, "src/foo.py::Outer::Inner::run");
-        assert!(method.content.starts_with("@staticmethod"));
+        assert_eq!((method.line, method.col), (4, 8));
         let inner_fqn = inner.fqn.as_str();
         for (from, to) in [
             ("src/foo.py::Outer", inner_fqn),
@@ -424,10 +412,6 @@ def load(value):
         let r = parse_python(src, "src/foo.py");
         let node = find_node(&r, "load").unwrap();
         assert_eq!(node.line, 10);
-        assert_eq!(
-            node.content.trim_end(),
-            "def load(value):\n    return read_value(value)"
-        );
         assert_eq!(r.nodes.iter().filter(|n| n.fqn == node.fqn).count(), 1);
         assert_eq!(
             r.edges
@@ -465,17 +449,9 @@ class Reader:
         assert_eq!(loads.len(), 2);
         let (stub, method) = (loads[0], loads[1]);
         assert_eq!(stub.fqn, "src/foo.py::load");
-        assert_eq!(
-            stub.content.trim_end(),
-            "@variant\ndef load(value: int) -> int: ..."
-        );
+        assert_eq!((stub.line, stub.col), (5, 0));
         assert_eq!(method.fqn, "src/foo.py::Reader::load");
         assert_eq!((method.line, method.col), (16, 4));
-        assert!(
-            method
-                .content
-                .starts_with("@staticmethod\n    def load(value):")
-        );
         assert!(has_site(&r.call_sites, &method.fqn, "read_value"));
     }
 
@@ -497,12 +473,8 @@ def parse(value):
         let r = parse_python(src, "src/foo.py");
         let functions: Vec<_> = r.nodes.iter().filter(|n| n.name == "parse").collect();
         assert_eq!(functions.len(), 2);
-        assert!(
-            functions[0]
-                .content
-                .starts_with("@overload\ndef parse(value):")
-        );
-        assert!(functions[1].content.starts_with("def parse(value):"));
+        assert_eq!(functions[0].line, 8);
+        assert_eq!(functions[1].line, 11);
         assert!(has_site(&r.call_sites, &functions[0].fqn, "ordinary"));
         assert!(has_site(&r.call_sites, &functions[1].fqn, "later"));
     }
@@ -532,7 +504,7 @@ def parse(value):
         let node = find_node(&r, "func").unwrap();
         assert_eq!(node.kind, NodeKind::Fn);
         assert_eq!(node.fqn, "src/foo.py::func");
-        assert!(node.content.starts_with("@decorator"));
+        assert_eq!((node.line, node.col), (2, 0));
     }
 
     #[test]
@@ -542,7 +514,7 @@ def parse(value):
         let node = find_node(&r, "method").unwrap();
         assert_eq!(node.kind, NodeKind::Method);
         assert_eq!(node.fqn, "src/foo.py::Cls::method");
-        assert!(node.content.trim_start().starts_with("@staticmethod"));
+        assert_eq!((node.line, node.col), (3, 4));
     }
 
     #[test]
@@ -551,7 +523,7 @@ def parse(value):
         let r = parse_python(src, "src/foo.py");
         let node = find_node(&r, "Point").unwrap();
         assert_eq!(node.kind, NodeKind::Class);
-        assert!(node.content.starts_with("@dataclass"));
+        assert_eq!((node.line, node.col), (2, 0));
     }
 
     fn has_site(sites: &[(String, String)], caller: &str, callee: &str) -> bool {

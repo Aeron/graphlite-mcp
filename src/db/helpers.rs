@@ -3,27 +3,20 @@ use libsql::Value;
 
 use super::types::{EdgeKind, Node, NodeKind};
 
-/// Converts float values to libsql's little-endian vector BLOB representation.
-pub(super) fn floats_to_blob(data: &[f32]) -> Vec<u8> {
-    data.iter().flat_map(|value| value.to_le_bytes()).collect()
-}
-
 /// Deserializes a node row from a database query result.
 ///
 /// Expects columns in the order selected by store queries:
-/// 0=id, 1=kind, 2=fqn, 3=file, 4=line.
+/// 0=id, 1=kind, 2=fqn, 3=line.
 pub(super) fn parse_node_row(row: &libsql::Row) -> Result<Node> {
     let id: i64 = row.get(0)?;
     let kind_str: String = row.get(1)?;
     let fqn: String = row.get(2)?;
-    let file: String = row.get(3)?;
-    let line: i64 = row.get(4)?;
+    let line: i64 = row.get(3)?;
 
     Ok(Node {
         id,
         kind: kind_str.parse::<NodeKind>().unwrap_or(NodeKind::Unknown),
         fqn,
-        file,
         line,
     })
 }
@@ -39,7 +32,7 @@ pub(super) fn parse_edge_kind(value: &str) -> Result<EdgeKind> {
 pub(super) async fn get_node_by_fqn(conn: &libsql::Connection, fqn: &str) -> Result<Option<Node>> {
     let mut rows = conn
         .query(
-            "select id, kind, fqn, file, line
+            "select id, kind, fqn, line
              from nodes where fqn = ? limit 1",
             libsql::params_from_iter([Value::Text(fqn.to_owned())]),
         )
@@ -54,7 +47,7 @@ pub(super) async fn get_node_by_fqn(conn: &libsql::Connection, fqn: &str) -> Res
 pub(super) async fn get_node_by_id(conn: &libsql::Connection, id: i64) -> Result<Option<Node>> {
     let mut rows = conn
         .query(
-            "select id, kind, fqn, file, line
+            "select id, kind, fqn, line
              from nodes where id = ? limit 1",
             libsql::params_from_iter([Value::Integer(id)]),
         )

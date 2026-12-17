@@ -131,8 +131,6 @@ pub struct Node {
     pub kind: NodeKind,
     /// Fully-qualified name: "{rel_path}::{container}::{name}".
     pub fqn: String,
-    /// Project-relative source file path.
-    pub file: String,
     /// 1-based line number (0 for synthetic file nodes).
     pub line: i64,
 }
@@ -150,8 +148,6 @@ pub struct ParsedNode {
     pub line: u32,
     /// 0-based column offset.
     pub col: u32,
-    /// Symbol source plus contiguous leading comments for semantic embedding.
-    pub content: String,
 }
 
 /// A directed edge produced by the parser before database assignment.

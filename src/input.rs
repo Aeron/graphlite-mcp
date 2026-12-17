@@ -1,4 +1,4 @@
-use clap::{Args, ValueEnum, builder::TypedValueParser};
+use clap::Args;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -47,31 +47,6 @@ pub(crate) struct FindParams {
             \"trait\", \"interface\", \"class\", \"mod\", \"const\", \"var\", \"type\", or\n\
             \"unknown\". No file nodes unless kind is \"file\"."
     )]
-    pub(crate) kind: Option<NodeKind>,
-    /// Maximum number of results to return (default 20, max 100).
-    #[arg(long)]
-    #[schemars(
-        description = "Result limit (default 20, max 100).",
-        range(min = 1, max = 100)
-    )]
-    pub(crate) limit: Option<i64>,
-}
-
-/// Parameters for the graph_semantic_search tool.
-#[derive(Args, Debug, Deserialize, JsonSchema)]
-pub(crate) struct SemanticSearchParams {
-    /// Natural-language intent or concept to find in code.
-    #[schemars(description = "Natural-language intent or concept.", length(min = 1))]
-    pub(crate) query: String,
-    /// Exact source-language filter: "rust", "go", or "python".
-    #[arg(long, value_enum)]
-    pub(crate) language: Option<Language>,
-    /// Exact non-file node-kind filter.
-    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(
-        NodeKind::value_variants().iter().filter(|kind| **kind != NodeKind::File)
-            .filter_map(ValueEnum::to_possible_value)
-    ).map(|value| value.parse::<NodeKind>().expect("validated node kind")))]
-    #[schemars(extend("not" = serde_json::json!({"const": "file"})))]
     pub(crate) kind: Option<NodeKind>,
     /// Maximum number of results to return (default 20, max 100).
     #[arg(long)]
@@ -190,11 +165,6 @@ mod tests {
 
     #[test]
     fn filter_schemas_expose_exact_enum_values() {
-        let schema = to_value(schemars::schema_for!(SemanticSearchParams)).unwrap();
-        assert_eq!(
-            schema["properties"]["kind"]["not"],
-            json!({"const": "file"})
-        );
         let values = |definition: &serde_json::Value| {
             definition.get("enum").cloned().unwrap_or_else(|| {
                 definition["oneOf"]

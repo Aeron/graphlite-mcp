@@ -2,13 +2,12 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::ErrorKind,
-    num::NonZeroUsize,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::SocketAddr,
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -22,14 +21,13 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, EmbeddingModel},
+    config::Config,
     db::{GraphStore, LeaderGuard},
-    embedding::EmbeddingService,
     indexer::{self, watcher::FileWatcher},
     mcp::server::GraphServer,
 };
 
-const WORKER_PROTOCOL: u32 = 1;
+const WORKER_PROTOCOL: u32 = 2;
 const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,10 +40,6 @@ pub(crate) struct ProjectSpec {
     db_path: PathBuf,
     scan_on_start: bool,
     watch: bool,
-    no_semantic_search: bool,
-    embedding_model: EmbeddingModel,
-    embedding_max_batch_size: NonZeroUsize,
-    embedding_cache_dir: PathBuf,
 }
 
 impl ProjectSpec {
@@ -56,10 +50,6 @@ impl ProjectSpec {
             project_path,
             scan_on_start: config.scan_on_start(),
             watch: config.watch(),
-            no_semantic_search: !config.semantic_search(),
-            embedding_model: config.embedding_model,
-            embedding_max_batch_size: config.embedding_max_batch_size,
-            embedding_cache_dir: config.embedding_cache_dir(),
         }
     }
 }
@@ -86,7 +76,6 @@ pub(crate) struct ProjectHandle {
     root: PathBuf,
     store: Arc<GraphStore>,
     maintenance: Arc<Mutex<()>>,
-    embedding: Option<Arc<SharedEmbedding>>,
     spec: ProjectSpec,
     _leader: Arc<LeaderGuard>,
     _watcher: Option<FileWatcher>,
@@ -108,11 +97,6 @@ impl ProjectHandle {
         &self.maintenance
     }
 
-    /// Returns shared embedding service when semantic search is enabled.
-    pub(crate) fn embedding(&self) -> Option<&EmbeddingService> {
-        self.embedding.as_ref().map(|shared| &shared.service)
-    }
-
     fn ensure_compatible(&self, requested: &ProjectSpec) -> Result<()> {
         if &self.spec == requested {
             return Ok(());
@@ -124,28 +108,10 @@ impl ProjectHandle {
     }
 }
 
-struct SharedEmbedding {
-    service: EmbeddingService,
-    cache_dir: PathBuf,
-}
-
-impl SharedEmbedding {
-    fn compatible(
-        &self,
-        cache_dir: &Path,
-        model: EmbeddingModel,
-        batch_size: NonZeroUsize,
-    ) -> bool {
-        self.cache_dir == cache_dir
-            && self.service.batch_size() == model.max_batch_size().min(batch_size.get())
-    }
-}
-
-/// Shares project and model resources inside the elected worker.
+/// Shares project resources inside the elected worker.
 #[derive(Default)]
 pub(crate) struct Registry {
     projects: Mutex<HashMap<PathBuf, Weak<ProjectHandle>>>,
-    models: StdMutex<HashMap<EmbeddingModel, Weak<SharedEmbedding>>>,
 }
 
 impl Registry {
@@ -158,11 +124,6 @@ impl Registry {
         }
 
         let root = indexer::canonical_project_root(Path::new(&spec.project_path))?;
-        let embedding = if spec.no_semantic_search {
-            None
-        } else {
-            Some(self.embedding(spec)?)
-        };
         let leader = LeaderGuard::try_acquire(&spec.db_path)?.ok_or_else(|| {
             anyhow!(
                 "project database maintenance is owned by another process: {}",
@@ -170,13 +131,8 @@ impl Registry {
             )
         })?;
         let leader = Arc::new(leader);
-        let model = spec.embedding_model;
-        let fastembed_model = model.into();
-        let dimensions = fastembed::TextEmbedding::get_model_info(&fastembed_model)
-            .map_err(|error| anyhow!("configured embedding model is not supported: {error}"))?
-            .dim;
         let store = Arc::new(
-            GraphStore::open(&spec.db_path, &model.to_string(), dimensions)
+            GraphStore::open(&spec.db_path)
                 .await
                 .with_context(|| format!("opening graph store {}", spec.db_path.display()))?,
         );
@@ -188,7 +144,6 @@ impl Registry {
                 Arc::clone(&store),
                 Arc::clone(&leader),
                 Arc::clone(&maintenance),
-                embedding.as_ref().map(|shared| shared.service.clone()),
             )?)
         } else {
             None
@@ -198,7 +153,6 @@ impl Registry {
             root,
             store,
             maintenance,
-            embedding,
             spec: spec.clone(),
             _leader: leader,
             _watcher: watcher,
@@ -220,11 +174,6 @@ impl Registry {
                 if let Err(error) = indexer::resolve_call_graph(&project.store, false).await {
                     tracing::error!(error = %format_args!("{error:#}"), "call-graph resolution failed");
                 }
-                if let Some(embedding) = project.embedding()
-                    && let Err(error) = indexer::refresh_embeddings(&project.store, embedding).await
-                {
-                    tracing::error!(error = %format_args!("{error:#}"), "semantic embedding refresh failed");
-                }
             }
         });
 
@@ -232,38 +181,9 @@ impl Registry {
             project = %spec.project_path,
             db = %spec.db_path.display(),
             watch = spec.watch,
-            semantic_search = !spec.no_semantic_search,
             "shared project opened"
         );
         Ok(project)
-    }
-
-    fn embedding(&self, spec: &ProjectSpec) -> Result<Arc<SharedEmbedding>> {
-        let mut models = self.models.lock().expect("model registry mutex poisoned");
-        if let Some(shared) = models.get(&spec.embedding_model).and_then(Weak::upgrade) {
-            if !shared.compatible(
-                &spec.embedding_cache_dir,
-                spec.embedding_model,
-                spec.embedding_max_batch_size,
-            ) {
-                bail!(
-                    "embedding model '{}' already loaded with different cache or batch settings",
-                    spec.embedding_model
-                );
-            }
-            return Ok(shared);
-        }
-
-        let shared = Arc::new(SharedEmbedding {
-            service: EmbeddingService::new(
-                spec.embedding_model,
-                spec.embedding_cache_dir.clone(),
-                spec.embedding_max_batch_size,
-            ),
-            cache_dir: spec.embedding_cache_dir.clone(),
-        });
-        models.insert(spec.embedding_model, Arc::downgrade(&shared));
-        Ok(shared)
     }
 }
 
@@ -742,18 +662,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn previous_protocol_without_batch_field_gets_mismatch_response() {
-        let project = tempdir().unwrap();
-        let db_dir = tempdir().unwrap();
-        let mut request = serde_json::to_value(Handshake {
-            protocol: WORKER_PROTOCOL - 1,
-            project: spec(project.path(), db_dir.path()),
-        })
-        .unwrap();
-        request["project"]
-            .as_object_mut()
-            .unwrap()
-            .remove("embedding_max_batch_size");
+    async fn previous_protocol_gets_mismatch_before_project_decoding() {
+        let request = serde_json::json!({"protocol": WORKER_PROTOCOL - 1, "project": {}});
         let (mut client, server) = UnixStream::pair().unwrap();
         let registry = Arc::new(Registry::default());
         let serving = tokio::spawn(serve_connection(server, registry));
@@ -774,11 +684,15 @@ mod tests {
         let project = tempdir().unwrap();
         let db_dir = tempdir().unwrap();
         let project_spec = spec(project.path(), db_dir.path());
-        drop(
-            GraphStore::open(&project_spec.db_path, "other-model", 2)
-                .await
-                .unwrap(),
-        );
+        let db = libsql::Builder::new_local(&project_spec.db_path)
+            .build()
+            .await
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("pragma user_version = 2", ())
+            .await
+            .unwrap();
         let (mut client, server) = UnixStream::pair().unwrap();
         let registry = Arc::new(Registry::default());
         let serving = tokio::spawn(serve_connection(server, registry));
@@ -796,19 +710,15 @@ mod tests {
         let error = response.error.expect("expected project rejection");
 
         assert!(error.contains("opening graph store"), "{error}");
-        assert!(error.contains("embedding model mismatch"), "{error}");
-        assert!(error.contains("other-model"), "{error}");
+        assert!(
+            error.contains("unsupported graph database schema version 2"),
+            "{error}"
+        );
+        assert!(
+            error.contains("use a compatible GraphLite version or a fresh --db-dir and reindex"),
+            "{error}"
+        );
         serving.await.unwrap().unwrap();
-    }
-
-    #[test]
-    fn project_spec_rejects_zero_embedding_batch_size() {
-        let project = tempdir().unwrap();
-        let db_dir = tempdir().unwrap();
-        let mut value = serde_json::to_value(spec(project.path(), db_dir.path())).unwrap();
-        assert_eq!(value["embedding_max_batch_size"], 128);
-        value["embedding_max_batch_size"] = serde_json::json!(0);
-        assert!(serde_json::from_value::<ProjectSpec>(value).is_err());
     }
 
     #[tokio::test]
@@ -821,7 +731,7 @@ mod tests {
         let second = registry.project(&spec).await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
-        spec.no_semantic_search = false;
+        spec.scan_on_start = true;
         let error = registry.project(&spec).await.err().unwrap();
         assert!(error.to_string().contains("different shared settings"));
     }
@@ -853,33 +763,12 @@ mod tests {
         stalled.abort();
     }
 
-    #[test]
-    fn registry_shares_each_embedding_model_once() {
-        let project = tempdir().unwrap();
-        let db_dir = tempdir().unwrap();
-        let jina = spec(project.path(), db_dir.path());
-        let mut m3 = jina.clone();
-        m3.embedding_model = EmbeddingModel::M3;
-        let registry = Registry::default();
-
-        let first = registry.embedding(&jina).unwrap();
-        let second = registry.embedding(&jina).unwrap();
-        let other = registry.embedding(&m3).unwrap();
-
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(!Arc::ptr_eq(&first, &other));
-    }
-
     fn spec(project: &Path, db_dir: &Path) -> ProjectSpec {
         ProjectSpec {
             project_path: project.to_string_lossy().into_owned(),
             db_path: db_dir.join("project.db"),
             scan_on_start: false,
             watch: false,
-            no_semantic_search: true,
-            embedding_model: EmbeddingModel::JinaCode,
-            embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
-            embedding_cache_dir: db_dir.join("cache"),
         }
     }
 }

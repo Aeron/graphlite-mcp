@@ -15,7 +15,6 @@ use tokio::task::JoinSet;
 
 use crate::{
     db::{GraphStore, Language},
-    embedding::EmbeddingService,
     parser,
 };
 
@@ -285,31 +284,6 @@ async fn collect_scan_task(
             false
         }
     }
-}
-
-/// Stores embeddings for indexed symbols without vectors.
-pub async fn refresh_embeddings(
-    store: &Arc<GraphStore>,
-    embedding: &EmbeddingService,
-) -> Result<usize> {
-    let batch_size = embedding.batch_size();
-    let mut after_id = 0;
-    let mut stored = 0usize;
-    loop {
-        let pending = store.pending_embedding_inputs(after_id, batch_size).await?;
-        let Some(&(last_id, _)) = pending.last() else {
-            break;
-        };
-        let (node_ids, texts): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-        let vectors = embedding.embed_batch_owned(texts).await?;
-        stored += vectors.len();
-        store
-            .insert_embeddings(node_ids.into_iter().zip(vectors).collect())
-            .await?;
-        after_id = last_id;
-    }
-    tracing::info!(stored, "semantic embedding refresh complete");
-    Ok(stored)
 }
 
 /// Resolves stale call-graph edges from persisted call sites.
@@ -668,11 +642,7 @@ mod tests {
     #[tokio::test]
     async fn rust_relative_calls_resolve_only_in_their_lexical_scope() {
         let db_dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         let file = "src/lib.rs";
         let source = r#"
             fn target() {}
@@ -723,18 +693,13 @@ mod tests {
     #[tokio::test]
     async fn resolve_call_graph_uses_persisted_sites_without_source() {
         let db_dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         let node = |name: &str, fqn: &str| ParsedNode {
             kind: NodeKind::Fn,
             name: name.into(),
             fqn: fqn.into(),
             line: 1,
             col: 0,
-            content: format!("fn {name}() {{}}"),
         };
         store
             .index_file(
@@ -782,11 +747,7 @@ mod tests {
         std::fs::write(generated_dir.join("generated.rs"), "fn generated() {}\n").unwrap();
         std::fs::write(nested_generated_dir.join("nested.rs"), "fn nested() {}\n").unwrap();
 
-        let store = Arc::new(
-            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         assert!(
             scan_project(&project, &project, &store, false)
                 .await
@@ -830,11 +791,7 @@ mod tests {
         };
         std::fs::write(&source, "fn before() {}\n").unwrap();
         set_mtime(100);
-        let store = Arc::new(
-            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         assert!(
             scan_project(project.path(), project.path(), &store, false)
                 .await
@@ -863,11 +820,7 @@ mod tests {
         std::fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(src_dir.join("ignored.rs"), "fn ignored() {}\n").unwrap();
 
-        let store = Arc::new(
-            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         scan_project(&src_dir, &project, &store, false)
             .await
             .unwrap();
@@ -889,7 +842,7 @@ mod tests {
         let source = root.join("main.rs");
         std::fs::write(&source, "fn main() {}\n").unwrap();
         let store = Arc::new(
-            GraphStore::open(&workspace.path().join("t.db"), "test-model", 2)
+            GraphStore::open(&workspace.path().join("t.db"))
                 .await
                 .unwrap(),
         );
@@ -921,11 +874,7 @@ mod tests {
         std::fs::write(&main_path, "fn main() {}\n").unwrap();
         std::fs::write(project.join("outside.rs"), "fn outside() {}\n").unwrap();
 
-        let store = Arc::new(
-            GraphStore::open(&db_dir.path().join("t.db"), "test-model", 2)
-                .await
-                .unwrap(),
-        );
+        let store = Arc::new(GraphStore::open(&db_dir.path().join("t.db")).await.unwrap());
         assert!(
             scan_project(&project, &project, &store, false)
                 .await

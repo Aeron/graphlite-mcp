@@ -18,7 +18,6 @@ use tokio::{
 use super::project;
 use crate::{
     db::{GraphStore, LeaderGuard},
-    embedding::EmbeddingService,
     parser,
 };
 
@@ -37,7 +36,6 @@ impl FileWatcher {
         store: Arc<GraphStore>,
         leader: Arc<LeaderGuard>,
         maintenance: Arc<Mutex<()>>,
-        embedding: Option<EmbeddingService>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut watcher = RecommendedWatcher::new(
@@ -47,7 +45,7 @@ impl FileWatcher {
             Config::default(),
         )?;
         watcher.watch(&root, RecursiveMode::Recursive)?;
-        tokio::spawn(watch_loop(root, store, leader, maintenance, embedding, rx));
+        tokio::spawn(watch_loop(root, store, leader, maintenance, rx));
         Ok(Self { _watcher: watcher })
     }
 }
@@ -57,7 +55,6 @@ async fn watch_loop(
     store: Arc<GraphStore>,
     _leader: Arc<LeaderGuard>,
     maintenance: Arc<Mutex<()>>,
-    embedding: Option<EmbeddingService>,
     mut rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
 ) {
     let mut paths = HashSet::new();
@@ -121,12 +118,6 @@ async fn watch_loop(
                 } else {
                     false
                 };
-                if paths.is_empty() && !retry_calls
-                    && let Some(embedding) = &embedding
-                    && let Err(error) = project::refresh_embeddings(&store, embedding).await
-                {
-                    tracing::warn!(error = %format_args!("{error:#}"), "semantic embedding refresh failed after file batch");
-                }
                 deadline = Instant::now() + RETRY_DELAY;
             }
         }
@@ -174,7 +165,7 @@ mod tests {
         Arc<GraphStore>,
         mpsc::UnboundedSender<notify::Result<Event>>,
     ) {
-        let store = Arc::new(GraphStore::open(db_path, "test-model", 2).await.unwrap());
+        let store = Arc::new(GraphStore::open(db_path).await.unwrap());
         let leader = Arc::new(LeaderGuard::try_acquire(db_path).unwrap().unwrap());
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(watch_loop(
@@ -182,7 +173,6 @@ mod tests {
             Arc::clone(&store),
             leader,
             Arc::new(Mutex::new(())),
-            None,
             rx,
         ));
         (store, tx)
@@ -195,14 +185,13 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let db_path = dir.path().join("graph.db");
-        let store = Arc::new(GraphStore::open(&db_path, "test-model", 2).await.unwrap());
+        let store = Arc::new(GraphStore::open(&db_path).await.unwrap());
         let leader = Arc::new(LeaderGuard::try_acquire(&db_path).unwrap().unwrap());
         let _watcher = FileWatcher::spawn(
             root.clone(),
             Arc::clone(&store),
             leader,
             Arc::new(Mutex::new(())),
-            None,
         )
         .unwrap();
 

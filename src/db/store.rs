@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 
 use super::{
     helpers::{
-        floats_to_blob, get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id,
-        parse_edge_kind, parse_node_row,
+        get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_edge_kind,
+        parse_node_row,
     },
     migrations,
     types::{
@@ -27,8 +27,6 @@ use super::{
 // connection this store opens (including two separate graphlite
 // processes pointed at the same project database)
 const BUSY_TIMEOUT_SECS: u64 = 30;
-const VECTOR_INDEX_NAME: &str = "node_embeddings_embedding_idx";
-const MAX_EMBEDDING_CHARS: usize = 2_000;
 
 /// Checks for a regular file without following symlinks.
 fn regular_file_exists(path: &Path) -> Result<bool> {
@@ -62,7 +60,7 @@ pub struct GraphStore {
 
 impl GraphStore {
     /// Opens or initializes a graph database for indexing.
-    pub async fn open(path: &Path, model_name: &str, embedding_dimensions: usize) -> Result<Self> {
+    pub async fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             crate::config::create_private_dir_all(parent)?;
         }
@@ -90,7 +88,7 @@ impl GraphStore {
 
         // Checking compatibility before changing persistent SQLite settings
         migrations::check_version(&write_conn).await?;
-        migrations::run(&write_conn, model_name, embedding_dimensions).await?;
+        migrations::run(&write_conn).await?;
 
         // Enabling WAL so reads (queries) proceed concurrently with an indexing
         // write; synchronous=normal shortens each write's lock window under WAL.
@@ -110,7 +108,7 @@ impl GraphStore {
     }
 
     /// Opens an existing graph for queries without initializing or migrating it.
-    pub(crate) async fn open_read_only(path: &Path, model_name: &str) -> Result<Option<Self>> {
+    pub(crate) async fn open_read_only(path: &Path) -> Result<Option<Self>> {
         if !regular_file_exists(path)? {
             return Ok(None);
         }
@@ -127,7 +125,7 @@ impl GraphStore {
                 "graph database is not initialized; run graphlite tool index or use a fresh --db-dir"
             );
         }
-        migrations::check_schema_and_model(&tx, model_name).await?;
+        migrations::check_schema(&tx).await?;
         tx.commit().await?;
 
         Ok(Some(Self {
@@ -191,8 +189,8 @@ impl GraphStore {
             }
             let mut rows = tx
                 .query(
-                    "insert into nodes (kind, name, fqn, file, line, col, language, content)
-                     values (?, ?, ?, ?, ?, ?, ?, ?)
+                    "insert into nodes (kind, name, fqn, file, line, col, language)
+                     values (?, ?, ?, ?, ?, ?, ?)
                      returning id",
                     libsql::params_from_iter(vec![
                         Value::Text(node.kind.to_string()),
@@ -202,7 +200,6 @@ impl GraphStore {
                         Value::Integer(node.line as i64),
                         Value::Integer(node.col as i64),
                         Value::Text(language.to_string()),
-                        Value::Text(node.content),
                     ]),
                 )
                 .await?;
@@ -309,7 +306,7 @@ impl GraphStore {
 
         let where_clause = format!("where {}", clauses.join(" and "));
         let sql = format!(
-            "select id, kind, fqn, file, line
+            "select id, kind, fqn, line
              from nodes {where_clause}
              order by name limit ?"
         );
@@ -327,7 +324,7 @@ impl GraphStore {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select id, kind, fqn, file, line
+                "select id, kind, fqn, line
                  from nodes where file = ? and kind != 'file' order by line",
                 libsql::params_from_iter([Value::Text(file.to_owned())]),
             )
@@ -339,156 +336,12 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Returns a page of embedding inputs for symbols without vectors after `after_id`.
-    pub async fn pending_embedding_inputs(
-        &self,
-        after_id: i64,
-        limit: usize,
-    ) -> Result<Vec<(i64, String)>> {
-        let mut rows = self
-            .read_conn
-            .query(
-                "select n.id, n.language, n.kind, n.fqn, n.content
-                 from nodes n
-                 left join node_embeddings e on e.node_id = n.id
-                 where n.id > ? and n.kind != 'file' and n.content != '' and e.node_id is null
-                 order by n.id limit ?",
-                libsql::params![after_id, i64::try_from(limit)?],
-            )
-            .await?;
-        let mut inputs = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let node_id: i64 = row.get(0)?;
-            let language: String = row.get(1)?;
-            let kind: String = row.get(2)?;
-            let fqn: String = row.get(3)?;
-            let content: String = row.get(4)?;
-            let content: String = content.chars().take(MAX_EMBEDDING_CHARS).collect();
-            inputs.push((node_id, format!("{language} {kind} {fqn}\n{content}")));
-        }
-        Ok(inputs)
-    }
-
-    /// Stores vectors for indexed symbol nodes.
-    pub async fn insert_embeddings(&self, embeddings: Vec<(i64, Vec<f32>)>) -> Result<()> {
-        if embeddings.is_empty() {
-            return Ok(());
-        }
-        let conn = self.write_conn.lock().await;
-        let tx = conn
-            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
-            .await?;
-        for (node_id, embedding) in embeddings {
-            tx.execute(
-                "insert or replace into node_embeddings (node_id, embedding)
-                 select ?, ? where exists (select 1 from nodes where id = ?)",
-                libsql::params_from_iter([
-                    Value::Integer(node_id),
-                    Value::Blob(floats_to_blob(&embedding)),
-                    Value::Integer(node_id),
-                ]),
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Finds code symbols ordered by semantic similarity.
-    pub async fn semantic_search(
-        &self,
-        query_embedding: &[f32],
-        language: Option<Language>,
-        kind: Option<NodeKind>,
-        limit: i64,
-    ) -> Result<Vec<(Node, f64)>> {
-        if limit <= 0 {
-            return Ok(Vec::new());
-        }
-        let tx = self.read_transaction().await?;
-        let conn = &tx;
-        let mut filters = Vec::new();
-        let mut filter_params = Vec::new();
-        if let Some(language) = language {
-            filters.push("n.language = ?");
-            filter_params.push(Value::Text(language.to_string()));
-        }
-        if let Some(kind) = kind {
-            filters.push("n.kind = ?");
-            filter_params.push(Value::Text(kind.to_string()));
-        }
-
-        let embedding = floats_to_blob(query_embedding);
-        let unfiltered = filters.is_empty();
-        let (sql, params) = if unfiltered {
-            (
-                format!(
-                    "select n.id, n.kind, n.fqn, n.file, n.line,
-                            1.0 - vector_distance_cos(e.embedding, ?1) as score
-                     from vector_top_k('{VECTOR_INDEX_NAME}', ?1, ?2) v
-                     join node_embeddings e on e.rowid = v.id
-                     join nodes n on n.id = e.node_id
-                     order by score desc"
-                ),
-                vec![Value::Blob(embedding), Value::Integer(limit)],
-            )
-        } else {
-            let mut params = vec![Value::Blob(embedding)];
-            params.extend(filter_params.iter().cloned());
-            params.push(Value::Integer(limit));
-            (
-                format!(
-                    "select n.id, n.kind, n.fqn, n.file, n.line,
-                            1.0 - vector_distance_cos(e.embedding, ?) as score
-                     from node_embeddings e
-                     join nodes n on n.id = e.node_id
-                     where {}
-                     order by score desc
-                     limit ?",
-                    filters.join(" and ")
-                ),
-                params,
-            )
-        };
-
-        let mut rows = conn.query(&sql, libsql::params_from_iter(params)).await?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next().await? {
-            results.push((parse_node_row(&row)?, row.get(5)?));
-        }
-        if results.is_empty() {
-            filters.extend(["n.kind != 'file'", "n.content != ''"]);
-            // Checking for stored vectors separately only when ANN could have missed one
-            if unfiltered {
-                filters.push("not exists (select 1 from node_embeddings)");
-            }
-            let sql = format!(
-                "select 1 from nodes n where {} limit 1",
-                filters.join(" and ")
-            );
-            let mut rows = conn
-                .query(&sql, libsql::params_from_iter(filter_params))
-                .await?;
-            if rows.next().await?.is_some() {
-                let state = if unfiltered {
-                    "semantic index is empty"
-                } else {
-                    "semantic index is empty for matching symbols"
-                };
-                bail!(
-                    "{state}; run graph_index or tool index --semantic-search to build embeddings"
-                );
-            }
-        }
-        Ok(results)
-    }
-
     /// Returns nodes that have an edge pointing to `fqn` (callers and importers).
     pub async fn callers(&self, fqn: &str) -> Result<Vec<EdgeWithNode>> {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select n.id, n.kind, n.fqn, n.file, n.line, e.kind
+                "select n.id, n.kind, n.fqn, n.line, e.kind
                  from edges e
                  join nodes n on n.id = e.from_id
                  where e.to_fqn = ?
@@ -499,7 +352,7 @@ impl GraphStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let from_node = parse_node_row(&row)?;
-            let kind_str: String = row.get(5)?;
+            let kind_str: String = row.get(4)?;
             out.push(EdgeWithNode {
                 from_node,
                 kind: parse_edge_kind(&kind_str)?,
@@ -561,12 +414,12 @@ impl GraphStore {
         let mut in_params = vec![Value::Text(fqn.to_owned())];
         let in_sql = if let Some(kf) = kind_filter {
             in_params.push(Value::Text(kf.to_string()));
-            "select n.id, n.kind, n.fqn, n.file, n.line, e.kind
+            "select n.id, n.kind, n.fqn, n.line, e.kind
              from edges e
              join nodes n on n.id = e.from_id
              where e.to_fqn = ? and e.kind = ? order by n.file, n.line"
         } else {
-            "select n.id, n.kind, n.fqn, n.file, n.line, e.kind
+            "select n.id, n.kind, n.fqn, n.line, e.kind
              from edges e
              join nodes n on n.id = e.from_id
              where e.to_fqn = ? order by n.file, n.line"
@@ -577,7 +430,7 @@ impl GraphStore {
         let mut incoming: Vec<(Node, EdgeKind)> = Vec::new();
         while let Some(row) = rows.next().await? {
             let node = parse_node_row(&row)?;
-            let kind_str: String = row.get(5)?;
+            let kind_str: String = row.get(4)?;
             incoming.push((node, parse_edge_kind(&kind_str)?));
         }
 
@@ -669,7 +522,7 @@ impl GraphStore {
         let conn = &self.read_conn;
         let mut rows = conn
             .query(
-                "select n.id, n.kind, n.fqn, n.file, n.line,
+                "select n.id, n.kind, n.fqn, n.line,
                         (select count(*) from edges where from_id = n.id) as out_deg,
                         (select count(*) from edges where to_fqn = n.fqn) as in_deg
                  from nodes n
@@ -682,8 +535,8 @@ impl GraphStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let node = parse_node_row(&row)?;
-            let out_degree: i64 = row.get(5)?;
-            let in_degree: i64 = row.get(6)?;
+            let out_degree: i64 = row.get(4)?;
+            let in_degree: i64 = row.get(5)?;
             out.push(NodeWithDegree {
                 node,
                 out_degree,
@@ -885,17 +738,15 @@ mod tests {
 
     async fn new_store() -> (GraphStore, TempDir) {
         let dir = TempDir::new().unwrap();
-        let store = GraphStore::open(&dir.path().join("test.db"), "test-model", 2)
-            .await
-            .unwrap();
+        let store = GraphStore::open(&dir.path().join("test.db")).await.unwrap();
         (store, dir)
     }
 
     #[tokio::test]
-    async fn concurrent_open_is_migration_and_model_safe() {
+    async fn concurrent_open_is_schema_safe() {
         let file = NamedTempFile::new().unwrap();
-        let first = GraphStore::open(file.path(), "test-model", 2);
-        let second = GraphStore::open(file.path(), "test-model", 2);
+        let first = GraphStore::open(file.path());
+        let second = GraphStore::open(file.path());
         let (first, second) = tokio::join!(first, second);
         first.unwrap();
         second.unwrap();
@@ -908,7 +759,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let path = root.path().join("new/data/graph.db");
-        let store = GraphStore::open(&path, "test-model", 2).await.unwrap();
+        let store = GraphStore::open(&path).await.unwrap();
         store
             .index_file("src/lib.rs", Language::Rust, 1, sample_result())
             .await
@@ -924,15 +775,10 @@ mod tests {
         ] {
             assert_eq!(mode(file), 0o600, "{}", file.display());
         }
-        assert!(
-            GraphStore::open_read_only(&path, "test-model")
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(GraphStore::open_read_only(&path).await.unwrap().is_some());
         drop(store);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let _reopened = GraphStore::open(&path, "test-model", 2).await.unwrap();
+        let _reopened = GraphStore::open(&path).await.unwrap();
         assert_eq!(mode(&path), 0o640);
     }
 
@@ -941,33 +787,27 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("graph.db");
         std::os::unix::fs::symlink(dir.path().join("absent"), &path).unwrap();
-        assert!(GraphStore::open(&path, "test-model", 2).await.is_err());
-        assert!(
-            GraphStore::open_read_only(&path, "test-model")
-                .await
-                .is_err()
-        );
+        assert!(GraphStore::open(&path).await.is_err());
+        assert!(GraphStore::open_read_only(&path).await.is_err());
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(path.with_extension("db-journal")).unwrap();
-        assert!(GraphStore::open(&path, "test-model", 2).await.is_err());
+        assert!(GraphStore::open(&path).await.is_err());
         assert!(!path.exists());
     }
 
     #[tokio::test]
     async fn preflight_does_not_modify_database_on_queries_or_rejection() {
-        for (version, old_layout, model, expected_error) in [
-            (1, false, "test-model", None),
-            (1, false, "wrong-model", Some("embedding model mismatch")),
+        for (version, bad_layout, expected_error) in [
+            (1, false, None),
             (
-                1,
-                true,
-                "test-model",
-                Some("incompatible graph database layout"),
+                2,
+                false,
+                Some("unsupported graph database schema version 2"),
             ),
+            (1, true, Some("incompatible graph database layout (nodes)")),
             (
                 7,
                 false,
-                "test-model",
                 Some("unsupported graph database schema version 7"),
             ),
         ] {
@@ -976,21 +816,25 @@ mod tests {
             {
                 let db = Builder::new_local(&path).build().await.unwrap();
                 let conn = db.connect().unwrap();
-                if old_layout {
-                    conn.execute("create table files (path text primary key, language text not null, mtime integer not null, indexed_at integer not null, node_count integer not null default 0, edge_count integer not null default 0)", ()).await.unwrap();
-                } else {
-                    migrations::run(&conn, "test-model", 2).await.unwrap();
+                migrations::run(&conn).await.unwrap();
+                if bad_layout {
+                    conn.execute(
+                        "alter table nodes add column content text not null default ''",
+                        (),
+                    )
+                    .await
+                    .unwrap();
                 }
                 conn.execute(&format!("pragma user_version = {version}"), ())
                     .await
                     .unwrap();
             }
             let before = std::fs::read(&path).unwrap();
-            let opened = GraphStore::open_read_only(&path, model).await;
+            let opened = GraphStore::open_read_only(&path).await;
             if let Some(expected) = expected_error {
                 let error = opened.err().expect("read-only open should fail");
                 assert!(error.to_string().contains(expected), "{error:#}");
-                let error = GraphStore::open(&path, model, 2)
+                let error = GraphStore::open(&path)
                     .await
                     .err()
                     .expect("write open should fail");
@@ -1014,7 +858,6 @@ mod tests {
                     fqn: "src/lib.rs".into(),
                     line: 0,
                     col: 0,
-                    content: String::new(),
                 },
                 ParsedNode {
                     kind: NodeKind::Struct,
@@ -1022,7 +865,6 @@ mod tests {
                     fqn: "src/lib.rs::Foo".into(),
                     line: 1,
                     col: 0,
-                    content: "struct Foo {}".into(),
                 },
                 ParsedNode {
                     kind: NodeKind::Method,
@@ -1030,7 +872,6 @@ mod tests {
                     fqn: "src/lib.rs::Foo::new".into(),
                     line: 2,
                     col: 0,
-                    content: "fn new() -> Self { Self {} }".into(),
                 },
             ],
             edges: vec![
@@ -1080,131 +921,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_embedding_inputs_pages_by_node_id() {
-        let (store, _dir) = sample_store().await;
-        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
-        let first = store.pending_embedding_inputs(0, 1).await.unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].0, nodes[0].id);
-        let second = store.pending_embedding_inputs(first[0].0, 1).await.unwrap();
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].0, nodes[1].id);
-        assert!(
-            store
-                .pending_embedding_inputs(second[0].0, 1)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        // Resuming from the beginning after committing only the first page
-        store
-            .insert_embeddings(vec![(first[0].0, vec![1.0, 0.0])])
-            .await
-            .unwrap();
-        assert_eq!(store.pending_embedding_inputs(0, 2).await.unwrap(), second);
-    }
-
-    #[tokio::test]
-    async fn semantic_search_uses_vector_index_and_filters() {
-        let (store, dir) = sample_store().await;
-        let error = store
-            .semantic_search(&[1.0, 0.0], None, None, 1)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "semantic index is empty; run graph_index or tool index --semantic-search to build embeddings"
-        );
-        let nodes = store.file_symbols("src/lib.rs").await.unwrap();
-        let foo_id = nodes
-            .iter()
-            .find(|node| node.fqn == "src/lib.rs::Foo")
-            .unwrap()
-            .id;
-        let new_id = nodes
-            .iter()
-            .find(|node| node.fqn == "src/lib.rs::Foo::new")
-            .unwrap()
-            .id;
-        store
-            .insert_embeddings(vec![(foo_id, vec![1.0, 0.0]), (new_id, vec![0.0, 1.0])])
-            .await
-            .unwrap();
-
-        // Reopening the database to exercise persisted vector index compatibility
-        drop(store);
-        let store = GraphStore::open(&dir.path().join("test.db"), "test-model", 2)
-            .await
-            .unwrap();
-
-        let nearest = store
-            .semantic_search(&[1.0, 0.0], None, None, 1)
-            .await
-            .unwrap();
-        assert_eq!(nearest[0].0.fqn, "src/lib.rs::Foo");
-        let methods = store
-            .semantic_search(&[1.0, 0.0], Some(Language::Rust), Some(NodeKind::Method), 5)
-            .await
-            .unwrap();
-        assert_eq!(methods.len(), 1);
-        assert_eq!(methods[0].0.fqn, "src/lib.rs::Foo::new");
-    }
-
-    #[tokio::test]
-    async fn semantic_search_checks_readiness_for_matching_symbols() {
-        let (store, _dir) = new_store().await;
-        let mut result = sample_result();
-        result.nodes.push(ParsedNode {
-            kind: NodeKind::Const,
-            name: "EMPTY".into(),
-            fqn: "src/lib.rs::EMPTY".into(),
-            line: 3,
-            col: 0,
-            content: String::new(),
-        });
-        store
-            .index_file("src/lib.rs", Language::Rust, 1, result)
-            .await
-            .unwrap();
-        let query = [1.0, 0.0];
-        for (language, kind) in [
-            (Language::Go, NodeKind::Method),
-            (Language::Rust, NodeKind::File),
-            (Language::Rust, NodeKind::Const),
-        ] {
-            assert!(
-                store
-                    .semantic_search(&query, Some(language), Some(kind), 5)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-
-        // Storing a vector for only the struct to exercise partial coverage
-        let foo_id = store.file_symbols("src/lib.rs").await.unwrap()[0].id;
-        store
-            .insert_embeddings(vec![(foo_id, query.to_vec())])
-            .await
-            .unwrap();
-        let error = store
-            .semantic_search(&query, Some(Language::Rust), Some(NodeKind::Method), 5)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "semantic index is empty for matching symbols; run graph_index or tool index --semantic-search to build embeddings"
-        );
-        let rust = store
-            .semantic_search(&query, Some(Language::Rust), None, 5)
-            .await
-            .unwrap();
-        assert_eq!(rust.len(), 1);
-        assert_eq!(rust[0].0.id, foo_id);
-    }
-
-    #[tokio::test]
     async fn find_nodes_prefix_matches() {
         let (store, _dir) = sample_store().await;
         let results = store.find_nodes("Fo", None, None, 10).await.unwrap();
@@ -1231,7 +947,6 @@ mod tests {
                             fqn: format!("{path}::{name}"),
                             line: 1,
                             col: 0,
-                            content: String::new(),
                         }],
                         edges: vec![],
                         call_sites: vec![],
@@ -1538,7 +1253,6 @@ mod tests {
                     fqn: "src/lib.rs".into(),
                     line: 0,
                     col: 0,
-                    content: String::new(),
                 },
                 ParsedNode {
                     kind: NodeKind::Fn,
@@ -1546,7 +1260,6 @@ mod tests {
                     fqn: "src/lib.rs::bar".into(),
                     line: 1,
                     col: 0,
-                    content: "fn bar() {}".into(),
                 },
             ],
             edges: vec![ParsedEdge {
@@ -1656,11 +1369,10 @@ mod tests {
 
         // Checking that overlapping public reads use independent current snapshots
         assert!(store.read_conn.is_autocommit());
-        let (neighbors, traversal, stats, semantic) = tokio::join!(
+        let (neighbors, traversal, stats) = tokio::join!(
             store.neighbors("src/lib.rs::Foo", None),
             store.traverse("src/lib.rs::Foo", TraverseDir::Both, 2),
             store.stats(),
-            store.semantic_search(&[1.0, 0.0], Some(Language::Rust), None, 1),
         );
         let neighbors = neighbors.unwrap();
         assert!(neighbors.outgoing.is_empty());
@@ -1673,7 +1385,6 @@ mod tests {
             (stats.total_nodes, stats.total_edges, stats.total_files),
             (0, 0, 0)
         );
-        assert!(semantic.unwrap().is_empty());
 
         // Hydrating discovered nodes and counts from the unchanged snapshot after the commit
         let edges = super::get_edges_from(&tx, start.id).await.unwrap();
@@ -1700,7 +1411,6 @@ mod tests {
             fqn: fqn.into(),
             line: 1,
             col: 0,
-            content: "var _ = value".into(),
         };
         let result = ParseResult {
             nodes: vec![dup("pkg/foo.go::_"), dup("pkg/foo.go::_")],
@@ -1735,7 +1445,7 @@ mod tests {
         fs::write(root.join("main.rs"), "fn caller() { callee(); }").unwrap();
         fs::write(root.join("old.rs"), "fn callee() {}").unwrap();
         let path = dir.path().join("graph.db");
-        let store = Arc::new(GraphStore::open(&path, "test-model", 2).await.unwrap());
+        let store = Arc::new(GraphStore::open(&path).await.unwrap());
         scan_project(&root, &root, &store, false).await.unwrap();
         resolve_call_graph(&store, false).await.unwrap();
 
@@ -1759,7 +1469,7 @@ mod tests {
         );
         drop(store);
 
-        let store = Arc::new(GraphStore::open(&path, "test-model", 2).await.unwrap());
+        let store = Arc::new(GraphStore::open(&path).await.unwrap());
         store
             .write_conn
             .lock()

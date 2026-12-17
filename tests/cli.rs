@@ -23,10 +23,9 @@ fn help_and_version_use_graphlite_name() {
 }
 
 #[test]
-fn default_index_outputs_json_without_loading_embeddings() {
+fn index_outputs_json() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir().unwrap();
-    let cache = db_dir.path().join("model-cache");
     fs::write(project.path().join("main.rs"), "fn main() {}\n").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
@@ -35,10 +34,6 @@ fn default_index_outputs_json_without_loading_embeddings() {
         .arg(project.path())
         .arg("--db-dir")
         .arg(db_dir.path())
-        .arg("--embedding-cache-dir")
-        .arg(&cache)
-        .env_remove("GRAPHLITE_SEMANTIC_SEARCH")
-        .env_remove("GRAPHLITE_NO_SEMANTIC_SEARCH")
         .env("RUST_LOG", "trace")
         .output()
         .unwrap();
@@ -52,57 +47,6 @@ fn default_index_outputs_json_without_loading_embeddings() {
 
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["total_files"], 1);
-    assert!(!cache.exists());
-}
-
-#[test]
-fn semantic_search_requires_opt_in_and_legacy_disable_wins() {
-    let project = tempfile::tempdir().unwrap();
-    for (flags, enable, disable, enabled) in [
-        (&[][..], None, None, false),
-        (&[], Some("false"), None, false),
-        (&[], None, Some("false"), false),
-        (&[], Some("true"), Some("false"), true),
-        (&["--semantic-search"], None, None, true),
-        (&["--no-semantic-search"], Some("true"), None, false),
-        (&["--semantic-search"], None, Some("true"), false),
-        (
-            &["--no-semantic-search", "--semantic-search"],
-            None,
-            None,
-            false,
-        ),
-        (&[], Some("true"), Some("true"), false),
-    ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_graphlite"));
-        command
-            .args(["tool", "semantic-search", "query", "--format", "json"])
-            .args(flags)
-            .arg("--db-dir")
-            .arg(project.path().join("missing-db"))
-            .arg("--project-path")
-            .arg(project.path());
-        for (key, value) in [
-            ("GRAPHLITE_SEMANTIC_SEARCH", enable),
-            ("GRAPHLITE_NO_SEMANTIC_SEARCH", disable),
-        ] {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
-        let output = command.output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.success(), enabled, "{command:?}: {stderr}");
-        if enabled {
-            assert_eq!(output.stdout, b"[]\n");
-        } else {
-            assert!(
-                stderr.contains("enable it with --semantic-search"),
-                "{stderr}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -115,7 +59,7 @@ fn text_escapes_filename_controls_but_json_keeps_the_fqn() {
         let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
             .arg("tool")
             .args(args)
-            .args(["--no-semantic-search", "--project-path"])
+            .arg("--project-path")
             .arg(project.path())
             .arg("--db-dir")
             .arg(db_dir.path())
@@ -143,13 +87,7 @@ fn invalid_index_target_does_not_create_storage() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = project.path().join("missing-db-dir");
     let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
-        .args([
-            "tool",
-            "index",
-            "missing.rs",
-            "--no-semantic-search",
-            "--project-path",
-        ])
+        .args(["tool", "index", "missing.rs", "--project-path"])
         .arg(project.path())
         .arg("--db-dir")
         .arg(&db_dir)
@@ -170,7 +108,7 @@ fn forced_index_repairs_same_timestamp_edits() {
         let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
             .arg("tool")
             .args(args)
-            .args(["--no-semantic-search", "--format", "json", "--project-path"])
+            .args(["--format", "json", "--project-path"])
             .arg(project.path())
             .arg("--db-dir")
             .arg(db_dir.path())
@@ -221,7 +159,6 @@ fn tool_writes_logs_to_explicit_file() {
         .arg(db_dir.path())
         .arg("--log-file")
         .arg(&log_file)
-        .arg("--no-semantic-search")
         .env("RUST_LOG", "info")
         .output()
         .unwrap();

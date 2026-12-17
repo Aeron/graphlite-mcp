@@ -16,11 +16,6 @@ Run `graphlite --help` for Clap's own generated usage listing.
 |---|---|---|---|
 | `--project-path` | `GRAPHLITE_PROJECT_PATH` | first usable legacy MCP root, or CWD | Project root to index |
 | `--db-dir` | `GRAPHLITE_DB_DIR` | OS data dir / `graphlite-mcp` | Directory for per-project DB files |
-| `--semantic-search` | `GRAPHLITE_SEMANTIC_SEARCH` | `false` | Generate embeddings and enable semantic search |
-| `--no-semantic-search` | `GRAPHLITE_NO_SEMANTIC_SEARCH` | `false` | Legacy disable override; wins over either way of enabling semantic search |
-| `--embedding-model` | `GRAPHLITE_EMBEDDING_MODEL` | `jina-embeddings-v2-base-code` | Code embedding model; see [embedding models](#embedding-models) below |
-| `--embedding-max-batch-size` | `GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE` | `128` | Requested inference batch cap; effective size also respects the model tier cap |
-| `--embedding-cache-dir` | `GRAPHLITE_EMBEDDING_CACHE_DIR` | OS cache dir / `graphlite-mcp` | Directory for downloaded embedding model files |
 | `--scan-on-start[=<bool>]` | `GRAPHLITE_SCAN_ON_START` | `true` | Index project on server start |
 | `--no-scan-on-start` | | `false` | Skip startup scan, overriding `--scan-on-start` and its env var |
 | `--watch[=<bool>]` | `GRAPHLITE_WATCH` | `true` | Watch for file changes |
@@ -32,6 +27,26 @@ Run `graphlite --help` for Clap's own generated usage listing.
 
 After changing ignore rules, run `graph_index` without a path to reconcile
 indexed files with the current rules.
+
+## Upgrade from a build with semantic search
+
+GraphLite keeps schema version 1 and uses worker protocol 2. It rejects caches
+with an incompatible layout or version without changing them.
+
+1. Stop all `graphlite serve` processes and replace their binaries. Old and
+   new processes cannot share a worker.
+2. Remove `--semantic-search`, `--no-semantic-search`, `--embedding-model`,
+   `--embedding-max-batch-size`, and `--embedding-cache-dir` from client
+   commands and scripts. GraphLite ignores `GRAPHLITE_SEMANTIC_SEARCH`,
+   `GRAPHLITE_NO_SEMANTIC_SEARCH`, and the `GRAPHLITE_EMBEDDING_*` variables.
+3. Delete the old graph caches, or set `--db-dir` or `GRAPHLITE_DB_DIR` to the
+   same new directory for all MCP clients and CLI commands that share an index.
+4. Reindex each project. Run `graphlite tool index` before restarting `serve`,
+   or restart `serve` and run `graph_index`. If startup scanning is on, the
+   worker indexes each project on first use.
+
+If you use a new directory, GraphLite leaves the old caches in place. You can
+delete them once the new indexes work and nothing uses the old caches.
 
 ## Project identity
 
@@ -76,11 +91,10 @@ SQLite database and its `-wal`, `-shm`, and `-journal` sidecars must be regular
 files, not symlinks. Direct query commands open an existing database read-only;
 SQLite can still create or use transient sidecars for a WAL database.
 
-GraphLite accepts the compressed schema v1. It rejects incompatible development
-schemas (including older layouts also labeled v1) without restamping them.
-Use a fresh `--db-dir` and reindex. If moving or backing up an existing graph,
-first stop all workers and direct tools using it, then keep the database and any
-remaining SQLite sidecars together. The graph can be rebuilt from project sources.
+GraphLite rejects incompatible schemas without changing their version. Use a
+new `--db-dir` and reindex from source. Before moving or backing up a graph,
+stop all workers and direct tools that use it. Keep the database and any
+remaining SQLite sidecars together.
 
 ## Shared worker election
 
@@ -103,20 +117,14 @@ The canonical socket path must fit the operating system's Unix socket limit
 request to use a shorter `--db-dir`. A shorter symlink alias does not help
 because the database directory is canonicalized.
 
-When upgrading from temporary socket paths, stop all existing `serve`
-processes sharing the database directory before starting upgraded processes.
-Old and new peers share the lock but cannot connect to each other's sockets.
-Restart every `serve` process after upgrading to pick up MCP transport fixes
-on both sides of the worker connection.
+Workers and proxies must use the same protocol version and socket path.
+Older peers that use temporary sockets cannot connect even if they share the
+lock. Follow the [upgrade steps](#upgrade-from-a-build-with-semantic-search)
+when replacing `serve` processes.
 
-The worker opens one database and starts one watcher per active project.
-Embedding models load lazily and are shared by model across projects. Projects
-using different models remain in the same worker; each model loads only if a
-session uses semantic search. The existing database metadata check still
-rejects a different model for the same project database. Sessions sharing one
-project must use the same scan, watch, semantic-search, cache, and batch
-settings; conflicting settings fail during initialization instead of loading
-duplicate resources.
+The worker opens one database per active project. It also starts one watcher
+per project if watching is on. Sessions on the same project must agree on
+scan and watch settings. Sessions with different settings fail to initialize.
 
 On normal shutdown, the worker removes its socket while holding the election
 lock, before the operating system releases that lock. The lock file stays in
@@ -135,52 +143,6 @@ A per-project maintenance lock remains separate from worker election. It
 prevents direct `tool index` from writing while the shared worker owns that
 project. Direct `tool index` acquires this lock before opening the store;
 contention exits with an error. Other direct commands do not acquire it.
-
-## Semantic search
-
-Semantic search is off by default. Enable it with `--semantic-search` or
-`GRAPHLITE_SEMANTIC_SEARCH=true` for either `serve` or `tool`.
-`--no-semantic-search` and `GRAPHLITE_NO_SEMANTIC_SEARCH=true` take precedence
-over both opt-in settings. Setting the legacy environment variable to `false`
-does not enable the feature.
-
-When off, `graph_semantic_search` is omitted from MCP, direct semantic queries
-are rejected, and indexing and watcher updates skip embedding refresh. There
-is no model load or download. Structural indexing and lookup still work.
-
-When upgrading from default-on, opt in explicitly and restart all `serve`
-processes for the project with matching settings. Existing databases need no
-migration. With the same model, valid vectors are reused and normal refresh
-fills in missing ones.
-
-## Embedding models
-
-The default embedding model is `jina-embeddings-v2-base-code`. BGE Small,
-Base, and Large v1.5 remain available, along with multilingual `bge-m3`.
-
-Embeddings run locally. ONNX Runtime selects the execution backend automatically.
-On supported Macs, Core ML can run parts of the model, with the CPU handling
-operations Core ML does not support. Performance varies by model and workload.
-
-`--embedding-max-batch-size` sets a user cap. The effective inference batch
-size is the smaller of that value and the selected model's tier cap:
-
-| Model | Tier cap |
-|---|---:|
-| `bge-small-en-v1.5` | 128 |
-| `bge-base-en-v1.5` | 64 |
-| `jina-embeddings-v2-base-code` | 32 |
-| `bge-large-en-v1.5` | 32 |
-| `bge-m3` | 8 |
-
-`bge-m3` provides 1024-dimensional embeddings, 100+ language support, and an
-8192-token context. Its roughly 2.3 GB download and higher runtime cost make
-it an opt-in alternative to the default code-specific Jina model.
-
-The model is recorded when a project database is initialized, even when
-semantic search is off. A different `--embedding-model` is rejected on existing
-databases. To switch models, use a fresh `--db-dir` and reindex. A database using
-the former BGE Small default can still be opened with `--embedding-model bge-small-en-v1.5`.
 
 ## Commands
 
@@ -204,9 +166,8 @@ Runs the MCP server over stdio. Takes no options beyond the
 graphlite serve
 ```
 
-MCP host configurations should invoke this subcommand directly. The server
-exposes nine `graph_*` tools by default, plus `graph_semantic_search` when
-enabled. See [tools.md](tools.md).
+Point your MCP client at `graphlite serve`. See [tools.md](tools.md) for the
+nine `graph_*` tools.
 
 ### `tool`
 
@@ -223,7 +184,7 @@ graphlite tool [--format <text|json>] <TOOL COMMAND>
 
 Conventions shared by every subcommand below:
 
-- Required scalar inputs (names, queries, FQNs, paths) are positional;
+- Required scalar inputs (names, FQNs, paths) are positional;
   everything else is a kebab-case flag.
 - Direct tool names match the MCP tools without the `graph_` prefix.
 - Run `graphlite tool <command> --help` for Clap's own generated usage
@@ -272,24 +233,6 @@ graphlite tool find <NAME> [OPTIONS]
 | `name` | positional, required | Case-sensitive unqualified symbol name prefix |
 | `--language` | flag | Exact source-language filter |
 | `--kind` | flag | Exact node-kind filter |
-| `--limit` | flag | Maximum number of results (default 20, max 100) |
-
-#### `tool semantic-search`
-
-Finds symbols by semantic meaning. Wraps
-[`graph_semantic_search`](tools.md#graph_semantic_search). Requires
-[semantic search opt-in](#semantic-search). Run `graphlite tool index
---semantic-search` first if the database lacks embeddings.
-
-```sh
-graphlite tool semantic-search <QUERY> --semantic-search [OPTIONS]
-```
-
-| Argument | Kind | Description |
-|---|---|---|
-| `query` | positional, required | Natural-language intent or concept |
-| `--language` | flag | Exact source-language filter |
-| `--kind` | flag | Exact non-file node-kind filter |
 | `--limit` | flag | Maximum number of results (default 20, max 100) |
 
 #### `tool file-symbols`

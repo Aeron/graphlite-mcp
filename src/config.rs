@@ -1,6 +1,5 @@
 use std::{
     fs::{DirBuilder, OpenOptions},
-    num::NonZeroUsize,
     os::unix::fs::DirBuilderExt,
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -8,7 +7,6 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use strum::Display;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -81,40 +79,6 @@ pub struct Config {
     #[arg(long, global = true)]
     no_watch: bool,
 
-    /// Enables semantic embeddings and semantic search.
-    #[arg(long, env = "GRAPHLITE_SEMANTIC_SEARCH", global = true)]
-    semantic_search: bool,
-
-    /// Disables semantic search even when it is enabled elsewhere.
-    #[arg(long, env = "GRAPHLITE_NO_SEMANTIC_SEARCH", global = true)]
-    no_semantic_search: bool,
-
-    /// Local embedding model for code chunks.
-    #[arg(
-        long = "embedding-model",
-        env = "GRAPHLITE_EMBEDDING_MODEL",
-        default_value_t = EmbeddingModel::JinaCode,
-        global = true
-    )]
-    pub embedding_model: EmbeddingModel,
-
-    /// Maximum requested embedding inference batch size.
-    #[arg(
-        long = "embedding-max-batch-size",
-        env = "GRAPHLITE_EMBEDDING_MAX_BATCH_SIZE",
-        default_value = "128",
-        global = true
-    )]
-    pub embedding_max_batch_size: NonZeroUsize,
-
-    /// Directory for cached embedding model files.
-    #[arg(
-        long = "embedding-cache-dir",
-        env = "GRAPHLITE_EMBEDDING_CACHE_DIR",
-        global = true
-    )]
-    embedding_cache_dir: Option<PathBuf>,
-
     /// Write logs to this file instead of stderr.
     #[arg(long = "log-file", env = "GRAPHLITE_LOG_FILE", global = true)]
     pub log_file: Option<PathBuf>,
@@ -140,59 +104,6 @@ pub enum LogLevel {
     Error,
 }
 
-/// Selects a supported local embedding model.
-#[derive(Debug, Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize, ValueEnum)]
-pub enum EmbeddingModel {
-    /// jinaai/jina-embeddings-v2-base-code (768 dims; default)
-    #[value(name = "jina-embeddings-v2-base-code")]
-    JinaCode,
-    /// BAAI/bge-small-en-v1.5 (384 dims, about 67 MB)
-    #[value(name = "bge-small-en-v1.5")]
-    Small,
-    /// BAAI/bge-base-en-v1.5 (768 dims, about 210 MB)
-    #[value(name = "bge-base-en-v1.5")]
-    Base,
-    /// BAAI/bge-large-en-v1.5 (1024 dims, about 620 MB)
-    #[value(name = "bge-large-en-v1.5")]
-    Large,
-    /// BAAI/bge-m3 (1024 dims, about 2.3 GB; multilingual, 8192-token context)
-    #[value(name = "bge-m3")]
-    M3,
-}
-
-impl EmbeddingModel {
-    /// Returns the conservative inference batch limit.
-    pub(crate) const fn max_batch_size(self) -> usize {
-        match self {
-            EmbeddingModel::Small => 128,
-            EmbeddingModel::Base => 64,
-            EmbeddingModel::JinaCode | EmbeddingModel::Large => 32,
-            EmbeddingModel::M3 => 8,
-        }
-    }
-}
-
-impl std::fmt::Display for EmbeddingModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.to_possible_value()
-            .expect("all variants covered")
-            .get_name()
-            .fmt(f)
-    }
-}
-
-impl From<EmbeddingModel> for fastembed::EmbeddingModel {
-    fn from(model: EmbeddingModel) -> Self {
-        match model {
-            EmbeddingModel::JinaCode => fastembed::EmbeddingModel::JinaEmbeddingsV2BaseCode,
-            EmbeddingModel::Small => fastembed::EmbeddingModel::BGESmallENV15,
-            EmbeddingModel::Base => fastembed::EmbeddingModel::BGEBaseENV15,
-            EmbeddingModel::Large => fastembed::EmbeddingModel::BGELargeENV15,
-            EmbeddingModel::M3 => fastembed::EmbeddingModel::BGEM3,
-        }
-    }
-}
-
 impl Config {
     /// Reports whether to scan on startup.
     pub fn scan_on_start(&self) -> bool {
@@ -202,22 +113,6 @@ impl Config {
     /// Reports whether to watch source files.
     pub fn watch(&self) -> bool {
         self.watch && !self.no_watch
-    }
-
-    /// Reports whether to generate embeddings and expose semantic search.
-    pub fn semantic_search(&self) -> bool {
-        self.semantic_search && !self.no_semantic_search
-    }
-
-    /// Returns the resolved embedding model cache directory.
-    pub fn embedding_cache_dir(&self) -> PathBuf {
-        let path = match &self.embedding_cache_dir {
-            Some(path) => path.clone(),
-            None => dirs::cache_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("graphlite-mcp"),
-        };
-        absolute_path(path)
     }
 
     /// Returns the raw CLI/env project path, if provided explicitly.
@@ -434,11 +329,6 @@ mod tests {
             no_scan_on_start: false,
             watch: true,
             no_watch: false,
-            semantic_search: false,
-            no_semantic_search: false,
-            embedding_model: EmbeddingModel::JinaCode,
-            embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
-            embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
         }
@@ -454,43 +344,9 @@ mod tests {
             no_scan_on_start: false,
             watch: true,
             no_watch: false,
-            semantic_search: false,
-            no_semantic_search: false,
-            embedding_model: EmbeddingModel::JinaCode,
-            embedding_max_batch_size: NonZeroUsize::new(128).unwrap(),
-            embedding_cache_dir: None,
             log_file: None,
             log_level: LogLevel::Info,
         }
-    }
-
-    #[test]
-    fn embedding_models_have_conservative_batch_limits() {
-        let cases = [
-            (EmbeddingModel::Small, 128),
-            (EmbeddingModel::Base, 64),
-            (EmbeddingModel::JinaCode, 32),
-            (EmbeddingModel::Large, 32),
-            (EmbeddingModel::M3, 8),
-        ];
-
-        for (model, expected) in cases {
-            assert_eq!(model.max_batch_size(), expected);
-        }
-    }
-
-    #[test]
-    fn jina_code_model_has_768_dimensions() {
-        let model = fastembed::EmbeddingModel::from(EmbeddingModel::JinaCode);
-        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
-        assert_eq!(info.dim, 768);
-    }
-
-    #[test]
-    fn bge_m3_model_has_1024_dimensions() {
-        let model = fastembed::EmbeddingModel::from(EmbeddingModel::M3);
-        let info = fastembed::TextEmbedding::get_model_info(&model).unwrap();
-        assert_eq!(info.dim, 1024);
     }
 
     #[test]

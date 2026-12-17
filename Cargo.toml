@@ -10,17 +10,14 @@ keywords = ["mcp", "code-graph", "ast", "tree-sitter", "agent"]
 license = "Zlib"
 readme = "README.md"
 repository = "https://github.com/Aeron/graphlite-mcp"
-include = ["/src/**/*", "/docs/**/*.md", "/build.rs", "/LICENSE", "/README.md"]
+include = ["/src/**/*", "/docs/**/*.md", "/LICENSE", "/README.md"]
 
 [dependencies]
 # MCP server: official Rust SDK with stdio transport and tool macros
 rmcp = { version = "3.12.0", features = ["client", "server", "transport-io", "macros", "schemars"] }
 
-# Database: libsql (SQLite fork) with graph and vector support
+# Database: libsql (SQLite fork)
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
-
-# Embeddings: local ONNX inference
-fastembed = { version = "7.5.0", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries-native-tls"] }
 
 # Async runtime
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
@@ -64,7 +61,6 @@ notify = "8.2.2"
 
 [dev-dependencies]
 tempfile = "3"
-criterion = "0.8.2"
 
 [[bin]]
 name = "graphlite"
@@ -80,14 +76,3 @@ panic = "abort"
 [profile.release.build-override]
 # Keeping proc-macro dylibs loadable on macOS with Rust 1.92
 strip = "none"
-
-[profile.bench]
-inherits = "release"
-# Keeping debug info and symbols for profiling the bench runner;
-# does not affect runtime inference performance
-strip = false
-debug = 1
-
-[[bench]]
-name = "embedding_models"
-harness = false

@@ -8,8 +8,6 @@ use tree_sitter::Node;
 
 use crate::db::{Language, NodeKind, ParseResult, ParsedNode};
 
-const MAX_LEADING_COMMENT_CHARS: usize = 500;
-
 pub use go::parse_go;
 pub use python::parse_python;
 pub use rust::parse_rust;
@@ -48,49 +46,6 @@ pub(super) fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
-/// Prepends contiguous leading comments to symbol source for semantic embedding.
-pub(super) fn node_text_with_leading_comments(
-    node: Node<'_>,
-    comment_anchors: &[Node<'_>],
-    src: &[u8],
-) -> String {
-    let mut comments = Vec::new();
-
-    // Collecting adjacent comment nodes while stopping at blank lines or code
-    for anchor in comment_anchors {
-        let mut anchor_comments = Vec::new();
-        let mut next_start_row = anchor.start_position().row;
-        let mut previous = anchor.prev_named_sibling();
-        while let Some(sibling) = previous {
-            if !matches!(sibling.kind(), "comment" | "line_comment" | "block_comment")
-                || next_start_row.saturating_sub(sibling.end_position().row) > 1
-            {
-                break;
-            }
-            anchor_comments.push(node_text(sibling, src).trim_end_matches(['\r', '\n']));
-            next_start_row = sibling.start_position().row;
-            previous = sibling.prev_named_sibling();
-        }
-        anchor_comments.reverse();
-        comments.extend(anchor_comments);
-    }
-
-    if comments.is_empty() {
-        return node_text(node, src).to_owned();
-    }
-
-    // Keeping opening prose because documentation summaries usually lead
-    let mut content: String = comments
-        .into_iter()
-        .flat_map(|comment| std::iter::once('\n').chain(comment.chars()))
-        .skip(1)
-        .take(MAX_LEADING_COMMENT_CHARS)
-        .collect();
-    content.push('\n');
-    content.push_str(node_text(node, src));
-    content
-}
-
 /// Returns the file stem (base name without extension) from a relative path.
 pub(super) fn file_stem(rel_path: &str) -> String {
     Path::new(rel_path)
@@ -109,7 +64,6 @@ pub(super) fn synthetic_file_result(rel_path: &str) -> ParseResult {
             fqn: rel_path.to_owned(),
             line: 0,
             col: 0,
-            content: String::new(),
         }],
         ..ParseResult::default()
     }
