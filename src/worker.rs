@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use rmcp::{Peer, RoleClient, ServiceExt, service::RunningService};
+use rmcp::{Peer, RoleClient, RoleServer, ServiceExt, service::RunningService};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -27,9 +27,11 @@ use crate::{
     mcp::server::GraphServer,
 };
 
-const WORKER_PROTOCOL: u32 = 2;
+const WORKER_PROTOCOL: u32 = 3;
+const PROTOCOL_MISMATCH: &str = "protocol mismatch:";
+const RESTART_PEERS: &str = "; restart all GraphLite peers with the same version";
 const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 
@@ -355,7 +357,10 @@ impl Remote {
                     );
                     return Ok(service);
                 }
-                Ok(Ok(ConnectAttempt::Rejected(error))) => {
+                Ok(Ok(ConnectAttempt::Rejected(mut error))) => {
+                    if error.starts_with(PROTOCOL_MISMATCH) && !error.ends_with(RESTART_PEERS) {
+                        error.push_str(RESTART_PEERS);
+                    }
                     bail!("shared worker rejected project: {error}");
                 }
                 Ok(Err(error)) => last_error = format!("{error:#}"),
@@ -446,7 +451,21 @@ fn validate_peer(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
-async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Result<()> {
+async fn serve_connection(stream: UnixStream, registry: Arc<Registry>) -> Result<()> {
+    let service = tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, start_session(stream, registry))
+        .await
+        .context("shared worker session setup timed out")??;
+    if let Some(service) = service {
+        let result = service.waiting().await;
+        tracing::debug!(?result, "shared worker session stopped");
+    }
+    Ok(())
+}
+
+async fn start_session(
+    mut stream: UnixStream,
+    registry: Arc<Registry>,
+) -> Result<Option<RunningService<RoleServer, GraphServer>>> {
     validate_peer(&stream)?;
     let handshake: HandshakeEnvelope = read_frame(&mut stream).await?;
     if handshake.protocol != WORKER_PROTOCOL {
@@ -454,13 +473,13 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
             &mut stream,
             &HandshakeResponse {
                 error: Some(format!(
-                    "protocol mismatch: worker {WORKER_PROTOCOL}, client {}",
+                    "{PROTOCOL_MISMATCH} worker {WORKER_PROTOCOL}, client {}{RESTART_PEERS}",
                     handshake.protocol
                 )),
             },
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     }
 
     let project_spec: ProjectSpec = serde_json::from_value(handshake.project)?;
@@ -474,15 +493,11 @@ async fn serve_connection(mut stream: UnixStream, registry: Arc<Registry>) -> Re
                 },
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
     };
     write_frame(&mut stream, &HandshakeResponse { error: None }).await?;
-
-    let service = GraphServer::new(project).serve(stream).await?;
-    let result = service.waiting().await;
-    tracing::debug!(?result, "shared worker session stopped");
-    Ok(())
+    Ok(Some(GraphServer::new(project).serve(stream).await?))
 }
 
 async fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
@@ -662,6 +677,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_bounds_both_frame_and_service_setup() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let request = Handshake {
+            protocol: WORKER_PROTOCOL,
+            project: spec(project.path(), db_dir.path()),
+        };
+        let stall = async |send_handshake| {
+            let (mut client, worker) = UnixStream::pair().unwrap();
+            let serving = tokio::spawn(serve_connection(worker, Arc::new(Registry::default())));
+            tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT + Duration::from_secs(1), async {
+                if send_handshake {
+                    write_frame(&mut client, &request).await.unwrap();
+                    let response: HandshakeResponse = read_frame(&mut client).await.unwrap();
+                    assert!(response.error.is_none(), "{response:?}");
+                }
+                let error = serving.await.unwrap().unwrap_err();
+                assert!(
+                    error.to_string().contains("session setup timed out"),
+                    "{error:#}"
+                );
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            })
+            .await
+            .expect("worker did not close stalled setup");
+        };
+        tokio::join!(stall(false), stall(true));
+    }
+
+    #[tokio::test]
     async fn previous_protocol_gets_mismatch_before_project_decoding() {
         let request = serde_json::json!({"protocol": WORKER_PROTOCOL - 1, "project": {}});
         let (mut client, server) = UnixStream::pair().unwrap();
@@ -671,12 +716,47 @@ mod tests {
         write_frame(&mut client, &request).await.unwrap();
         let response: HandshakeResponse = read_frame(&mut client).await.unwrap();
         let expected = format!(
-            "protocol mismatch: worker {WORKER_PROTOCOL}, client {}",
+            "protocol mismatch: worker {WORKER_PROTOCOL}, client {}{RESTART_PEERS}",
             WORKER_PROTOCOL - 1
         );
 
         assert_eq!(response.error.as_deref(), Some(expected.as_str()));
         serving.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_adds_restart_guidance_for_an_older_worker() {
+        let project = tempdir().unwrap();
+        let db_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = WorkerPaths::new(db_dir.path().to_owned());
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let mismatch = format!(
+            "protocol mismatch: worker {}, client {WORKER_PROTOCOL}",
+            WORKER_PROTOCOL - 1
+        );
+        let expected = format!("shared worker rejected project: {mismatch}{RESTART_PEERS}");
+        let old_worker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request: Handshake = read_frame(&mut stream).await.unwrap();
+            assert_eq!(request.protocol, WORKER_PROTOCOL);
+            write_frame(
+                &mut stream,
+                &HandshakeResponse {
+                    error: Some(mismatch),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let error = Remote::connect(
+            db_dir.path().to_owned(),
+            spec(project.path(), db_dir.path()),
+        )
+        .await
+        .err()
+        .expect("incompatible worker accepted");
+        assert_eq!(error.to_string(), expected);
+        old_worker.await.unwrap();
     }
 
     #[tokio::test]

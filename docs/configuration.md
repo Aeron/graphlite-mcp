@@ -30,8 +30,8 @@ indexed files with the current rules.
 
 ## Upgrade from a build with semantic search
 
-GraphLite keeps schema version 1 and uses worker protocol 2. It rejects caches
-with an incompatible layout or version without changing them.
+GraphLite keeps schema version 1. It rejects caches with an incompatible layout
+or version without changing them.
 
 1. Stop all `graphlite serve` processes and replace their binaries. Old and
    new processes cannot share a worker.
@@ -121,8 +121,9 @@ because the database directory is canonicalized.
 
 Workers and proxies must use the same protocol version and socket path.
 Older peers that use temporary sockets cannot connect even if they share the
-lock. Follow the [upgrade steps](#upgrade-from-a-build-with-semantic-search)
-when replacing `serve` processes.
+lock. This build uses worker protocol 3. Stop all `graphlite serve` processes
+before replacing their binaries. The worker protocol change does not require
+reindexing compatible caches.
 
 The worker opens one database per active project. It also starts one watcher
 per project if watching is on. Sessions on the same project must agree on
@@ -135,11 +136,16 @@ stale socket; the next elected worker replaces it while holding the lock.
 Non-socket paths are preserved, not removed. Test sockets live inside their
 managed temporary database directories and are removed with those directories.
 
+Modern MCP requests wait up to 10 seconds to acquire a worker connection,
+including time waiting for another request to initialize it. Worker session setup
+has a two-second deadline for the socket handshake and MCP initialization.
+These deadlines do not limit tool execution.
+
 When the worker exits, connected proxies re-elect immediately; one promotes
-and the others reconnect. Client MCP sessions remain open. The worker does
-not replay in-flight requests because a write may already have committed.
-A request during failover can fail. Check whether a write took effect before
-retrying it.
+and the others reconnect. Client MCP sessions remain open. The proxy stops waiting
+on cancelled requests. It does not replay in-flight requests after cancellation
+or failover because a write may already have committed. Check whether a write
+took effect before retrying it.
 
 A per-project maintenance lock remains separate from worker election. It
 prevents direct `tool index` from writing while the shared worker owns that

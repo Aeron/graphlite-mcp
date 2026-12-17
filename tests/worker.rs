@@ -269,6 +269,43 @@ fn modern_client_uses_explicit_project_or_cwd_without_roots() {
     }
 }
 
+#[test]
+fn concurrent_modern_requests_share_the_worker_connection_deadline() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let lock = fs::File::create(db_dir.path().join("worker.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let log = db_dir.path().join("deadline.log");
+    let mut server = ServerProcess::start(project.path(), db_dir.path(), &log);
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for id in 10..13 {
+        server.send(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"_meta": meta}
+        }));
+    }
+
+    let mut ids = Vec::new();
+    for _ in 10..13 {
+        let line = server
+            .stdout
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("requests waited for serial worker connection deadlines");
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], -32603, "{response}");
+        ids.push(response["id"].as_u64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [10, 11, 12]);
+
+    drop(lock);
+    server.list_tools(json!({"_meta": meta}));
+    server.shutdown();
+}
+
 fn call(server: &mut ServerProcess, name: &str, arguments: Value) -> Value {
     let response = server.request(json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
