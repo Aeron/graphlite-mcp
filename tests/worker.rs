@@ -11,6 +11,18 @@ use std::{
 
 use serde_json::{Value, json};
 
+fn fixture_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_graphlite"));
+    // Keeping user settings out while preserving the runtime environment
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GRAPHLITE_") {
+            command.env_remove(name);
+        }
+    }
+    command.env("RUST_LOG", "info");
+    command
+}
+
 struct ServerProcess {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -31,13 +43,8 @@ impl ServerProcess {
     }
 
     fn command(cwd: &Path, project: Option<&Path>, db_dir: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_graphlite"));
-        command
-            .arg("serve")
-            .current_dir(cwd)
-            .env_remove("GRAPHLITE_PROJECT_PATH")
-            .env_remove("GRAPHLITE_SCAN_ON_START")
-            .env_remove("GRAPHLITE_WATCH");
+        let mut command = fixture_command();
+        command.arg("serve").current_dir(cwd);
         if let Some(project) = project {
             command.arg("--project-path").arg(project);
         }
@@ -360,7 +367,7 @@ fn file_symbols_share_normalized_path_and_keep_scope() {
     )
     .unwrap();
     let cli_file_symbols = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+        let output = fixture_command()
             .args(["tool", "file-symbols", "--format", "json"])
             .arg(&source)
             .arg("--project-path")
@@ -510,21 +517,27 @@ fn proxies_share_worker_and_promote_after_worker_exit() {
     assert_eq!(second_log.matches("shared project opened").count(), 0);
 
     first.kill();
-    let mut succeeded = false;
+    let is_successful_stats = |response: &Value| {
+        response["result"]["isError"] == false
+            && response["result"]["content"][0]["text"].is_string()
+    };
+    let mut response = Value::Null;
     for id in 10..15 {
-        let response = second.request(json!({
+        response = second.request(json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
             "params": { "name": "graph_stats", "arguments": {} }
         }));
-        if response.get("result").is_some() {
-            succeeded = true;
+        if is_successful_stats(&response) {
             break;
         }
         thread::sleep(Duration::from_millis(200));
     }
-    assert!(succeeded, "proxy never recovered after worker exit");
+    assert!(
+        is_successful_stats(&response),
+        "proxy never recovered after worker exit: {response}"
+    );
 
     let second_log = fs::read_to_string(&log_b).unwrap();
     assert_eq!(second_log.matches("shared worker elected").count(), 1);
