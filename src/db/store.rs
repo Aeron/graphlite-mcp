@@ -87,7 +87,6 @@ impl GraphStore {
         Self::configure_conn(&write_conn).await?;
 
         // Checking compatibility before changing persistent SQLite settings
-        migrations::check_version(&write_conn).await?;
         migrations::run(&write_conn).await?;
 
         // Enabling WAL so reads (queries) proceed concurrently with an indexing
@@ -120,12 +119,11 @@ impl GraphStore {
         let read_conn = db.connect()?;
         Self::configure_conn(&read_conn).await?;
         let tx = read_conn.transaction().await?;
-        if migrations::check_version(&tx).await? == 0 {
+        if !migrations::is_initialized(&tx).await? {
             bail!(
                 "graph database is not initialized; run graphlite tool index or use a fresh --db-dir"
             );
         }
-        migrations::check_schema(&tx).await?;
         tx.commit().await?;
 
         Ok(Some(Self {
@@ -750,6 +748,42 @@ mod tests {
         let (first, second) = tokio::join!(first, second);
         first.unwrap();
         second.unwrap();
+    }
+
+    #[tokio::test]
+    async fn current_database_opens_while_a_write_is_pending() {
+        let (store, dir) = new_store().await;
+        let conn = store.write_conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        tx.execute(
+            "insert into files (path, language, mtime) values ('src/lib.rs', 'rust', 123)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        // Keeping SQLite's blocking busy wait off the test runtime thread
+        let path = dir.path().join("test.db");
+        let mut reader = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current()
+                .block_on(async { GraphStore::open(&path).await?.stats().await })
+        });
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), &mut reader).await;
+        tx.rollback().await.unwrap();
+        if snapshot.is_err() {
+            reader.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            snapshot
+                .expect("opening a current database waited for the writer")
+                .unwrap()
+                .unwrap()
+                .total_files,
+            0
+        );
     }
 
     #[tokio::test]

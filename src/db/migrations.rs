@@ -44,11 +44,18 @@ const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Initializes an empty database or validates the existing schema.
 pub async fn run(conn: &Connection) -> Result<()> {
+    // Validating current databases on one snapshot without reserving the writer
+    let tx = conn.transaction().await?;
+    let initialized = is_initialized(&tx).await?;
+    tx.commit().await?;
+    if initialized {
+        return Ok(());
+    }
+
     let tx = conn
         .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
         .await?;
-    let version = check_version(&tx).await?;
-    if version == 0 {
+    if !is_initialized(&tx).await? {
         if tx
             .query("select 1 from sqlite_schema limit 1", ())
             .await?
@@ -65,15 +72,22 @@ pub async fn run(conn: &Connection) -> Result<()> {
         }
         tx.execute(&format!("pragma user_version = {SCHEMA_VERSION}"), ())
             .await?;
-    } else {
-        check_schema(&tx).await?;
     }
     tx.commit().await?;
     Ok(())
 }
 
+/// Checks the schema version and layout on the caller's snapshot.
+pub(super) async fn is_initialized(conn: &Connection) -> Result<bool> {
+    if check_version(conn).await? == 0 {
+        return Ok(false);
+    }
+    check_schema(conn).await?;
+    Ok(true)
+}
+
 /// Checks the graph layout without writing to an existing database.
-pub(super) async fn check_schema(conn: &Connection) -> Result<()> {
+async fn check_schema(conn: &Connection) -> Result<()> {
     for (table, expected) in [
         ("files", "path,language,mtime"),
         ("nodes", "id,kind,name,fqn,file,line,col,language"),
@@ -101,7 +115,7 @@ pub(super) async fn check_schema(conn: &Connection) -> Result<()> {
 }
 
 /// Rejects unsupported schema versions without changing database settings or data.
-pub(super) async fn check_version(conn: &Connection) -> Result<usize> {
+async fn check_version(conn: &Connection) -> Result<usize> {
     let mut rows = conn.query("pragma user_version", ()).await?;
     let row = rows
         .next()
