@@ -211,6 +211,7 @@ async fn open_store(config: &Config) -> Result<(PathBuf, Option<GraphStore>)> {
 
 fn empty_stats() -> Value {
     json!({
+        "calls_current": false,
         "total_nodes": 0,
         "total_edges": 0,
         "total_files": 0,

@@ -47,6 +47,8 @@ fn index_outputs_json() {
 
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["total_files"], 1);
+    assert_eq!(value["calls_current"], true);
+    assert!(value.get("startup").is_none());
 }
 
 #[test]

@@ -54,25 +54,20 @@ impl GraphServer {
             Err(error) => return tool_err(error),
         };
         match indexer::index_project(&target, root, store, p.force).await {
-            Ok(()) => {
-                let stats = store.stats().await.map_err(tool_err_mcp)?;
-                tool_ok(stats)
-            }
+            Ok(()) => tool_ok(self.project.stats().await.map_err(tool_err_mcp)?),
             Err(e) => tool_err(e),
         }
     }
 
     /// Returns aggregate statistics for the code graph.
     #[tool(
-        description = "Check graph first. If `total_nodes=0`, run `graph_index`. TOON object: node, edge, and file totals; node counts by language and kind."
+        description = "Check graph first. Poll while `startup=pending`. If startup failed or was skipped, counts are empty, or `calls_current=false`, run a full `graph_index` before relying on results. TOON: startup, call freshness, totals and grouped node counts."
     )]
     async fn graph_stats(
         &self,
         Parameters(_): Parameters<EmptyParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.project.store();
-        let stats = store.stats().await.map_err(tool_err_mcp)?;
-        tool_ok(stats)
+        tool_ok(self.project.stats().await.map_err(tool_err_mcp)?)
     }
 
     /// Finds nodes by name prefix.
@@ -360,6 +355,7 @@ mod output_tests {
     #[test]
     fn aggregate_graph_stats_round_trip_as_toon_maps() {
         let stats = crate::db::types::GraphStats {
+            calls_current: true,
             total_nodes: 3,
             total_edges: 2,
             total_files: 1,
@@ -370,6 +366,7 @@ mod output_tests {
             ]),
         };
         let expected = serde_json::json!({
+            "calls_current": true,
             "total_nodes": 3,
             "total_edges": 2,
             "total_files": 1,

@@ -10,7 +10,7 @@ Structured results: TOON v4.1. Rows use tables. `graph_stats` and `graph_index` 
 
 ### Session start
 
-1. `graph_stats`: if `total_nodes=0`, run `graph_index` first.
+1. `graph_stats`: poll while `startup=pending`, even with nonzero counts. If startup was `failed` or `skipped`, `total_nodes=0`, or `calls_current=false`, run a full `graph_index` once before relying on results. `startup` records the initial attempt only.
 2. `graph_hubs`: spot architecture hotspots.
 3. `graph_find`: find by name. `graph_file_symbols`: outline a candidate file.
 4. `graph_callers` or `graph_callees`: trace incoming or outgoing edges.

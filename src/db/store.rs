@@ -577,6 +577,7 @@ impl GraphStore {
         }
 
         Ok(GraphStats {
+            calls_current: Self::calls_current(conn).await?,
             total_nodes,
             total_edges,
             total_files,
@@ -594,6 +595,15 @@ impl GraphStore {
             mtimes.insert(row.get(0)?, row.get(1)?);
         }
         Ok(mtimes)
+    }
+
+    async fn calls_current(conn: &Connection) -> Result<bool> {
+        Ok(conn
+            .query("select 1 from meta where key = 'calls_current'", ())
+            .await?
+            .next()
+            .await?
+            .is_some())
     }
 
     async fn invalidate_calls(tx: &libsql::Transaction) -> Result<()> {
@@ -666,14 +676,7 @@ impl GraphStore {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
         // Treating a missing marker as stale also repairs databases from older binaries
-        if !force
-            && tx
-                .query("select 1 from meta where key = 'calls_current'", ())
-                .await?
-                .next()
-                .await?
-                .is_some()
-        {
+        if !force && Self::calls_current(&tx).await? {
             return Ok(());
         }
 
@@ -1543,6 +1546,7 @@ mod tests {
             .await
             .unwrap();
         assert!(resolve_call_graph(&store, false).await.is_err());
+        assert!(!store.stats().await.unwrap().calls_current);
         assert_eq!(
             store.callees("main.rs::caller").await.unwrap(),
             [("old.rs::callee".into(), EdgeKind::Calls)]
@@ -1558,7 +1562,9 @@ mod tests {
             .await
             .unwrap();
         assert!(!scan_project(&root, &root, &store, false).await.unwrap());
+        assert!(!store.stats().await.unwrap().calls_current);
         resolve_call_graph(&store, false).await.unwrap();
+        assert!(store.stats().await.unwrap().calls_current);
         assert_eq!(
             store.callees("main.rs::caller").await.unwrap(),
             [("new.rs::callee".into(), EdgeKind::Calls)]

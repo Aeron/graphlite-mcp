@@ -363,6 +363,40 @@ fn call(server: &mut ServerProcess, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn stats_distinguish_skipped_and_failed_startup() {
+    for (scan, expected) in [(false, "skipped"), (true, "failed")] {
+        let project = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir_in("/tmp").unwrap();
+        fs::write(project.path().join("a.rs"), "fn good() {}").unwrap();
+        fs::write(project.path().join("legacy.py"), [0xff]).unwrap();
+        let mut command = ServerProcess::command(db.path(), Some(project.path()), db.path());
+        command.arg("--no-watch");
+        if !scan {
+            command.arg("--no-scan-on-start");
+        }
+        let mut server = ServerProcess::spawn(
+            command,
+            &db.path().join("startup.log"),
+            Duration::from_secs(15),
+        );
+        server.initialize();
+        let start = Instant::now();
+        loop {
+            let stats = call(&mut server, "graph_stats", json!({}));
+            if stats["startup"] != "pending" {
+                assert_eq!(stats["startup"], expected, "{stats}");
+                assert_eq!(stats["calls_current"], true);
+                assert_eq!(stats["total_files"], usize::from(scan));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(20));
+        }
+        server.shutdown();
+    }
+}
+
+#[test]
 fn startup_and_watcher_maintain_graph() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir_in("/tmp").unwrap();

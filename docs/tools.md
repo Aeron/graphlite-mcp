@@ -30,7 +30,8 @@ Scans the project or a source path and repairs stale call edges.
 Incremental scans use nanosecond mtimes. Use `force: true` after parser
 upgrades or for changes that kept the same mtime. Returns updated counts as
 a compact TOON object. Incomplete walks retain unseen indexed files instead of
-treating filesystem errors as deletions.
+treating filesystem errors as deletions. Even if a scan fails, GraphLite
+attempts to publish calls for committed files before reporting the error.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
 worker that owns project maintenance. Direct `tool index` exits with an error
@@ -44,8 +45,22 @@ when the same per-project maintenance lock is held by the worker.
 ## graph_stats
 
 Returns node, edge, and file counts for the code graph, broken down by
-language and kind, as a compact TOON object. Call this before other graph
-tools; if `total_nodes` is 0, run `graph_index` first. Takes no parameters.
+language and kind, as a compact TOON object. Takes no parameters.
+
+Both `graph_stats` and `graph_index` report `calls_current`. This flag means
+inferred calls match the committed sites in the same snapshot, not that all
+source files were read. CLI `stats` and `index` also report this flag.
+
+MCP adds `startup` for the shared project's initial maintenance attempt:
+
+- `pending`: poll again. Counts can be nonzero before indexing finishes.
+- `ready`: the startup scan and call resolution succeeded.
+- `skipped`: startup scanning was disabled. Call repair still ran.
+- `failed`: the scan or call repair failed. Results may be partial.
+
+After startup, run a full `graph_index` if startup failed or was skipped,
+`total_nodes` is zero, or `calls_current` is false. A successful full index
+supersedes the initial result. It does not change the historical `startup` field.
 
 ## graph_find
 

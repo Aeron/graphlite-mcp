@@ -237,6 +237,8 @@ pub struct TraverseResult {
 /// Aggregate statistics for the entire code graph.
 #[derive(Debug, Serialize)]
 pub struct GraphStats {
+    /// Freshness of inferred calls relative to committed sites in this snapshot.
+    pub calls_current: bool,
     /// Total node count.
     pub total_nodes: i64,
     /// Total edge count.

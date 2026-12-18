@@ -7,7 +7,7 @@ use std::{
         net::SocketAddr,
     },
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -22,7 +22,7 @@ use tokio::{
 
 use crate::{
     config::Config,
-    db::{GraphStore, LeaderGuard},
+    db::{GraphStore, LeaderGuard, types::GraphStats},
     indexer::{self, watcher},
     mcp::server::GraphServer,
 };
@@ -74,11 +74,19 @@ struct HandshakeResponse {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ProjectStats {
+    startup: &'static str,
+    #[serde(flatten)]
+    graph: GraphStats,
+}
+
 /// Owns one opened database, watcher, and maintenance lane.
 pub(crate) struct ProjectHandle {
     root: PathBuf,
     store: Arc<GraphStore>,
     maintenance: Arc<Mutex<()>>,
+    startup: OnceLock<&'static str>,
     spec: ProjectSpec,
     _leader: LeaderGuard,
     _watcher: Option<notify::RecommendedWatcher>,
@@ -93,6 +101,14 @@ impl ProjectHandle {
     /// Returns shared graph storage.
     pub(crate) fn store(&self) -> &Arc<GraphStore> {
         &self.store
+    }
+
+    /// Returns graph counts without waiting for startup maintenance.
+    pub(crate) async fn stats(&self) -> Result<ProjectStats> {
+        // Sampling first so an older snapshot cannot be labeled ready by a later commit
+        let startup = self.startup.get().copied().unwrap_or("pending");
+        let graph = self.store.stats().await?;
+        Ok(ProjectStats { startup, graph })
     }
 
     /// Returns shared maintenance serialization.
@@ -157,6 +173,7 @@ impl Registry {
             root,
             store,
             maintenance,
+            startup: OnceLock::new(),
             spec: spec.clone(),
             _leader: leader,
             _watcher: watcher,
@@ -186,16 +203,19 @@ impl Registry {
             let project = Arc::clone(&project);
             async move {
                 let _maintenance = project.maintenance.lock().await;
-                if project.spec.scan_on_start
-                    && let Err(error) =
-                        indexer::scan_project(&project.root, &project.root, &project.store, false)
-                            .await
-                {
-                    tracing::error!(error = %format_args!("{error:#}"), "background scan failed");
-                }
-                if let Err(error) = indexer::resolve_call_graph(&project.store, false).await {
-                    tracing::error!(error = %format_args!("{error:#}"), "call-graph resolution failed");
-                }
+                let result = if project.spec.scan_on_start {
+                    indexer::index_project(&project.root, &project.root, &project.store, false)
+                        .await
+                        .map(|()| "ready")
+                } else {
+                    indexer::resolve_call_graph(&project.store, false)
+                        .await
+                        .map(|()| "skipped")
+                };
+                project.startup.get_or_init(|| result.unwrap_or_else(|error| {
+                    tracing::error!(error = %format_args!("{error:#}"), "startup maintenance failed");
+                    "failed"
+                }));
             }
         });
 
@@ -844,6 +864,45 @@ mod tests {
         spec.scan_on_start = true;
         let error = registry.project(&spec).await.err().unwrap();
         assert!(error.to_string().contains("different shared settings"));
+    }
+
+    #[tokio::test]
+    async fn stats_distinguish_partial_startup_from_published_calls() {
+        let root = tempdir().unwrap();
+        let db = tempdir().unwrap();
+        let mut spec = spec(root.path(), db.path());
+        spec.scan_on_start = true;
+        let handle = Registry::default().project(&spec).await.unwrap();
+
+        // Holding startup on this single-thread runtime while staging a partial snapshot
+        let barrier = handle.maintenance().try_lock().unwrap();
+        let root = handle.root();
+        std::fs::write(root.join("a.rs"), "fn caller() { target(); }").unwrap();
+        indexer::scan_project(root, root, handle.store(), false)
+            .await
+            .unwrap();
+        std::fs::write(root.join("b.rs"), "fn target() {}").unwrap();
+        let partial = handle.stats().await.unwrap();
+        assert_eq!(partial.startup, "pending");
+        assert_eq!(partial.graph.total_files, 1);
+        assert!(!partial.graph.calls_current);
+        drop(barrier);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handle.startup.get().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let complete = handle.stats().await.unwrap();
+        assert_eq!(complete.startup, "ready");
+        assert_eq!(complete.graph.total_files, 2);
+        assert!(complete.graph.calls_current);
+        assert_eq!(
+            handle.store().callees("a.rs::caller").await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]
