@@ -592,6 +592,7 @@ impl GraphStore {
             .await?;
         let mut mtimes = HashMap::new();
         for scope in scopes {
+            query.reset();
             // Bounding literal descendants with the byte immediately after '/' in binary order
             let mut rows = query
                 .query(libsql::params![
@@ -702,6 +703,8 @@ impl GraphStore {
             .prepare("insert into edges (from_id, to_fqn, kind) values (?, ?, 'calls')")
             .await?;
         for (caller_id, target) in &edges {
+            // Resetting the libsql statement so the next bind replaces its previous values
+            insert.reset();
             insert
                 .execute(libsql::params![*caller_id, target.as_str()])
                 .await?;
@@ -1255,6 +1258,24 @@ mod tests {
             .unwrap();
         assert!(result.nodes.is_empty());
         assert!(result.edges.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scoped_mtimes_include_each_scope_without_matching_sibling_prefixes() {
+        let (store, _dir) = new_store().await;
+        for (path, mtime) in [("scope_/a.rs", 1), ("scope_0/b.rs", 2), ("other.rs", 3)] {
+            store
+                .index_file(path, Language::Rust, mtime, ParseResult::default())
+                .await
+                .unwrap();
+        }
+        let mtimes = store
+            .scoped_file_mtimes(["scope_", "other.rs"].into_iter())
+            .await
+            .unwrap();
+        assert_eq!(mtimes.len(), 2);
+        assert_eq!(mtimes.get("scope_/a.rs"), Some(&1));
+        assert_eq!(mtimes.get("other.rs"), Some(&3));
     }
 
     #[tokio::test]
