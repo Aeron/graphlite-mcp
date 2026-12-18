@@ -18,6 +18,22 @@ use crate::{
     parser,
 };
 
+/// Publishes calls for committed files even when other files failed to scan.
+pub async fn index_project(
+    walk_root: &Path,
+    project_root: &Path,
+    store: &Arc<GraphStore>,
+    force: bool,
+) -> Result<()> {
+    let scan = scan_project(walk_root, project_root, store, force).await;
+    let calls = resolve_call_graph(store, force).await;
+    match (scan, calls) {
+        (Err(scan), Err(calls)) => bail!("{scan:#}; call-graph rebuild failed: {calls:#}"),
+        (Err(scan), _) => Err(scan),
+        (Ok(_), calls) => calls,
+    }
+}
+
 /// Scans all supported source files under `walk_root` and stores paths relative
 /// to `project_root`.
 ///

@@ -394,6 +394,30 @@ fn startup_and_watcher_maintain_graph() {
 }
 
 #[test]
+fn partial_index_publishes_calls_even_on_retry() {
+    let project = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir_in("/tmp").unwrap();
+    let mut server = ServerProcess::start(project.path(), db.path(), &db.path().join("scan.log"));
+    server.initialize();
+    let source = project.path().join("a.rs");
+    fs::write(&source, "fn caller() { first(); } fn first() {}").unwrap();
+    call(&mut server, "graph_index", json!({}));
+    fs::write(&source, "fn caller() { second(); } fn second() {}").unwrap();
+    fs::write(project.path().join("legacy.py"), [0xff]).unwrap();
+    for force in [true, false] {
+        let response = server.request(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "graph_index", "arguments": {"force": force}}
+        }));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains("index scan incomplete"));
+        let calls = call(&mut server, "graph_callees", json!({"fqn": "a.rs::caller"}));
+        assert_eq!(calls[0]["to_fqn"], "a.rs::second");
+    }
+    server.shutdown();
+}
+
+#[test]
 fn mcp_force_index_reparses_same_timestamp_source() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir_in("/tmp").unwrap();

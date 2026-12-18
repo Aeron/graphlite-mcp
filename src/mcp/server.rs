@@ -49,15 +49,11 @@ impl GraphServer {
         let root = self.project.root();
         let _maintenance = self.project.maintenance().lock().await;
 
-        let result = async {
-            let target = indexer::resolve_index_target(p.path.as_deref(), root)?;
-            indexer::scan_project(&target, root, store, p.force).await?;
-            indexer::resolve_call_graph(store, p.force).await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-
-        match result {
+        let target = match indexer::resolve_index_target(p.path.as_deref(), root) {
+            Ok(target) => target,
+            Err(error) => return tool_err(error),
+        };
+        match indexer::index_project(&target, root, store, p.force).await {
             Ok(()) => {
                 let stats = store.stats().await.map_err(tool_err_mcp)?;
                 tool_ok(stats)

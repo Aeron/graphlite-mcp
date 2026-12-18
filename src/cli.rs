@@ -113,8 +113,7 @@ async fn index(config: &Config, format: OutputFormat, args: IndexParams) -> Resu
     let store = Arc::new(GraphStore::open(&db_path).await?);
 
     // Updating parsed nodes before derived graph data
-    indexer::scan_project(&target, &root, &store, args.force).await?;
-    indexer::resolve_call_graph(&store, args.force).await?;
+    indexer::index_project(&target, &root, &store, args.force).await?;
     write_value(format, store.stats().await?)
 }
 

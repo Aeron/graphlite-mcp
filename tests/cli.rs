@@ -145,6 +145,36 @@ fn forced_index_repairs_same_timestamp_edits() {
 }
 
 #[test]
+fn partial_index_publishes_calls_even_on_retry() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_graphlite"))
+            .arg("tool")
+            .args(args)
+            .args(["--format", "json", "--project-path"])
+            .arg(project.path())
+            .arg("--db-dir")
+            .arg(db_dir.path())
+            .output()
+            .unwrap()
+    };
+    let source = project.path().join("a.rs");
+    fs::write(&source, "fn caller() { first(); } fn first() {}").unwrap();
+    assert!(run(&["index"]).status.success());
+    fs::write(&source, "fn caller() { second(); } fn second() {}").unwrap();
+    fs::write(project.path().join("legacy.py"), [0xff]).unwrap();
+    for args in [&["index", "--force"][..], &["index"]] {
+        let output = run(args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("index scan incomplete"));
+        let output = run(&["callees", "a.rs::caller"]);
+        let calls: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(calls[0]["to_fqn"], "a.rs::second");
+    }
+}
+
+#[test]
 fn tool_writes_logs_to_explicit_file() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = tempfile::tempdir().unwrap();
