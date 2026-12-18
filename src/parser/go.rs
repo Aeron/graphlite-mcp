@@ -202,7 +202,7 @@ fn handle_value_decl(
                 continue;
             }
             let fqn = format!("{file}::{name}");
-            let pos = spec.start_position();
+            let pos = name_node.start_position();
             result.nodes.push(ParsedNode {
                 kind,
                 name: name.to_owned(),
@@ -496,13 +496,15 @@ type (
 )
 const C, D = iota, iota
 const (
-    _, E, F = C, C, D
+    _, E,
+        F = C, C, D
 )
 var _, A = D, D
 // Package counters
 var (
     // Counters with a shared initial value
-    B, G = C, C
+    B, _,
+        G = C, C, C
     H Alias
 )
 ";
@@ -525,6 +527,16 @@ var (
             assert_eq!(node.fqn, format!("pkg/foo.go::{name}"));
         }
         assert_eq!(r.nodes.len(), expected.len() + 1);
+        for (name, line, col) in [
+            ("D", 7, 9),
+            ("E", 9, 7),
+            ("F", 10, 8),
+            ("B", 16, 4),
+            ("G", 17, 8),
+        ] {
+            let node = find_node(&r, name).unwrap();
+            assert_eq!((node.line, node.col), (line, col), "{name}");
+        }
     }
 
     use super::extract_call_sites;
