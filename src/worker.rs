@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::{Mutex, Notify, RwLock},
+    sync::{Mutex, Notify, RwLock, watch},
 };
 
 use crate::{
@@ -54,6 +54,16 @@ impl ProjectSpec {
             scan_on_start: config.scan_on_start(),
             watch: config.watch(),
         }
+    }
+
+    fn ensure_compatible(&self, requested: &Self) -> Result<()> {
+        if self == requested {
+            return Ok(());
+        }
+        bail!(
+            "project already open with different shared settings: {}",
+            self.db_path.display()
+        )
     }
 }
 
@@ -116,38 +126,7 @@ impl ProjectHandle {
         &self.maintenance
     }
 
-    fn ensure_compatible(&self, requested: &ProjectSpec) -> Result<()> {
-        if &self.spec == requested {
-            return Ok(());
-        }
-        bail!(
-            "project already open with different shared settings: {}",
-            self.spec.db_path.display()
-        )
-    }
-}
-
-#[derive(Default)]
-struct ProjectEntries {
-    handles: HashMap<PathBuf, Weak<ProjectHandle>>,
-    insertions_since_prune: usize,
-}
-
-/// Shares project resources inside the elected worker.
-#[derive(Default)]
-pub(crate) struct Registry {
-    projects: Mutex<ProjectEntries>,
-}
-
-impl Registry {
-    /// Opens or reuses one project resource set.
-    pub(crate) async fn project(&self, spec: &ProjectSpec) -> Result<Arc<ProjectHandle>> {
-        let mut projects = self.projects.lock().await;
-        if let Some(project) = projects.handles.get(&spec.db_path).and_then(Weak::upgrade) {
-            project.ensure_compatible(spec)?;
-            return Ok(project);
-        }
-
+    fn open_blocking(spec: ProjectSpec) -> Result<Arc<Self>> {
         let root = indexer::canonical_project_root(Path::new(&spec.project_path))?;
         let leader = LeaderGuard::try_acquire(&spec.db_path)?.ok_or_else(|| {
             anyhow!(
@@ -156,9 +135,10 @@ impl Registry {
             )
         })?;
 
+        // Running local SQLite setup off the executor despite its async interface
         let store = Arc::new(
-            GraphStore::open(&spec.db_path)
-                .await
+            tokio::runtime::Handle::current()
+                .block_on(GraphStore::open(&spec.db_path))
                 .with_context(|| format!("opening graph store {}", spec.db_path.display()))?,
         );
         let maintenance = Arc::new(Mutex::new(()));
@@ -169,12 +149,12 @@ impl Registry {
             .transpose()?
             .unzip();
 
-        let project = Arc::new(ProjectHandle {
+        let project = Arc::new(Self {
             root,
             store,
             maintenance,
             startup: OnceLock::new(),
-            spec: spec.clone(),
+            spec,
             _leader: leader,
             _watcher: watcher,
         });
@@ -185,47 +165,150 @@ impl Registry {
                 events,
             ));
         }
-        projects
-            .handles
-            .insert(spec.db_path.clone(), Arc::downgrade(&project));
-
-        // Amortizing the sweep across new handles without scanning on reuse
-        projects.insertions_since_prune += 1;
-        if projects.insertions_since_prune == PROJECT_PRUNE_INTERVAL {
-            projects
-                .handles
-                .retain(|_, handle| handle.strong_count() > 0);
-            projects.insertions_since_prune = 0;
-        }
-
-        // Keeping project ownership through detached startup maintenance
-        tokio::spawn({
-            let project = Arc::clone(&project);
-            async move {
-                let _maintenance = project.maintenance.lock().await;
-                let result = if project.spec.scan_on_start {
-                    indexer::index_project(&project.root, &project.root, &project.store, false)
-                        .await
-                        .map(|()| "ready")
-                } else {
-                    indexer::resolve_call_graph(&project.store, false)
-                        .await
-                        .map(|()| "skipped")
-                };
-                project.startup.get_or_init(|| result.unwrap_or_else(|error| {
-                    tracing::error!(error = %format_args!("{error:#}"), "startup maintenance failed");
-                    "failed"
-                }));
-            }
-        });
-
         tracing::info!(
-            project = %spec.project_path,
-            db = %spec.db_path.display(),
-            watch = spec.watch,
+            project = %project.spec.project_path,
+            db = %project.spec.db_path.display(),
+            watch = project.spec.watch,
             "shared project opened"
         );
         Ok(project)
+    }
+
+    // Keeping project ownership through detached startup maintenance
+    async fn run_startup(self: Arc<Self>) {
+        let _maintenance = self.maintenance.lock().await;
+        let result = if self.spec.scan_on_start {
+            indexer::index_project(&self.root, &self.root, &self.store, false)
+                .await
+                .map(|()| "ready")
+        } else {
+            indexer::resolve_call_graph(&self.store, false)
+                .await
+                .map(|()| "skipped")
+        };
+        self.startup.get_or_init(|| {
+            result.unwrap_or_else(|error| {
+                tracing::error!(error = %format_args!("{error:#}"), "startup maintenance failed");
+                "failed"
+            })
+        });
+    }
+}
+
+type ProjectOpenResult = Result<Arc<ProjectHandle>, Arc<dyn std::error::Error + Send + Sync>>;
+
+#[cfg(test)]
+type BeforeProjectOpen = Arc<dyn Fn(&ProjectSpec) + Send + Sync>;
+
+enum ProjectEntry {
+    Opening {
+        spec: ProjectSpec,
+        ready: watch::Receiver<Option<ProjectOpenResult>>,
+    },
+    Ready(Weak<ProjectHandle>),
+}
+
+#[derive(Default)]
+struct ProjectEntries {
+    handles: HashMap<PathBuf, ProjectEntry>,
+    insertions_since_prune: usize,
+}
+
+/// Shares project resources inside the elected worker.
+#[derive(Default)]
+pub(crate) struct Registry {
+    projects: Arc<Mutex<ProjectEntries>>,
+    #[cfg(test)]
+    before_open: Option<BeforeProjectOpen>,
+}
+
+impl Registry {
+    /// Opens or reuses one project resource set.
+    pub(crate) async fn project(&self, spec: &ProjectSpec) -> Result<Arc<ProjectHandle>> {
+        let mut projects = self.projects.lock().await;
+        let entry = projects.handles.get(&spec.db_path);
+        let (mut ready, opened) = if let Some(ProjectEntry::Opening {
+            spec: reserved,
+            ready,
+        }) = entry
+        {
+            reserved.ensure_compatible(spec)?;
+            (ready.clone(), None)
+        } else {
+            if let Some(ProjectEntry::Ready(project)) = entry
+                && let Some(project) = project.upgrade()
+            {
+                project.spec.ensure_compatible(spec)?;
+                return Ok(project);
+            }
+
+            let (opened, ready) = watch::channel(None);
+            projects.handles.insert(
+                spec.db_path.clone(),
+                ProjectEntry::Opening {
+                    spec: spec.clone(),
+                    ready: ready.clone(),
+                },
+            );
+            (ready, Some(opened))
+        };
+        drop(projects);
+        if let Some(opened) = opened {
+            self.start_open(spec.clone(), opened);
+        }
+
+        ready
+            .wait_for(Option::is_some)
+            .await
+            .context("project setup task stopped")?
+            .as_ref()
+            .expect("waited for a completed project")
+            .clone()
+            .map_err(anyhow::Error::new)
+    }
+
+    fn start_open(&self, spec: ProjectSpec, opened: watch::Sender<Option<ProjectOpenResult>>) {
+        let projects = Arc::clone(&self.projects);
+        let db_path = spec.db_path.clone();
+        #[cfg(test)]
+        let before_open = self.before_open.clone();
+
+        // Keeping the reservation through setup even if every session times out
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(before_open) = before_open {
+                    before_open(&spec);
+                }
+                let project = ProjectHandle::open_blocking(spec)?;
+                tokio::spawn(Arc::clone(&project).run_startup());
+                Ok(project)
+            })
+            .await
+            .context("project setup task failed")
+            .and_then(|result: Result<_>| result)
+            .map_err(|error| Arc::from(error.into_boxed_dyn_error()));
+
+            let mut projects = projects.lock().await;
+            if let Ok(project) = &result {
+                projects
+                    .handles
+                    .insert(db_path, ProjectEntry::Ready(Arc::downgrade(project)));
+
+                // Amortizing the sweep while preserving active reservations
+                projects.insertions_since_prune += 1;
+                if projects.insertions_since_prune == PROJECT_PRUNE_INTERVAL {
+                    projects.handles.retain(|_, entry| {
+                        !matches!(entry, ProjectEntry::Ready(handle) if handle.strong_count() == 0)
+                    });
+                    projects.insertions_since_prune = 0;
+                }
+            } else {
+                projects.handles.remove(&db_path);
+            }
+            drop(projects);
+            let _ = opened.send(Some(result));
+        });
     }
 }
 
@@ -825,13 +908,13 @@ mod tests {
             .unwrap();
         let (mut client, server) = UnixStream::pair().unwrap();
         let registry = Arc::new(Registry::default());
-        let serving = tokio::spawn(serve_connection(server, registry));
+        let serving = tokio::spawn(serve_connection(server, Arc::clone(&registry)));
 
         write_frame(
             &mut client,
             &Handshake {
                 protocol: WORKER_PROTOCOL,
-                project: project_spec,
+                project: project_spec.clone(),
             },
         )
         .await
@@ -849,6 +932,97 @@ mod tests {
             "{error}"
         );
         serving.await.unwrap().unwrap();
+
+        db.connect()
+            .unwrap()
+            .execute("pragma user_version = 0", ())
+            .await
+            .unwrap();
+        registry.project(&project_spec).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_to_ready_project_during_delayed_open() {
+        let project = tempdir().unwrap();
+        let db_dir = tempdir().unwrap();
+        let ready = spec(project.path(), db_dir.path());
+        let other_project = tempdir().unwrap();
+        let delayed = test_spec(
+            other_project.path(),
+            &db_dir.path().join("delayed.db"),
+            true,
+        );
+
+        let (entered, opening) = tokio::sync::oneshot::channel();
+        let (release, paused) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(Some((entered, paused)));
+        let delayed_db = delayed.db_path.clone();
+        let registry = Arc::new(Registry {
+            before_open: Some(Arc::new(move |spec| {
+                if spec.db_path == delayed_db {
+                    let (entered, paused) = gate.lock().unwrap().take().expect("duplicate setup");
+                    entered.send(()).unwrap();
+                    paused.recv_timeout(CONNECT_TIMEOUT).unwrap();
+                }
+            })),
+            ..Registry::default()
+        });
+        let _active = registry.project(&ready).await.unwrap();
+        let connect = async |project| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let serving = tokio::spawn(serve_connection(server, Arc::clone(&registry)));
+            write_frame(
+                &mut client,
+                &Handshake {
+                    protocol: WORKER_PROTOCOL,
+                    project,
+                },
+            )
+            .await
+            .unwrap();
+            (client, serving)
+        };
+        let (mut stalled, serving) = connect(delayed.clone()).await;
+        tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, opening)
+            .await
+            .expect("delayed setup did not start")
+            .unwrap();
+
+        let (mut reconnecting, reconnected) = connect(ready).await;
+        let response: HandshakeResponse =
+            tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, read_frame(&mut reconnecting))
+                .await
+                .expect("delayed setup blocked reconnect")
+                .unwrap();
+        assert!(response.error.is_none(), "{response:?}");
+        reconnected.abort();
+
+        let error = tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT + Duration::from_secs(1), serving)
+            .await
+            .expect("worker did not close stalled setup")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("session setup timed out"));
+        assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+
+        let mut incompatible = delayed.clone();
+        incompatible.watch = false;
+        let error = registry.project(&incompatible).await.err().unwrap();
+        assert!(error.to_string().contains("different shared settings"));
+
+        let waiting =
+            async { tokio::join!(registry.project(&delayed), registry.project(&delayed)) };
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("retry completed while setup was blocked"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        let (first, second) = tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, waiting)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
     }
 
     #[tokio::test]
@@ -872,10 +1046,14 @@ mod tests {
         let db = tempdir().unwrap();
         let mut spec = spec(root.path(), db.path());
         spec.scan_on_start = true;
-        let handle = Registry::default().project(&spec).await.unwrap();
+        let handle = tokio::task::spawn_blocking(move || ProjectHandle::open_blocking(spec))
+            .await
+            .unwrap()
+            .unwrap();
 
-        // Holding startup on this single-thread runtime while staging a partial snapshot
+        // Holding startup while staging a partial snapshot
         let barrier = handle.maintenance().try_lock().unwrap();
+        tokio::spawn(Arc::clone(&handle).run_startup());
         let root = handle.root();
         std::fs::write(root.join("a.rs"), "fn caller() { target(); }").unwrap();
         indexer::scan_project(root, root, handle.store(), false)

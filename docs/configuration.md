@@ -132,6 +132,8 @@ reindexing compatible caches.
 The worker opens one database per active project. It also starts one watcher
 per project if watching is on. Sessions on the same project must agree on
 scan and watch settings. Sessions with different settings fail to initialize.
+Slow setup for one project does not hold up connections to ready projects.
+If a session times out during setup, compatible retries can join the same open.
 The worker prunes expired project entries after every 64 new project handles.
 Reusing an active project does not count toward the next sweep.
 
