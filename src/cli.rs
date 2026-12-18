@@ -252,6 +252,15 @@ mod tests {
     }
 
     #[test]
+    fn root_and_home_opt_ins_are_bare_switches() {
+        for flag in ["--allow-root", "--allow-home"] {
+            assert!(Cli::try_parse_from(["graphlite", flag, "serve"]).is_ok());
+            assert!(Cli::try_parse_from(["graphlite", flag, "true", "serve"]).is_err());
+            assert!(Cli::try_parse_from(["graphlite", &format!("{flag}=true"), "serve"]).is_err());
+        }
+    }
+
+    #[test]
     fn parses_indexing_switches() {
         for (flags, enabled) in [
             (&["--watch", "--scan-on-start"][..], true),

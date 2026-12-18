@@ -63,8 +63,10 @@ Relative paths become absolute before database hashing. GraphLite removes
 redundant separators, including trailing slashes, without resolving symlinks.
 Parent segments such as `/..` still use filesystem resolution when possible
 and lexical normalization otherwise. Filesystem-root and home directory
-aliases, including symlinks, require `--allow-root true` or `--allow-home true`.
-Other symlink paths retain their own database identity.
+aliases, including symlinks, require `--allow-root` or `--allow-home`,
+respectively. These are bare switches, unlike `--watch` and `--scan-on-start`,
+which also accept `=<bool>`. Other symlink paths retain their own database
+identity.
 
 Caches keyed by an old spelling are not migrated. If an existing cache was
 keyed by a trailing slash or another spelling that now resolves differently,
