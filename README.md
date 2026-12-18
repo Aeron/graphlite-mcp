@@ -40,6 +40,8 @@ For the code graph schema and FQN format, see [docs/graph.md](docs/graph.md).
 
 ## Build
 
+Requires Rust 1.91 or newer.
+
 ```sh
 cargo build --release --locked
 ```

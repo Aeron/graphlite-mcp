@@ -2,7 +2,7 @@
 name = "graphlite-mcp"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.91"
 authors = ["Eugene \"Aeron\" Glybin"]
 description = "Local code graph MCP server and CLI for AI agents."
 categories = ["command-line-utilities", "development-tools"]
@@ -74,5 +74,5 @@ strip = true
 panic = "abort"
 
 [profile.release.build-override]
-# Keeping proc-macro dylibs loadable on macOS with Rust 1.92
+# Keeping proc-macro dylibs loadable on macOS
 strip = "none"
