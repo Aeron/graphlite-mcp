@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::{field_text, node_text, parse_tree, synthetic_file_result};
@@ -58,6 +60,23 @@ pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
         }
     }
 
+    // Checking receiver declarations after the walk to include forward declarations
+    let types: HashSet<_> = result
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                NodeKind::Struct | NodeKind::Interface | NodeKind::Type
+            )
+        })
+        .map(|node| node.fqn.as_str())
+        .collect();
+    for edge in &mut result.edges {
+        if edge.from_fqn != rel_path && !types.contains(edge.from_fqn.as_str()) {
+            edge.from_fqn = rel_path.to_owned();
+        }
+    }
     result
 }
 
@@ -69,15 +88,12 @@ fn handle_function(
     fqn: String,
     result: &mut ParseResult,
 ) {
-    if name.is_empty() {
+    // Skipping blank functions so every call site has an indexed owner
+    if name.is_empty() || name == "_" {
         return;
     }
     if let Some(body) = node.child_by_field_name("body") {
         collect_go_call_exprs(src, body, &fqn, &mut result.call_sites);
-    }
-    // Blank identifier is not a real symbol; Go allows repeated `func _()`
-    if name == "_" {
-        return;
     }
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
@@ -280,22 +296,33 @@ fn collect_go_call_exprs(
 }
 
 /// Extracts the bare type name from a method receiver parameter list.
-fn receiver_type_name(src: &[u8], method_node: Node<'_>) -> String {
+fn receiver_type_name<'a>(src: &'a [u8], method_node: Node<'_>) -> &'a str {
     // receiver field = parameter_list containing a single parameter_declaration
     let Some(receiver) = method_node.child_by_field_name("receiver") else {
-        return String::new();
+        return "";
     };
     let mut cursor = receiver.walk();
     for child in receiver.named_children(&mut cursor) {
         if child.kind() == "parameter_declaration"
             && let Some(type_node) = child.child_by_field_name("type")
         {
-            let raw = node_text(type_node, src);
-            // Strip pointer prefix: *TypeName -> TypeName
-            return raw.trim_start_matches('*').to_owned();
+            // Unwrapping pointer and generic receiver syntax without reading comments as names
+            let base = if type_node.kind() == "pointer_type" {
+                let mut cursor = type_node.walk();
+                type_node
+                    .named_children(&mut cursor)
+                    .find(|node| !node.is_extra())
+            } else {
+                Some(type_node)
+            };
+            return match base {
+                Some(base) if base.kind() == "generic_type" => field_text(base, "type", src),
+                Some(base) => node_text(base, src),
+                None => "",
+            };
         }
     }
-    String::new()
+    ""
 }
 
 #[cfg(test)]

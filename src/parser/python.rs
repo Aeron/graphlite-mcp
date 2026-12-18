@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
-use super::{field_text, node_text, parse_tree, synthetic_file_result};
+use super::{field_text, node_text, parse_tree, synthetic_file_result, walk_named};
 use crate::db::{EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Python source file and extracts code symbols and structural edges.
@@ -20,6 +20,11 @@ pub fn parse_python(source: &str, rel_path: &str) -> ParseResult {
     let root = tree.root_node();
     let overloads = OverloadImports::from_module(src, root);
     walk_definitions(src, root, rel_path, &overloads, &mut result);
+    walk_named(root, |node| match node.kind() {
+        "import_statement" => handle_import(src, node, rel_path, &mut result),
+        "import_from_statement" => handle_import_from(src, node, rel_path, &mut result),
+        _ => {}
+    });
     result
 }
 
@@ -130,12 +135,6 @@ fn walk_definitions(
             }
             "class_definition" => {
                 handle_class(src, definition, container_fqn, overloads, result);
-            }
-            "import_statement" if module => {
-                handle_import(src, child, container_fqn, result);
-            }
-            "import_from_statement" if module => {
-                handle_import_from(src, child, container_fqn, result);
             }
             _ => {}
         }
@@ -260,9 +259,16 @@ fn collect_py_call_exprs(
             _ => {}
         }
     }
+    // Skipping nested bodies while keeping definition-time expressions such as defaults
+    let nested_body = match node.kind() {
+        "function_definition" | "lambda" => node.child_by_field_name("body"),
+        _ => None,
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_py_call_exprs(src, child, caller_fqn, sites);
+        if Some(child) != nested_body {
+            collect_py_call_exprs(src, child, caller_fqn, sites);
+        }
     }
 }
 

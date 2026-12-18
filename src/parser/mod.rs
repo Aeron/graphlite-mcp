@@ -46,6 +46,25 @@ pub(super) fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
+/// Visits named nodes in source order, including nested scopes.
+fn walk_named<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() {
+            visit(node);
+        }
+        if !cursor.goto_first_child() {
+            // Climbing out of completed branches without growing the Rust stack
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Returns the file stem (base name without extension) from a relative path.
 pub(super) fn file_stem(rel_path: &str) -> String {
     Path::new(rel_path)

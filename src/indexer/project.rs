@@ -351,22 +351,33 @@ fn resolve_raw_callee(
         return None;
     }
 
-    let candidates = name_idx.get(short)?;
-    if candidates.is_empty() {
-        return None;
+    // Looking up an exact key by its declared name, without the collision ordinal
+    if let Some((prefix, _)) = raw.split_once(".rs::")
+        && caller_fqn
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(".rs::"))
+    {
+        let name = short
+            .rsplit_once('#')
+            .filter(|(_, ordinal)| {
+                !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map_or(short, |(name, _)| name);
+        return name_idx
+            .get(name)?
+            .iter()
+            .find(|fqn| fqn.as_str() == raw)
+            .cloned();
     }
 
     // Rejecting unbound relative paths, including sites from older indexes
-    if raw.starts_with("self::") || raw.starts_with("super::") {
+    if raw.starts_with("self::") || raw.starts_with("super::") || raw.starts_with("Self::") {
         return None;
     }
 
-    // Keeping parser-bound sites exact rather than treating their FQNs as suffix hints
-    if let Some((file, _)) = caller_fqn.split_once("::")
-        && file.ends_with(".rs")
-        && raw.split_once("::").is_some_and(|(scope, _)| scope == file)
-    {
-        return candidates.iter().find(|fqn| fqn.as_str() == raw).cloned();
+    let candidates = name_idx.get(short)?;
+    if candidates.is_empty() {
+        return None;
     }
 
     // Matching explicit Rust scopes before name uniqueness to avoid linking
@@ -688,6 +699,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rust_exact_method_key_does_not_fall_back_to_a_suffix_match() {
+        let raw = "Self::lib.rs::S::make";
+        let caller = "Self::lib.rs::S::run";
+        let names = HashMap::from([("make".to_owned(), vec![format!("other::{raw}")])]);
+        assert_eq!(resolve_raw_callee(raw, caller, &names), None);
+
+        let names = HashMap::from([("make".to_owned(), vec![raw.to_owned()])]);
+        assert_eq!(
+            resolve_raw_callee(raw, caller, &names),
+            Some(raw.to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn rust_relative_calls_resolve_only_in_their_lexical_scope() {
         let db_dir = tempfile::TempDir::new().unwrap();
@@ -736,6 +761,220 @@ mod tests {
                 vec![(format!("{file}::{target}"), EdgeKind::Calls)],
                 "{caller}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn parser_scope_edges_survive_persistence() {
+        let db_dir = tempfile::TempDir::new().unwrap();
+        let db_path = db_dir.path().join("t.db");
+        let store = GraphStore::open(&db_path).await.unwrap();
+        for (file, language, source) in [
+            (
+                "types.go",
+                Language::Go,
+                r#"
+                package p
+                func (*Box[T]) Run() { Visible() }
+                type Box[T any] struct{}
+                func Visible() {}
+            "#,
+            ),
+            (
+                "methods.go",
+                Language::Go,
+                r#"
+                package p
+                func (* /* pointer */ Box[T]) Start() { Visible() }
+                func _() { Visible() }
+            "#,
+            ),
+            (
+                "src/lib.rs",
+                Language::Rust,
+                r#"
+                use std::{fmt, io};
+                mod external;
+                use external::External;
+                struct S;
+                trait Contract { fn step(); fn worker(); }
+                impl S { fn unbound() {} }
+                mod nested {
+                    struct S;
+                    fn module_target() {}
+                    impl super::S {
+                        fn run() { Self::make(); self::module_target(); Self::unbound(); }
+                        fn make() {}
+                    }
+                    impl S { fn make() {} }
+                }
+                mod grouped {
+                    use super::{Contract, S};
+                    impl Contract for S {
+                        fn step() { Self::worker(); }
+                        fn worker() {}
+                    }
+                }
+                impl External { fn elsewhere() { visible(); } }
+                struct Boxed<T>(T);
+                impl Boxed<u8> {
+                    fn build() { Self::factory(); }
+                    fn factory() {}
+                }
+                mod numbers { impl super::Boxed<u16> { fn factory() {} } }
+                #[cfg(feature = "alt")]
+                impl Boxed<u32> {
+                    fn alternate() { Self::factory(); }
+                    fn factory() {}
+                }
+                #[cfg(not(feature = "alt"))]
+                impl Boxed<u32> { fn factory() {} }
+                struct Shadow;
+                trait Shadowed { fn target(); fn step(); }
+                impl Shadowed for Shadow {
+                    fn target() {}
+                    fn step() { Self::target(); }
+                }
+                impl Shadow { fn target() {} }
+                fn visible() {}
+                fn hidden() {}
+                fn outer() {
+                    use std::fs::read;
+                    fn inner() { use std::path::Path; hidden(); }
+                    let _closure = || hidden();
+                    if true { use std::time::Duration; visible(); }
+                }
+            "#,
+            ),
+            ("src/external.rs", Language::Rust, "pub struct External;"),
+            (
+                "app.py",
+                Language::Python,
+                r#"
+import os
+try:
+    import orjson as json
+except ImportError:
+    import json
+
+def visible(): pass
+def hidden(): pass
+def default(): pass
+def lambda_default(): pass
+def outer():
+    from pathlib import (Path, PurePath)
+    def inner(value=default()):
+        import typing
+        hidden()
+    deferred = lambda value=lambda_default(): hidden()
+    if True:
+        visible()
+            "#,
+            ),
+        ] {
+            let parsed = crate::parser::parse_file(source, file, language);
+            let fqns: HashSet<_> = parsed.nodes.iter().map(|node| node.fqn.as_str()).collect();
+            for source in parsed
+                .edges
+                .iter()
+                .map(|edge| &edge.from_fqn)
+                .chain(parsed.call_sites.iter().map(|(caller, _)| caller))
+            {
+                assert!(fqns.contains(source.as_str()), "missing source {source}");
+            }
+            store.index_file(file, language, 1, parsed).await.unwrap();
+        }
+        drop(store);
+        let store = GraphStore::open(&db_path).await.unwrap();
+        resolve_call_graph(&store, false).await.unwrap();
+
+        for (method, parent) in [
+            ("types.go::Box::Run", "types.go::Box"),
+            ("methods.go::Box::Start", "methods.go"),
+            ("src/lib.rs::S::run", "src/lib.rs::S"),
+            ("src/lib.rs::S::Contract::step", "src/lib.rs::S"),
+            ("src/lib.rs::Shadow::Shadowed::step", "src/lib.rs::Shadow"),
+            ("src/lib.rs::External::elsewhere", "src/lib.rs"),
+        ] {
+            let parents: Vec<_> = store
+                .callers(method)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|edge| edge.kind == EdgeKind::Contains)
+                .map(|edge| edge.from_node.fqn)
+                .collect();
+            assert_eq!(parents, [parent], "{method}");
+        }
+
+        for (caller, expected) in [
+            ("types.go::Box::Run", &["types.go::Visible"][..]),
+            ("methods.go::Box::Start", &["types.go::Visible"][..]),
+            (
+                "src/lib.rs::S::run",
+                &["src/lib.rs::S::make", "src/lib.rs::nested::module_target"][..],
+            ),
+            (
+                "src/lib.rs::S::Contract::step",
+                &["src/lib.rs::S::Contract::worker"][..],
+            ),
+            (
+                "src/lib.rs::External::elsewhere",
+                &["src/lib.rs::visible"][..],
+            ),
+            (
+                "src/lib.rs::Boxed::build",
+                &["src/lib.rs::Boxed<u8>::factory"][..],
+            ),
+            (
+                "src/lib.rs::Boxed::alternate",
+                &["src/lib.rs::Boxed<u32>::factory#1"][..],
+            ),
+            ("src/lib.rs::Shadow::Shadowed::step", &[][..]),
+            ("src/lib.rs::outer", &["src/lib.rs::visible"][..]),
+            (
+                "app.py::outer",
+                &[
+                    "app.py::default",
+                    "app.py::lambda_default",
+                    "app.py::visible",
+                ][..],
+            ),
+        ] {
+            let calls: Vec<_> = store
+                .callees(caller)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(_, kind)| *kind == EdgeKind::Calls)
+                .map(|(fqn, _)| fqn)
+                .collect();
+            assert_eq!(calls, expected, "{caller}");
+        }
+
+        for (file, expected) in [
+            (
+                "src/lib.rs",
+                &[
+                    "external::External",
+                    "std::fs::read",
+                    "std::path::Path",
+                    "std::time::Duration",
+                    "std::{fmt, io}",
+                    "super::{Contract, S}",
+                ][..],
+            ),
+            ("app.py", &["json", "orjson", "os", "pathlib", "typing"][..]),
+        ] {
+            let imports: Vec<_> = store
+                .callees(file)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(_, kind)| *kind == EdgeKind::Imports)
+                .map(|(path, _)| path)
+                .collect();
+            assert_eq!(imports, expected, "{file}");
         }
     }
 

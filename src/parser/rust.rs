@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
-use super::{field_text, node_text, parse_tree, synthetic_file_result};
+use super::{field_text, node_text, parse_tree, synthetic_file_result, walk_named};
 use crate::db::{EdgeKind, NodeKind, ParseResult, ParsedEdge, ParsedNode};
 
 /// Parses a Rust source file and extracts code symbols and structural edges.
@@ -21,7 +21,12 @@ pub fn parse_rust(source: &str, rel_path: &str) -> ParseResult {
     // Sharing one method namespace across modules that import the same type
     let mut methods = Vec::new();
     walk_block(src, root, rel_path, rel_path, &mut result, &mut methods);
-    emit_methods(src, methods, &mut result);
+    emit_methods(src, rel_path, methods, &mut result);
+    walk_named(root, |node| {
+        if node.kind() == "use_declaration" {
+            handle_use(src, node, rel_path, &mut result);
+        }
+    });
     result
 }
 
@@ -29,6 +34,7 @@ struct Method<'tree> {
     implementation: Node<'tree>,
     function: Node<'tree>,
     type_fqn: String,
+    local_type: bool,
     fqn: String,
 }
 
@@ -68,10 +74,7 @@ fn walk_block<'tree>(
                 handle_mod(src, child, file, container_fqn, result, methods);
             }
             "impl_item" => {
-                handle_impl(src, child, container_fqn, methods);
-            }
-            "use_declaration" => {
-                handle_use(src, child, file, result);
+                handle_impl(src, child, file, container_fqn, methods);
             }
             _ => {}
         }
@@ -94,7 +97,7 @@ fn handle_named_item(
     if kind == NodeKind::Fn
         && let Some(body) = node.child_by_field_name("body")
     {
-        collect_call_exprs(src, body, &fqn, &mut result.call_sites);
+        collect_call_exprs(src, body, &fqn, &|_| None, &mut result.call_sites);
     }
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
@@ -147,12 +150,20 @@ fn handle_mod<'tree>(
 fn handle_impl<'tree>(
     src: &[u8],
     node: Node<'tree>,
+    file: &str,
     container_fqn: &str,
     methods: &mut Vec<Method<'tree>>,
 ) {
-    let Some(type_fqn) = impl_type_fqn(src, node, container_fqn) else {
+    let Some(receiver) = node.child_by_field_name("type") else {
         return;
     };
+    let type_name = strip_generics(node_text(receiver, src));
+    if type_name.is_empty() {
+        return;
+    }
+    let local = local_impl_type_fqn(src, node, receiver, file, container_fqn);
+    let local_type = local.is_some();
+    let type_fqn = local.unwrap_or_else(|| make_fqn(container_fqn, &type_name));
     // Trait impls qualify method FQNs by trait so methods sharing a name across
     // impls of one type (e.g. Display::fmt vs Debug::fmt on Foo) stay distinct;
     // inherent impls keep the plain container::Type::method form
@@ -178,13 +189,14 @@ fn handle_impl<'tree>(
                 implementation: node,
                 function: child,
                 type_fqn: type_fqn.clone(),
+                local_type,
                 fqn: make_fqn(&method_prefix, name),
             });
         }
     }
 }
 
-fn emit_methods(src: &[u8], mut methods: Vec<Method<'_>>, result: &mut ParseResult) {
+fn emit_methods(src: &[u8], file: &str, mut methods: Vec<Method<'_>>, result: &mut ParseResult) {
     // Restoring generic arguments only for methods sharing the same short key
     let mut groups = HashMap::new();
     for method in &mut methods {
@@ -214,11 +226,23 @@ fn emit_methods(src: &[u8], mut methods: Vec<Method<'_>>, result: &mut ParseResu
         }
     }
 
+    // Using final method keys so exact calls survive generic and ordinal disambiguation
+    let mut by_name = HashMap::new();
+    for method in &methods {
+        by_name
+            .entry(field_text(method.function, "name", src))
+            .or_insert_with(Vec::new)
+            .push(method);
+    }
+    for method in &methods {
+        if let Some(body) = method.function.child_by_field_name("body") {
+            let self_method = |name: &str| self_method_fqn(by_name.get(name)?, method);
+            collect_call_exprs(src, body, &method.fqn, &self_method, &mut result.call_sites);
+        }
+    }
+
     for method in methods {
         let fqn = method.fqn;
-        if let Some(body) = method.function.child_by_field_name("body") {
-            collect_call_exprs(src, body, &fqn, &mut result.call_sites);
-        }
         let pos = method.function.start_position();
         result.nodes.push(ParsedNode {
             kind: NodeKind::Method,
@@ -227,68 +251,150 @@ fn emit_methods(src: &[u8], mut methods: Vec<Method<'_>>, result: &mut ParseResu
             line: pos.row as u32 + 1,
             col: pos.column as u32,
         });
-        // Containment points to the type node, not the trait-qualified prefix
+        // Falling back to the file when the receiver has no indexed declaration here
         result.edges.push(ParsedEdge {
-            from_fqn: method.type_fqn,
+            from_fqn: if method.local_type {
+                method.type_fqn
+            } else {
+                file.to_owned()
+            },
             to_fqn: fqn,
             kind: EdgeKind::Contains,
         });
     }
 }
 
+fn self_method_fqn(methods: &[&Method<'_>], caller: &Method<'_>) -> Option<String> {
+    let trait_impl = caller.implementation.child_by_field_name("trait").is_some();
+    if trait_impl && !caller.local_type {
+        return None;
+    }
+    // Rejecting trait calls when a competing same-type method could override dispatch
+    let mut candidates = methods.iter().filter(|method| {
+        method.implementation == caller.implementation
+            || (trait_impl && method.type_fqn == caller.type_fqn)
+    });
+    let target = candidates.next()?;
+    (target.implementation == caller.implementation && candidates.next().is_none())
+        .then(|| target.fqn.clone())
+}
+
 fn qualified_method_fqn(src: &[u8], method: &Method<'_>) -> String {
-    let receiver = field_text(method.implementation, "type", src);
+    let receiver = method.implementation.child_by_field_name("type").unwrap();
     let trait_name = field_text(method.implementation, "trait", src);
     let name = field_text(method.function, "name", src);
 
-    // Preserving whitespace in the resolved file path, not in generic arguments
-    let scope = method
-        .type_fqn
-        .strip_suffix(&strip_generics(receiver))
-        .expect("impl_type_fqn ends with the base receiver");
-    let mut prefix = if trait_name.is_empty() {
-        receiver.to_owned()
+    // Restoring receiver arguments without restoring the lexical path or changing file whitespace
+    let (scope, spelling) = if method.local_type {
+        (
+            method.type_fqn.as_str(),
+            field_text(receiver, "type_arguments", src),
+        )
     } else {
-        make_fqn(receiver, trait_name)
+        let raw = node_text(receiver, src);
+        let scope = method
+            .type_fqn
+            .strip_suffix(&strip_generics(raw))
+            .expect("fallback type FQN ends with the base receiver");
+        (scope, raw)
     };
-    prefix.retain(|ch| !ch.is_whitespace());
-    format!("{scope}{prefix}::{name}")
+    let mut prefix = scope.to_owned();
+    prefix.extend(spelling.chars().filter(|ch| !ch.is_whitespace()));
+    if !trait_name.is_empty() {
+        prefix.push_str("::");
+        prefix.extend(trait_name.chars().filter(|ch| !ch.is_whitespace()));
+    }
+    make_fqn(&prefix, name)
 }
 
-fn impl_type_fqn(src: &[u8], node: Node<'_>, container_fqn: &str) -> Option<String> {
-    let type_name = strip_generics(field_text(node, "type", src));
-    if type_name.is_empty() {
-        return None;
-    }
-    let parent = node.parent()?;
-    let mut cursor = parent.walk();
-    let mut imported_scope = None;
-    // Checking every sibling so forward local declarations outrank parent imports
-    for child in parent.named_children(&mut cursor) {
-        if matches!(child.kind(), "struct_item" | "enum_item" | "type_item")
-            && field_text(child, "name", src) == type_name
-        {
-            return Some(make_fqn(container_fqn, &type_name));
+fn local_impl_type_fqn(
+    src: &[u8],
+    implementation: Node<'_>,
+    receiver: Node<'_>,
+    file: &str,
+    container_fqn: &str,
+) -> Option<String> {
+    let receiver = if receiver.kind() == "generic_type" {
+        receiver.child_by_field_name("type")?
+    } else {
+        receiver
+    };
+    let body = implementation.parent()?;
+    let (name, path) = match receiver.kind() {
+        "scoped_type_identifier" => (
+            field_text(receiver, "name", src),
+            receiver.child_by_field_name("path")?,
+        ),
+        "type_identifier" => {
+            let name = node_text(receiver, src);
+            if declares_type(src, body, name) {
+                return Some(make_fqn(container_fqn, name));
+            }
+            // Checking only explicit imports at impl scope, without chasing reexports
+            let mut cursor = body.walk();
+            let mut imports = body
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "use_declaration")
+                .filter_map(|child| {
+                    impl_use_scope(src, child.child_by_field_name("argument")?, name)
+                });
+            let path = imports.next()?;
+            if imports.next().is_some() {
+                return None;
+            }
+            (name, path)
         }
-        if child.kind() == "use_declaration"
-            && let Some(path) = child.child_by_field_name("argument")
-            && path.kind() == "scoped_identifier"
-            && field_text(path, "name", src) == type_name
-        {
-            let scope = field_text(path, "path", src);
-            if scope == "super" || scope == "crate" {
-                imported_scope = Some(scope);
+        _ => return None,
+    };
+
+    let (target_body, target_fqn) = match path.kind() {
+        "self" => (body, container_fqn),
+        "super" => {
+            let parent = parent_module(body.parent()?)?;
+            (
+                parent.child_by_field_name("body").unwrap_or(parent),
+                container_fqn.rsplit_once("::")?.0,
+            )
+        }
+        "crate" if matches!(file, "lib.rs" | "main.rs" | "src/lib.rs" | "src/main.rs") => {
+            let mut root = body;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            (root, file)
+        }
+        _ => return None,
+    };
+    declares_type(src, target_body, name).then(|| make_fqn(target_fqn, name))
+}
+
+fn declares_type(src: &[u8], body: Node<'_>, name: &str) -> bool {
+    if name.is_empty() || name == "_" {
+        return false;
+    }
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor).any(|child| {
+        matches!(child.kind(), "struct_item" | "enum_item" | "type_item")
+            && field_text(child, "name", src) == name
+    })
+}
+
+fn impl_use_scope<'tree>(src: &[u8], argument: Node<'tree>, name: &str) -> Option<Node<'tree>> {
+    match argument.kind() {
+        "scoped_identifier" if field_text(argument, "name", src) == name => {}
+        "scoped_use_list" => {
+            let list = argument.child_by_field_name("list")?;
+            let mut cursor = list.walk();
+            if !list
+                .named_children(&mut cursor)
+                .any(|item| item.kind() == "identifier" && node_text(item, src) == name)
+            {
+                return None;
             }
         }
+        _ => return None,
     }
-    let container = match imported_scope {
-        Some("super") => container_fqn
-            .rsplit_once("::")
-            .map_or(container_fqn, |(parent, _)| parent),
-        Some("crate") => container_fqn.split("::").next().unwrap_or(container_fqn),
-        _ => container_fqn,
-    };
-    Some(make_fqn(container, &type_name))
+    argument.child_by_field_name("path")
 }
 
 fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
@@ -308,8 +414,8 @@ fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) 
 /// Extracts call sites from a Rust source file.
 ///
 /// Returns (caller_fqn, callee) pairs for calls inside function or method
-/// bodies. Direct `self::` and `super::` calls use same-file function FQNs
-/// when known; other callee names retain their existing heuristic form.
+/// bodies. Direct `self::`, `super::`, and `Self::` calls use exact FQNs
+/// when known; other supported calls retain their heuristic form.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
     parse_rust(source, rel_path).call_sites
 }
@@ -319,12 +425,14 @@ fn collect_call_exprs(
     src: &[u8],
     node: Node<'_>,
     caller_fqn: &str,
+    self_method: &impl Fn(&str) -> Option<String>,
     sites: &mut Vec<(String, String)>,
 ) {
     match node.kind() {
+        "function_item" | "closure_expression" => return,
         "call_expression" => {
             if let Some(func) = node.child_by_field_name("function")
-                && let Some(raw) = rust_callee_name(src, func, caller_fqn)
+                && let Some(raw) = rust_callee_name(src, func, caller_fqn, self_method)
             {
                 sites.push((caller_fqn.to_owned(), raw));
             }
@@ -341,12 +449,17 @@ fn collect_call_exprs(
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_call_exprs(src, child, caller_fqn, sites);
+        collect_call_exprs(src, child, caller_fqn, self_method, sites);
     }
 }
 
 /// Extracts the callee name from a function expression in a call_expression node.
-fn rust_callee_name(src: &[u8], func: Node<'_>, caller_fqn: &str) -> Option<String> {
+fn rust_callee_name(
+    src: &[u8],
+    func: Node<'_>,
+    caller_fqn: &str,
+    self_method: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     match func.kind() {
         "identifier" => {
             let name = node_text(func, src);
@@ -357,11 +470,14 @@ fn rust_callee_name(src: &[u8], func: Node<'_>, caller_fqn: &str) -> Option<Stri
             }
         }
         "scoped_identifier" => {
-            if let Some(path) = func.child_by_field_name("path")
-                && matches!(path.kind(), "self" | "super")
-            {
-                let (file, _) = caller_fqn.split_once("::")?;
-                return relative_function_fqn(src, func, file, path.kind() == "super");
+            if let Some(path) = func.child_by_field_name("path") {
+                if matches!(path.kind(), "self" | "super") {
+                    let (file, _) = caller_fqn.split_once("::")?;
+                    return relative_function_fqn(src, func, file, path.kind() == "super");
+                }
+                if node_text(path, src) == "Self" {
+                    return self_method(field_text(func, "name", src));
+                }
             }
             // Returning the full text for container-hint disambiguation (e.g. "Type::method")
             let text = node_text(func, src);
@@ -380,7 +496,7 @@ fn rust_callee_name(src: &[u8], func: Node<'_>, caller_fqn: &str) -> Option<Stri
         "generic_function" => {
             // foo::<T>() -> recurse into the inner function node
             func.child_by_field_name("function")
-                .and_then(|f| rust_callee_name(src, f, caller_fqn))
+                .and_then(|f| rust_callee_name(src, f, caller_fqn, self_method))
         }
         _ => None,
     }
