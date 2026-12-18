@@ -46,14 +46,24 @@ pub async fn scan_project(
     force: bool,
 ) -> Result<bool> {
     let relative = walk_root.strip_prefix(project_root)?;
-    scan_paths(
+    let scan = scan_paths(
         project_root,
         store,
         HashSet::from([relative.to_owned()]),
         false,
         force,
     )
-    .await
+    .await?;
+    if !scan.failed.is_empty() || !scan.walk_complete {
+        bail!("index scan incomplete; unreadable or unseen files may retain stale entries");
+    }
+    Ok(scan.changed)
+}
+
+pub(super) struct ScanReport {
+    changed: bool,
+    pub(super) failed: HashSet<PathBuf>,
+    pub(super) walk_complete: bool,
 }
 
 /// Scans relative paths using the project's ignore rules, optionally reconciling the full tree.
@@ -64,7 +74,7 @@ pub(super) async fn scan_paths(
     paths: HashSet<PathBuf>,
     reconcile_all: bool,
     force: bool,
-) -> Result<bool> {
+) -> Result<ScanReport> {
     tracing::info!(project_root = %project_root.display(), "starting project scan");
     let indexed_mtimes = store.indexed_file_mtimes().await?;
     let reconcile_all = reconcile_all || paths.contains(Path::new(""));
@@ -84,7 +94,7 @@ pub(super) async fn scan_paths(
         let mut seen = HashSet::new();
         let mut skipped = 0usize;
         let mut walk_complete = true;
-        let mut failed = false;
+        let mut failed = HashSet::new();
         let parents: HashSet<_> = paths.iter().flat_map(|path| path.ancestors().skip(1)).map(Path::to_path_buf).collect();
         let filter_root = root.clone();
         let filter_paths = paths.clone();
@@ -140,7 +150,7 @@ pub(super) async fn scan_paths(
             let mtime = match entry.metadata().map_err(anyhow::Error::from).and_then(metadata_mtime) {
                 Ok(m) => m,
                 Err(e) => {
-                    failed = true;
+                    failed.insert(relative.to_owned());
                     tracing::warn!(file = %rel, error = %e, "mtime read failed; retaining index entry");
                     continue;
                 }
@@ -170,27 +180,33 @@ pub(super) async fn scan_paths(
         let store = Arc::clone(store);
         let root_dir = Arc::clone(&root_dir);
         tasks.spawn(async move {
-            let result = index_one(&root_dir, path, &rel, lang, &store).await;
-            (rel, result)
+            let result = index_one(&root_dir, path.clone(), &rel, lang, &store).await;
+            (path, result)
         });
         if tasks.len() >= max_in_flight {
-            failed |= !collect_scan_task(&mut tasks, &mut indexed).await;
+            collect_scan_task(&mut tasks, &mut indexed, &mut failed).await;
         }
     }
 
     while !tasks.is_empty() {
-        failed |= !collect_scan_task(&mut tasks, &mut indexed).await;
+        collect_scan_task(&mut tasks, &mut indexed, &mut failed).await;
     }
 
     // Removing unseen indexed files only after complete traversal
     let mut removed = 0usize;
     if walk_complete {
         for rel in unseen {
-            store.delete_file(&rel).await?;
-            removed += 1;
+            if let Err(error) = store.delete_file(&rel).await {
+                tracing::warn!(file = %rel, %error, "index removal failed");
+                failed.insert(PathBuf::from(rel));
+            } else {
+                removed += 1;
+            }
         }
     } else {
         tracing::warn!(project_root = %project_root.display(), "skipping index pruning because traversal was incomplete; unseen indexed files retained");
+        // Preserving forced retries for same-mtime edits hidden by a walk error
+        failed.extend(unseen.into_iter().map(PathBuf::from));
     }
 
     tracing::info!(
@@ -200,10 +216,11 @@ pub(super) async fn scan_paths(
         walk_complete,
         "project scan finished"
     );
-    if failed || !walk_complete {
-        bail!("index scan incomplete; unreadable or unseen files may retain stale entries");
-    }
-    Ok(indexed > 0 || removed > 0)
+    Ok(ScanReport {
+        changed: indexed > 0 || removed > 0,
+        failed,
+        walk_complete,
+    })
 }
 
 fn in_scope(path: &Path, paths: &HashSet<PathBuf>) -> bool {
@@ -279,26 +296,25 @@ fn metadata_mtime(meta: Metadata) -> Result<i64> {
 }
 
 async fn collect_scan_task(
-    tasks: &mut JoinSet<(String, Result<(usize, usize)>)>,
+    tasks: &mut JoinSet<(PathBuf, Result<(usize, usize)>)>,
     indexed: &mut usize,
-) -> bool {
-    let Some(joined) = tasks.join_next().await else {
-        return true;
-    };
-    match joined {
-        Ok((rel, Ok((nodes, edges)))) => {
-            tracing::debug!(file = %rel, nodes, edges, "indexed");
+    failed: &mut HashSet<PathBuf>,
+) {
+    match tasks.join_next().await {
+        Some(Ok((path, Ok((nodes, edges))))) => {
+            tracing::debug!(file = %path.display(), nodes, edges, "indexed");
             *indexed += 1;
-            true
         }
-        Ok((rel, Err(error))) => {
-            tracing::warn!(file = %rel, error = %error, "index failed");
-            false
+        Some(Ok((path, Err(error)))) => {
+            tracing::warn!(file = %path.display(), %error, "index failed");
+            failed.insert(path);
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "index task failed");
-            false
+        Some(Err(error)) => {
+            // A lost task has no path, so only a full retry is safe
+            tracing::warn!(%error, "index task failed");
+            failed.insert(PathBuf::new());
         }
+        None => {}
     }
 }
 

@@ -17,6 +17,7 @@ use crate::{parser, worker::ProjectHandle};
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 type Events = mpsc::UnboundedReceiver<notify::Result<Event>>;
 
@@ -37,6 +38,7 @@ pub(crate) async fn watch_loop(root: PathBuf, project: Weak<ProjectHandle>, mut 
     let mut paths = HashSet::new();
     let mut reconcile_all = false;
     let mut retry_calls = false;
+    let mut retry_delay = RETRY_DELAY;
     let mut deadline = Instant::now();
     loop {
         tokio::select! {
@@ -78,16 +80,16 @@ pub(crate) async fn watch_loop(root: PathBuf, project: Weak<ProjectHandle>, mut 
                     }
                 }
             }
-            _ = tokio::time::sleep_until(deadline), if !paths.is_empty() || retry_calls => {
+            _ = tokio::time::sleep_until(deadline), if !paths.is_empty() || reconcile_all || retry_calls => {
                 // Keeping the registry entry and writer lock alive only during a batch
                 let Some(handle) = project.upgrade() else { break };
                 let _maintenance = handle.maintenance().lock().await;
                 let store = handle.store();
-                if !paths.is_empty() {
+                if !paths.is_empty() || reconcile_all {
                     match project::scan_paths(&root, store, paths.clone(), reconcile_all, true).await {
-                        Ok(_) => {
-                            paths.clear();
-                            reconcile_all = false;
+                        Ok(scan) => {
+                            paths = scan.failed;
+                            reconcile_all = !scan.walk_complete;
                         }
                         Err(error) => tracing::warn!(error = %format_args!("{error:#}"), "watcher scan failed; will retry"),
                     }
@@ -98,7 +100,12 @@ pub(crate) async fn watch_loop(root: PathBuf, project: Weak<ProjectHandle>, mut 
                 } else {
                     false
                 };
-                deadline = Instant::now() + RETRY_DELAY;
+                deadline = Instant::now() + retry_delay;
+                retry_delay = if paths.is_empty() && !reconcile_all && !retry_calls {
+                    RETRY_DELAY
+                } else {
+                    (retry_delay * 2).min(MAX_RETRY_DELAY)
+                };
             }
         }
     }
@@ -229,6 +236,49 @@ mod tests {
         tx.send(Err(notify::Error::generic("test backend error")))
             .unwrap();
         wait_for_files(&store, &["missed.rs", "late.rs"]).await;
+    }
+
+    #[tokio::test]
+    async fn rescan_retries_only_failed_files_even_with_unchanged_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let (handle, tx) = start_watcher(&root, &dir.path().join("graph.db")).await;
+        let store = handle.store();
+        let legacy = root.join("legacy.py");
+        fs::write(&legacy, "def old(): pass").unwrap();
+        let mtime = legacy.metadata().unwrap().modified().unwrap();
+        project::scan_project(&root, &root, store, false)
+            .await
+            .unwrap();
+        let rewrite = |bytes: &[u8]| {
+            fs::write(&legacy, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&legacy)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+        };
+        rewrite(&[0xff]);
+        fs::write(root.join("app.rs"), "fn healthy() {}").unwrap();
+        send_event(&tx, EventKind::Any, &root);
+        wait_for_files(store, &["legacy.py", "app.rs"]).await;
+
+        // Repairing without a new event after the failed batch finishes
+        let batch = handle.maintenance().lock().await;
+        let healthy = store.file_symbols("app.rs").await.unwrap()[0].id;
+        rewrite(b"def repaired(): pass");
+        drop(batch);
+        tokio::time::timeout(RETRY_DELAY + Duration::from_secs(4), async {
+            while store.file_symbols("legacy.py").await.unwrap()[0].fqn != "legacy.py::repaired" {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("same-mtime repair was not retried");
+        let _batch = handle.maintenance().lock().await;
+        assert_eq!(store.file_symbols("app.rs").await.unwrap()[0].id, healthy);
     }
 
     #[tokio::test]
