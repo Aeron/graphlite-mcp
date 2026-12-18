@@ -43,64 +43,33 @@ pub(super) async fn get_node_by_fqn(conn: &libsql::Connection, fqn: &str) -> Res
     }
 }
 
-/// Fetches a single node by database identifier, returning None when not found.
-pub(super) async fn get_node_by_id(conn: &libsql::Connection, id: i64) -> Result<Option<Node>> {
-    let mut rows = conn
-        .query(
-            "select id, kind, fqn, line
-             from nodes where id = ? limit 1",
-            libsql::params_from_iter([Value::Integer(id)]),
-        )
-        .await?;
-    match rows.next().await? {
-        Some(row) => Ok(Some(parse_node_row(&row)?)),
-        None => Ok(None),
-    }
-}
+const EDGE_LIST_LIMIT: usize = 250;
 
-/// Fetches all outgoing edges from a node identifier.
-///
-/// Returns (to_fqn, kind) pairs.
-pub(super) async fn get_edges_from(
+/// Reads one extra row to distinguish an exact fit from a truncated list.
+pub(super) async fn read_edge_list<T>(
     conn: &libsql::Connection,
-    from_id: i64,
-) -> Result<Vec<(String, EdgeKind)>> {
+    sql: &str,
+    fqn: &str,
+    kind: Option<EdgeKind>,
+    parse: impl Fn(&libsql::Row) -> Result<T>,
+) -> Result<super::types::EdgeList<T>> {
     let mut rows = conn
         .query(
-            "select to_fqn, kind from edges where from_id = ?",
-            libsql::params_from_iter([Value::Integer(from_id)]),
+            sql,
+            libsql::params![
+                fqn,
+                kind.map(|kind| kind.to_string()),
+                EDGE_LIST_LIMIT as i64 + 1
+            ],
         )
         .await?;
-    let mut out = Vec::new();
+    let mut result = super::types::EdgeList::default();
     while let Some(row) = rows.next().await? {
-        let to_fqn: String = row.get(0)?;
-        let kind_str: String = row.get(1)?;
-        out.push((to_fqn, parse_edge_kind(&kind_str)?));
+        if result.rows.len() == EDGE_LIST_LIMIT {
+            result.truncated = true;
+            break;
+        }
+        result.rows.push(parse(&row)?);
     }
-    Ok(out)
-}
-
-/// Fetches all incoming edges targeting a FQN.
-///
-/// Returns (from_id, from_fqn, kind) tuples.
-pub(super) async fn get_edges_to(
-    conn: &libsql::Connection,
-    to_fqn: &str,
-) -> Result<Vec<(i64, String, EdgeKind)>> {
-    let mut rows = conn
-        .query(
-            "select n.id, n.fqn, e.kind from edges e
-             join nodes n on n.id = e.from_id
-             where e.to_fqn = ?",
-            libsql::params_from_iter([Value::Text(to_fqn.to_owned())]),
-        )
-        .await?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().await? {
-        let from_id: i64 = row.get(0)?;
-        let from_fqn: String = row.get(1)?;
-        let kind_str: String = row.get(2)?;
-        out.push((from_id, from_fqn, parse_edge_kind(&kind_str)?));
-    }
-    Ok(out)
+    Ok(result)
 }

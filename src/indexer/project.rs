@@ -757,7 +757,11 @@ mod tests {
             ("outer::inner::call_parent", "outer::target"),
         ] {
             assert_eq!(
-                store.callees(&format!("{file}::{caller}")).await.unwrap(),
+                store
+                    .callees(&format!("{file}::{caller}"))
+                    .await
+                    .unwrap()
+                    .rows,
                 vec![(format!("{file}::{target}"), EdgeKind::Calls)],
                 "{caller}"
             );
@@ -900,6 +904,7 @@ def outer():
                 .callers(method)
                 .await
                 .unwrap()
+                .rows
                 .into_iter()
                 .filter(|edge| edge.kind == EdgeKind::Contains)
                 .map(|edge| edge.from_node.fqn)
@@ -945,6 +950,7 @@ def outer():
                 .callees(caller)
                 .await
                 .unwrap()
+                .rows
                 .into_iter()
                 .filter(|(_, kind)| *kind == EdgeKind::Calls)
                 .map(|(fqn, _)| fqn)
@@ -970,6 +976,7 @@ def outer():
                 .callees(file)
                 .await
                 .unwrap()
+                .rows
                 .into_iter()
                 .filter(|(_, kind)| *kind == EdgeKind::Imports)
                 .map(|(path, _)| path)
@@ -1010,7 +1017,7 @@ def outer():
 
         let callees = store.callees("src/lib.rs::caller").await.unwrap();
         assert_eq!(
-            callees,
+            callees.rows,
             vec![("src/lib.rs::target".to_owned(), EdgeKind::Calls)]
         );
     }

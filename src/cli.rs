@@ -159,21 +159,21 @@ async fn file_symbols(
 
 async fn callers(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
     let (_, Some(store)) = open_store(config).await? else {
-        return write_value(format, json!([]));
+        return write_value(format, callers_json(&Default::default()));
     };
     write_value(format, callers_json(&store.callers(&args.fqn).await?))
 }
 
 async fn callees(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {
     let (_, Some(store)) = open_store(config).await? else {
-        return write_value(format, json!([]));
+        return write_value(format, callees_json(&Default::default()));
     };
     write_value(format, callees_json(&store.callees(&args.fqn).await?))
 }
 
 async fn neighbors(config: &Config, format: OutputFormat, args: NeighborsParams) -> Result<()> {
     let (_, Some(store)) = open_store(config).await? else {
-        return write_value(format, json!({ "outgoing": [], "incoming": [] }));
+        return write_value(format, neighbors_json(&Default::default()));
     };
     write_value(
         format,
@@ -185,7 +185,7 @@ async fn traverse(config: &Config, format: OutputFormat, args: TraverseParams) -
     let direction = args.direction.unwrap_or_default();
     let depth = args.depth.unwrap_or(2).clamp(1, 5) as u32;
     let (_, Some(store)) = open_store(config).await? else {
-        return write_value(format, json!({ "nodes": [], "edges": [] }));
+        return write_value(format, traverse_json(&Default::default()));
     };
     write_value(
         format,

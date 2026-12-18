@@ -446,7 +446,7 @@ fn partial_index_publishes_calls_even_on_retry() {
         assert_eq!(response["result"]["isError"], true, "{response}");
         assert!(response.to_string().contains("index scan incomplete"));
         let calls = call(&mut server, "graph_callees", json!({"fqn": "a.rs::caller"}));
-        assert_eq!(calls[0]["to_fqn"], "a.rs::second");
+        assert_eq!(calls["callees"][0]["to_fqn"], "a.rs::second");
     }
     server.shutdown();
 }
@@ -564,6 +564,78 @@ fn file_symbols_share_normalized_path_and_keep_scope() {
     assert_eq!(call(6, "graph_find", json!({"name": "run"}))[0]["fqn"], fqn);
     server.shutdown();
     assert_eq!(cli_file_symbols(), listing);
+}
+
+#[test]
+fn cli_and_mcp_report_navigation_truncation() {
+    use std::fmt::Write;
+
+    let project = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir_in("/tmp").unwrap();
+    let mut source = String::from("fn target() {}\n");
+    for i in 0..250 {
+        writeln!(source, "fn caller{i:03}() {{ target(); }}").unwrap();
+    }
+    fs::write(project.path().join("wide.rs"), source).unwrap();
+    let cli = |args: &[&str]| {
+        let output = fixture_command()
+            .args(["tool", "--format", "json", "--project-path"])
+            .arg(project.path())
+            .arg("--db-dir")
+            .arg(db.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let target = "wide.rs::target";
+    assert_eq!(
+        cli(&["callers", target]),
+        json!({"callers": [], "truncated": false})
+    );
+
+    let mut server = ServerProcess::start(project.path(), db.path(), &db.path().join("wide.log"));
+    server.initialize();
+    call(&mut server, "graph_index", json!({}));
+    for (tool, mcp, fqn) in [
+        ("callers", "graph_callers", target),
+        ("callees", "graph_callees", "wide.rs"),
+    ] {
+        let listing = call(&mut server, mcp, json!({"fqn": fqn}));
+        assert_eq!(listing[tool].as_array().unwrap().len(), 250);
+        assert_eq!(listing["truncated"], true);
+        assert_eq!(cli(&[tool, fqn]), listing);
+    }
+    let neighbors = call(&mut server, "graph_neighbors", json!({"fqn": target}));
+    assert_eq!(neighbors["incoming_truncated"], true);
+    assert_eq!(neighbors["outgoing_truncated"], false);
+    assert_eq!(cli(&["neighbors", target]), neighbors);
+    let filtered = call(
+        &mut server,
+        "graph_neighbors",
+        json!({"fqn": target, "kind": "calls"}),
+    );
+    assert_eq!(filtered["incoming"].as_array().unwrap().len(), 250);
+    assert_eq!(filtered["incoming_truncated"], false);
+
+    let traversal = call(
+        &mut server,
+        "graph_traverse",
+        json!({"fqn": target, "direction": "in"}),
+    );
+    let nodes = traversal["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 250);
+    assert_eq!(nodes[0]["depth"], 0);
+    assert!(nodes[1..].iter().all(|node| node["depth"] == 1));
+    assert_eq!(traversal["edges"].as_array().unwrap().len(), 249);
+    assert_eq!(traversal["truncated"], true);
+    assert_eq!(cli(&["traverse", target, "--direction", "in"]), traversal);
+    server.shutdown();
 }
 
 #[test]

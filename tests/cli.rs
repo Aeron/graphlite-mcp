@@ -184,7 +184,7 @@ fn forced_index_repairs_same_timestamp_edits() {
     run(&["index", "main.rs", "--force"]);
     assert_eq!(run(&["find", "after"])[0]["fqn"], "main.rs::after");
     assert_eq!(
-        run(&["callees", "main.rs::caller"])[0]["to_fqn"],
+        run(&["callees", "main.rs::caller"])["callees"][0]["to_fqn"],
         "main.rs::after"
     );
 }
@@ -215,7 +215,7 @@ fn partial_index_publishes_calls_even_on_retry() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("index scan incomplete"));
         let output = run(&["callees", "a.rs::caller"]);
         let calls: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(calls[0]["to_fqn"], "a.rs::second");
+        assert_eq!(calls["callees"][0]["to_fqn"], "a.rs::second");
     }
 }
 

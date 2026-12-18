@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     io::ErrorKind,
     os::unix::fs::OpenOptionsExt,
@@ -12,14 +12,11 @@ use libsql::{Builder, Connection, Database, OpenFlags, Value};
 use tokio::sync::Mutex;
 
 use super::{
-    helpers::{
-        get_edges_from, get_edges_to, get_node_by_fqn, get_node_by_id, parse_edge_kind,
-        parse_node_row,
-    },
+    helpers::{get_node_by_fqn, parse_edge_kind, parse_node_row, read_edge_list},
     migrations,
     types::{
-        EdgeKind, EdgeWithNode, GraphStats, Language, Neighbors, Node, NodeKind, NodeWithDegree,
-        ParseResult, TraverseDir, TraverseNode, TraverseResult,
+        EdgeKind, EdgeList, EdgeWithNode, GraphStats, Language, Neighbors, Node, NodeKind,
+        NodeWithDegree, ParseResult, TraverseDir, TraverseNode, TraverseResult,
     },
 };
 
@@ -27,6 +24,8 @@ use super::{
 // connection this store opens (including two separate graphlite
 // processes pointed at the same project database)
 const BUSY_TIMEOUT_SECS: u64 = 30;
+const TRAVERSE_NODE_LIMIT: usize = 250;
+const TRAVERSE_EDGE_LIMIT: usize = 500;
 
 /// Checks for a regular file without following symlinks.
 fn regular_file_exists(path: &Path) -> Result<bool> {
@@ -334,105 +333,64 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Returns nodes that have an edge pointing to `fqn` (callers and importers).
-    pub async fn callers(&self, fqn: &str) -> Result<Vec<EdgeWithNode>> {
-        let conn = &self.read_conn;
-        let mut rows = conn
-            .query(
-                "select n.id, n.kind, n.fqn, n.line, e.kind
-                 from edges e
-                 join nodes n on n.id = e.from_id
-                 where e.to_fqn = ?
-                 order by n.file, n.line",
-                libsql::params_from_iter([Value::Text(fqn.to_owned())]),
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let from_node = parse_node_row(&row)?;
-            let kind_str: String = row.get(4)?;
-            out.push(EdgeWithNode {
-                from_node,
-                kind: parse_edge_kind(&kind_str)?,
-            });
-        }
-        Ok(out)
+    /// Returns a bounded list of edges pointing to `fqn` (callers and importers).
+    pub async fn callers(&self, fqn: &str) -> Result<EdgeList<EdgeWithNode>> {
+        Self::incoming_edges(&self.read_conn, fqn, None).await
     }
 
-    /// Returns all outgoing edges from the node with the given FQN.
-    pub async fn callees(&self, fqn: &str) -> Result<Vec<(String, EdgeKind)>> {
-        let conn = &self.read_conn;
-        let mut rows = conn
-            .query(
-                "select e.to_fqn, e.kind
-                 from edges e
-                 join nodes n on n.id = e.from_id
-                 where n.fqn = ?
-                 order by e.kind, e.to_fqn",
-                libsql::params_from_iter([Value::Text(fqn.to_owned())]),
-            )
-            .await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let to_fqn: String = row.get(0)?;
-            let kind_str: String = row.get(1)?;
-            out.push((to_fqn, parse_edge_kind(&kind_str)?));
-        }
-        Ok(out)
+    /// Returns a bounded list of outgoing edges from the node with the given FQN.
+    pub async fn callees(&self, fqn: &str) -> Result<EdgeList<(String, EdgeKind)>> {
+        Self::outgoing_edges(&self.read_conn, fqn, None).await
     }
 
-    /// Returns immediate in/out neighbors of the node identified by `fqn`.
-    pub async fn neighbors(&self, fqn: &str, kind_filter: Option<EdgeKind>) -> Result<Neighbors> {
+    /// Returns immediate in/out neighbors from the same graph snapshot.
+    pub async fn neighbors(&self, fqn: &str, kind: Option<EdgeKind>) -> Result<Neighbors> {
         let tx = self.read_transaction().await?;
-        let conn = &tx;
+        Ok(Neighbors {
+            outgoing: Self::outgoing_edges(&tx, fqn, kind).await?,
+            incoming: Self::incoming_edges(&tx, fqn, kind).await?,
+        })
+    }
 
-        // Collecting outgoing edges (to_fqn may be unresolved/external)
-        let mut out_params = vec![Value::Text(fqn.to_owned())];
-        let out_sql = if let Some(kf) = kind_filter {
-            out_params.push(Value::Text(kf.to_string()));
-            "select e.to_fqn, e.kind from edges e
-             join nodes n on n.id = e.from_id
-             where n.fqn = ? and e.kind = ? order by e.kind"
-        } else {
-            "select e.to_fqn, e.kind from edges e
-             join nodes n on n.id = e.from_id
-             where n.fqn = ? order by e.kind"
-        };
-        let mut rows = conn
-            .query(out_sql, libsql::params_from_iter(out_params))
-            .await?;
-        let mut outgoing: Vec<(String, EdgeKind)> = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let to_fqn: String = row.get(0)?;
-            let kind_str: String = row.get(1)?;
-            outgoing.push((to_fqn, parse_edge_kind(&kind_str)?));
-        }
-
-        // Collecting incoming edges (only from nodes in our graph)
-        let mut in_params = vec![Value::Text(fqn.to_owned())];
-        let in_sql = if let Some(kf) = kind_filter {
-            in_params.push(Value::Text(kf.to_string()));
+    async fn incoming_edges(
+        conn: &Connection,
+        fqn: &str,
+        kind: Option<EdgeKind>,
+    ) -> Result<EdgeList<EdgeWithNode>> {
+        read_edge_list(
+            conn,
             "select n.id, n.kind, n.fqn, n.line, e.kind
-             from edges e
-             join nodes n on n.id = e.from_id
-             where e.to_fqn = ? and e.kind = ? order by n.file, n.line"
-        } else {
-            "select n.id, n.kind, n.fqn, n.line, e.kind
-             from edges e
-             join nodes n on n.id = e.from_id
-             where e.to_fqn = ? order by n.file, n.line"
-        };
-        let mut rows = conn
-            .query(in_sql, libsql::params_from_iter(in_params))
-            .await?;
-        let mut incoming: Vec<(Node, EdgeKind)> = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let node = parse_node_row(&row)?;
-            let kind_str: String = row.get(4)?;
-            incoming.push((node, parse_edge_kind(&kind_str)?));
-        }
+             from edges e join nodes n on n.id = e.from_id
+             where e.to_fqn = ?1 and (?2 is null or e.kind = ?2)
+             order by n.file, n.line, n.fqn, e.kind limit ?3",
+            fqn,
+            kind,
+            |row| {
+                Ok(EdgeWithNode {
+                    from_node: parse_node_row(row)?,
+                    kind: parse_edge_kind(&row.get::<String>(4)?)?,
+                })
+            },
+        )
+        .await
+    }
 
-        Ok(Neighbors { outgoing, incoming })
+    async fn outgoing_edges(
+        conn: &Connection,
+        fqn: &str,
+        kind: Option<EdgeKind>,
+    ) -> Result<EdgeList<(String, EdgeKind)>> {
+        read_edge_list(
+            conn,
+            "select e.to_fqn, e.kind
+             from edges e join nodes n on n.id = e.from_id
+             where n.fqn = ?1 and (?2 is null or e.kind = ?2)
+             order by e.kind, e.to_fqn limit ?3",
+            fqn,
+            kind,
+            |row| Ok((row.get(0)?, parse_edge_kind(&row.get::<String>(1)?)?)),
+        )
+        .await
     }
 
     /// Runs BFS from the node with FQN `start_fqn`, up to `max_depth` hops.
@@ -445,74 +403,91 @@ impl GraphStore {
         max_depth: u32,
     ) -> Result<TraverseResult> {
         let tx = self.read_transaction().await?;
-        let conn = &tx;
-        let max_depth = max_depth.min(5);
-
-        let Some(start) = get_node_by_fqn(conn, start_fqn).await? else {
-            return Ok(TraverseResult {
-                nodes: vec![],
-                edges: vec![],
-            });
+        let Some(start) = get_node_by_fqn(&tx, start_fqn).await? else {
+            return Ok(TraverseResult::default());
+        };
+        let mut visited = HashSet::from([start.id]);
+        let mut seen_edges = HashSet::new();
+        let mut result = TraverseResult {
+            nodes: vec![TraverseNode {
+                node: start,
+                depth: 0,
+            }],
+            ..Default::default()
         };
 
-        let mut visited: HashSet<i64> = HashSet::new();
-        let mut queue: VecDeque<(i64, String, u32)> = VecDeque::new();
-        visited.insert(start.id);
-        queue.push_back((start.id, start.fqn.clone(), 0));
-
-        let mut result_nodes: Vec<TraverseNode> = vec![TraverseNode {
-            node: start,
-            depth: 0,
-        }];
-        let mut result_edges: Vec<(String, String, EdgeKind)> = vec![];
-
-        while let Some((id, fqn, depth)) = queue.pop_front() {
-            if depth >= max_depth {
-                continue;
+        // Using discovery order as the BFS queue, with no second copy of each FQN
+        let mut index = 0;
+        while let Some(current) = result.nodes.get(index) {
+            let (id, depth) = (current.node.id, current.depth);
+            if depth >= max_depth.min(5) {
+                break;
             }
-
-            if matches!(direction, TraverseDir::Out | TraverseDir::Both) {
-                let out_edges = get_edges_from(conn, id).await?;
-                for (to_fqn, kind) in out_edges {
-                    result_edges.push((fqn.clone(), to_fqn.clone(), kind));
-                    if let Some(target) = get_node_by_fqn(conn, &to_fqn).await?
-                        && visited.insert(target.id)
+            for outgoing in [true, false] {
+                let mut rows = if outgoing && direction != TraverseDir::In {
+                    // Leaving the target nullable so raw import paths survive traversal
+                    tx.query(
+                        "select distinct n.id, n.kind, e.to_fqn, n.line, e.kind
+                         from edges e left join nodes n on n.fqn = e.to_fqn
+                         where e.from_id = ? order by e.to_fqn, e.kind",
+                        libsql::params![id],
+                    )
+                    .await?
+                } else if !outgoing && direction != TraverseDir::Out {
+                    tx.query(
+                        "select distinct n.id, n.kind, n.fqn, n.line, e.kind
+                         from edges e join nodes n on n.id = e.from_id
+                         where e.to_fqn = ? order by n.fqn, e.kind",
+                        libsql::params![result.nodes[index].node.fqn.as_str()],
+                    )
+                    .await?
+                } else {
+                    continue;
+                };
+                while let Some(row) = rows.next().await? {
+                    let neighbor: Option<i64> = row.get(0)?;
+                    let kind = parse_edge_kind(&row.get::<String>(4)?)?;
+                    // Keeping the first encounter when both endpoints report the same edge
+                    if let Some(other) = neighbor {
+                        let edge = if outgoing {
+                            (id, other, kind)
+                        } else {
+                            (other, id, kind)
+                        };
+                        if !seen_edges.insert(edge) {
+                            continue;
+                        }
+                    }
+                    let discover = neighbor.is_some_and(|other| visited.insert(other));
+                    if result.edges.len() == TRAVERSE_EDGE_LIMIT
+                        || (discover && result.nodes.len() == TRAVERSE_NODE_LIMIT)
                     {
-                        queue.push_back((target.id, to_fqn, depth + 1));
-                        result_nodes.push(TraverseNode {
-                            node: target,
+                        result.truncated = true;
+                        return Ok(result);
+                    }
+
+                    let fqn = result.nodes[index].node.fqn.clone();
+                    let other = if discover {
+                        let node = parse_node_row(&row)?;
+                        let other = node.fqn.clone();
+                        result.nodes.push(TraverseNode {
+                            node,
                             depth: depth + 1,
                         });
-                    }
+                        other
+                    } else {
+                        row.get(2)?
+                    };
+                    result.edges.push(if outgoing {
+                        (fqn, other, kind)
+                    } else {
+                        (other, fqn, kind)
+                    });
                 }
             }
-
-            if matches!(direction, TraverseDir::In | TraverseDir::Both) {
-                let in_edges = get_edges_to(conn, &fqn).await?;
-                for (caller_id, caller_fqn, kind) in in_edges {
-                    result_edges.push((caller_fqn.clone(), fqn.clone(), kind));
-                    if let Some(caller) = get_node_by_id(conn, caller_id).await?
-                        && visited.insert(caller.id)
-                    {
-                        queue.push_back((caller.id, caller_fqn, depth + 1));
-                        result_nodes.push(TraverseNode {
-                            node: caller,
-                            depth: depth + 1,
-                        });
-                    }
-                }
-            }
+            index += 1;
         }
-
-        if matches!(direction, TraverseDir::Both) {
-            // Keeping the first encounter when both endpoints report the same edge
-            let mut seen = HashSet::new();
-            result_edges.retain(|edge| seen.insert(edge.clone()));
-        }
-        Ok(TraverseResult {
-            nodes: result_nodes,
-            edges: result_edges,
-        })
+        Ok(result)
     }
 
     /// Returns the top `top_n` nodes ordered by total edge degree (in + out).
@@ -732,7 +707,7 @@ mod tests {
     use libsql::Builder;
     use tempfile::{NamedTempFile, TempDir};
 
-    use super::{GraphStore, count, migrations};
+    use super::{GraphStore, TRAVERSE_EDGE_LIMIT, count, migrations};
     use crate::db::{
         EdgeKind, Language, NodeKind, ParseResult, ParsedEdge, ParsedNode, TraverseDir,
     };
@@ -1051,20 +1026,30 @@ mod tests {
     async fn callers_finds_parent_container() {
         let (store, _dir) = sample_store().await;
         let callers = store.callers("src/lib.rs::Foo::new").await.unwrap();
-        assert!(callers.iter().any(|c| c.from_node.fqn == "src/lib.rs::Foo"));
+        assert!(
+            callers
+                .rows
+                .iter()
+                .any(|c| c.from_node.fqn == "src/lib.rs::Foo")
+        );
     }
 
     #[tokio::test]
     async fn callers_empty_for_unreferenced_node() {
         let (store, _dir) = sample_store().await;
-        assert!(store.callers("src/lib.rs").await.unwrap().is_empty());
+        assert!(store.callers("src/lib.rs").await.unwrap().rows.is_empty());
     }
 
     #[tokio::test]
     async fn callees_lists_outgoing_edges() {
         let (store, _dir) = sample_store().await;
         let callees = store.callees("src/lib.rs::Foo").await.unwrap();
-        assert!(callees.iter().any(|(fqn, _)| fqn == "src/lib.rs::Foo::new"));
+        assert!(
+            callees
+                .rows
+                .iter()
+                .any(|(fqn, _)| fqn == "src/lib.rs::Foo::new")
+        );
     }
 
     #[tokio::test]
@@ -1108,6 +1093,7 @@ mod tests {
         let n = store.neighbors("src/lib.rs::Foo", None).await.unwrap();
         assert!(
             n.outgoing
+                .rows
                 .iter()
                 .any(|(fqn, _)| fqn == "src/lib.rs::Foo::new")
         );
@@ -1119,8 +1105,9 @@ mod tests {
         let n = store.neighbors("src/lib.rs::Foo::new", None).await.unwrap();
         assert!(
             n.incoming
+                .rows
                 .iter()
-                .any(|(node, _)| node.fqn == "src/lib.rs::Foo")
+                .any(|edge| edge.from_node.fqn == "src/lib.rs::Foo")
         );
     }
 
@@ -1131,8 +1118,8 @@ mod tests {
             .neighbors("src/lib.rs::Foo", Some(EdgeKind::Imports))
             .await
             .unwrap();
-        assert!(n.outgoing.is_empty());
-        assert!(n.incoming.is_empty());
+        assert!(n.outgoing.rows.is_empty());
+        assert!(n.incoming.rows.is_empty());
     }
 
     #[tokio::test]
@@ -1190,6 +1177,34 @@ mod tests {
         assert!(fqns.contains(&"src/lib.rs::Foo"));
         // Foo::new is depth 2; should not appear
         assert!(!fqns.contains(&"src/lib.rs::Foo::new"));
+    }
+
+    #[tokio::test]
+    async fn traverse_edge_budget_counts_unique_edges_including_unresolved_imports() {
+        let (store, _dir) = new_store().await;
+        let file = "wide.rs";
+        for count in [TRAVERSE_EDGE_LIMIT, TRAVERSE_EDGE_LIMIT + 1] {
+            let mut parsed = crate::parser::parse_rust("use target000;", file);
+            for i in 0..count {
+                parsed.edges.push(crate::db::ParsedEdge {
+                    from_fqn: file.into(),
+                    to_fqn: format!("target{i:03}"),
+                    kind: EdgeKind::Imports,
+                });
+            }
+            store
+                .index_file(file, Language::Rust, 1, parsed)
+                .await
+                .unwrap();
+            let result = store.traverse(file, TraverseDir::Both, 2).await.unwrap();
+            assert_eq!(result.nodes.len(), 1);
+            assert_eq!(result.edges.len(), TRAVERSE_EDGE_LIMIT);
+            assert_eq!(
+                result.edges[0],
+                (file.into(), "target000".into(), EdgeKind::Imports)
+            );
+            assert_eq!(result.truncated, count > TRAVERSE_EDGE_LIMIT);
+        }
     }
 
     #[tokio::test]
@@ -1280,12 +1295,12 @@ mod tests {
             ("b.go", "b.go::init#1", "b.go::First"),
             ("b.go", "b.go::init#2", "b.go::Second"),
         ] {
-            let incoming = store.callers(caller).await.unwrap();
+            let incoming = store.callers(caller).await.unwrap().rows;
             assert_eq!(incoming.len(), 1, "{caller}");
             assert_eq!(incoming[0].kind, EdgeKind::Contains);
             assert_eq!(incoming[0].from_node.fqn, parent);
             assert_eq!(
-                store.callees(caller).await.unwrap(),
+                store.callees(caller).await.unwrap().rows,
                 vec![(target.to_owned(), EdgeKind::Calls)],
                 "{caller}"
             );
@@ -1458,8 +1473,8 @@ mod tests {
             store.stats(),
         );
         let neighbors = neighbors.unwrap();
-        assert!(neighbors.outgoing.is_empty());
-        assert!(neighbors.incoming.is_empty());
+        assert!(neighbors.outgoing.rows.is_empty());
+        assert!(neighbors.incoming.rows.is_empty());
         let traversal = traversal.unwrap();
         assert!(traversal.nodes.is_empty());
         assert!(traversal.edges.is_empty());
@@ -1470,7 +1485,10 @@ mod tests {
         );
 
         // Hydrating discovered nodes and counts from the unchanged snapshot after the commit
-        let edges = super::get_edges_from(&tx, start.id).await.unwrap();
+        let edges = GraphStore::outgoing_edges(&tx, &start.fqn, None)
+            .await
+            .unwrap()
+            .rows;
         assert_eq!(
             edges,
             vec![("src/lib.rs::Foo::new".to_owned(), EdgeKind::Contains)]
@@ -1548,7 +1566,7 @@ mod tests {
         assert!(resolve_call_graph(&store, false).await.is_err());
         assert!(!store.stats().await.unwrap().calls_current);
         assert_eq!(
-            store.callees("main.rs::caller").await.unwrap(),
+            store.callees("main.rs::caller").await.unwrap().rows,
             [("old.rs::callee".into(), EdgeKind::Calls)]
         );
         drop(store);
@@ -1566,7 +1584,7 @@ mod tests {
         resolve_call_graph(&store, false).await.unwrap();
         assert!(store.stats().await.unwrap().calls_current);
         assert_eq!(
-            store.callees("main.rs::caller").await.unwrap(),
+            store.callees("main.rs::caller").await.unwrap().rows,
             [("new.rs::callee".into(), EdgeKind::Calls)]
         );
         store

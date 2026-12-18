@@ -189,13 +189,29 @@ pub struct EdgeWithNode {
     pub kind: EdgeKind,
 }
 
+/// Bounded list of one-hop edges.
+#[derive(Debug)]
+pub struct EdgeList<T> {
+    pub rows: Vec<T>,
+    pub truncated: bool,
+}
+
+impl<T> Default for EdgeList<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            truncated: false,
+        }
+    }
+}
+
 /// Direct in-neighbors and out-neighbors of a single node.
 #[derive(Debug, Default)]
 pub struct Neighbors {
     /// Edges going out from this node.
-    pub outgoing: Vec<(String, EdgeKind)>,
+    pub outgoing: EdgeList<(String, EdgeKind)>,
     /// Nodes whose edges point to this node's FQN, with their kind.
-    pub incoming: Vec<(Node, EdgeKind)>,
+    pub incoming: EdgeList<EdgeWithNode>,
 }
 
 /// Direction to follow during BFS traversal.
@@ -225,13 +241,15 @@ pub struct TraverseNode {
     pub depth: u32,
 }
 
-/// Result of a BFS traversal from a starting node.
-#[derive(Debug)]
+/// Bounded result of a BFS traversal from a starting node.
+#[derive(Debug, Default)]
 pub struct TraverseResult {
-    /// All discovered nodes, ordered by depth.
+    /// Discovered nodes, ordered by depth.
     pub nodes: Vec<TraverseNode>,
-    /// All traversed edges as (from_fqn, to_fqn, kind).
+    /// Traversed edges as (from_fqn, to_fqn, kind).
     pub edges: Vec<(String, String, EdgeKind)>,
+    /// Whether either row budget omitted part of the traversal.
+    pub truncated: bool,
 }
 
 /// Aggregate statistics for the entire code graph.

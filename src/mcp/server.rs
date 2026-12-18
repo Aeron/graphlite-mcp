@@ -129,7 +129,7 @@ impl GraphServer {
 
     /// Returns nodes that have an edge pointing to the given target.
     #[tool(
-        description = "Find incoming edges: callers (`calls`), importers (`imports`), parent scopes (`contains`). Pass exact target FQN or raw language-specific import path for importers. TOON rows: `fqn`, `kind` (node), `line`, `via` (edge kind), `confidence`. `extracted` = parser. `inferred` = call resolution; may miss polymorphic dispatch."
+        description = "Find incoming edges: callers (`calls`), importers (`imports`), parent scopes (`contains`). Pass exact target FQN or raw language-specific import path for importers. TOON object: `callers` (max 250 rows with `fqn`, `kind`, `line`, `via`, `confidence`) and `truncated`. `extracted` = parser. `inferred` = call resolution; may miss polymorphic dispatch."
     )]
     async fn graph_callers(
         &self,
@@ -140,9 +140,9 @@ impl GraphServer {
         tool_ok(callers_json(&callers))
     }
 
-    /// Returns all outgoing edges from the given FQN.
+    /// Returns a bounded list of outgoing edges from the given FQN.
     #[tool(
-        description = "List all outgoing edges from exact FQN: `contains`, `imports`, `calls`. TOON rows: `to_fqn`, `kind` (edge), `confidence`. `extracted` = parser. `inferred` = call resolution; may miss polymorphic dispatch."
+        description = "List outgoing edges from exact FQN: `contains`, `imports`, `calls`. TOON object: `callees` (max 250 rows with `to_fqn`, `kind`, `confidence`) and `truncated`. `extracted` = parser. `inferred` = call resolution; may miss polymorphic dispatch."
     )]
     async fn graph_callees(
         &self,
@@ -155,7 +155,7 @@ impl GraphServer {
 
     /// Returns direct in/out neighbors of the node with the given FQN.
     #[tool(
-        description = "One hop in and out from exact FQN. Lighter than `graph_traverse`. Optional `kind`: `contains`, `imports`, `calls`. TOON object: `outgoing` rows (`fqn`, `via`), `incoming` rows (`fqn`, `kind`, `line`, `via`). `via` = edge kind."
+        description = "One hop in and out from exact FQN. Lighter than `graph_traverse`. Optional `kind`: `contains`, `imports`, `calls`. TOON object: `outgoing` rows (`fqn`, `via`), `incoming` rows (`fqn`, `kind`, `line`, `via`). `via` = edge kind. Max 250 rows per direction; check `outgoing_truncated` and `incoming_truncated`."
     )]
     async fn graph_neighbors(
         &self,
@@ -172,7 +172,7 @@ impl GraphServer {
 
     /// Runs BFS traversal from the given FQN.
     #[tool(
-        description = "Trace deeper chains with BFS. Find symbol first; pass exact start FQN. `direction`: `out` (default, outgoing), `in` (incoming), `both` (both ways). `depth`: 1-5, default 2. TOON object: `nodes` rows (`depth`, `fqn`, `kind`, `line`), `edges` rows (`from_fqn`, `kind`, `to_fqn`)."
+        description = "Trace deeper chains with BFS. Find symbol first; pass exact start FQN. `direction`: `out` (default, outgoing), `in` (incoming), `both` (both ways). `depth`: 1-5, default 2. TOON object: `nodes` (max 250; `depth`, `fqn`, `kind`, `line`), `edges` (max 500; `from_fqn`, `kind`, `to_fqn`), and `truncated`."
     )]
     async fn graph_traverse(
         &self,
@@ -380,12 +380,15 @@ mod output_tests {
 
     #[test]
     fn edge_confidence_is_derived_from_kind() {
-        let edges = vec![
-            ("src/main.rs::main".into(), EdgeKind::Contains),
-            ("src/main.rs::Server::run".into(), EdgeKind::Calls),
-        ];
+        let edges = crate::db::types::EdgeList {
+            rows: vec![
+                ("src/main.rs::main".into(), EdgeKind::Contains),
+                ("src/main.rs::Server::run".into(), EdgeKind::Calls),
+            ],
+            truncated: false,
+        };
         assert_eq!(
-            callees_json(&edges),
+            callees_json(&edges)["callees"],
             serde_json::json!([
                 {
                     "to_fqn": "src/main.rs::main",

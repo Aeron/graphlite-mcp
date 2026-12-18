@@ -1078,7 +1078,13 @@ mod tests {
         assert_eq!(complete.graph.total_files, 2);
         assert!(complete.graph.calls_current);
         assert_eq!(
-            handle.store().callees("a.rs::caller").await.unwrap().len(),
+            handle
+                .store()
+                .callees("a.rs::caller")
+                .await
+                .unwrap()
+                .rows
+                .len(),
             1
         );
     }

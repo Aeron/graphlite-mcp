@@ -16,7 +16,8 @@ Caller and neighbor rows are intentionally flat. Caller rows contain `fqn`,
 node `kind`, `line`, edge kind as `via`, and `confidence`. Neighbor output
 separates uniform `outgoing` and `incoming` tables. Edge confidence is
 always present as `extracted` or `inferred` so TOON retains tabular
-encoding.
+encoding. Edge navigation budgets count rows, not bytes. A truncation flag
+means the row budget omitted results, not that the requested depth was reached.
 
 ## Direct CLI
 
@@ -107,7 +108,9 @@ shape replaces the previous array of `fqn` rows in MCP and both CLI formats.
 Finds nodes with edges pointing to an exact target: callers (`calls`),
 importers (`imports`), or parent containers (`contains`). Import edges retain
 raw language-specific paths, not node FQNs; pass that path to find importers.
-Returns flat TOON rows with `fqn`, node `kind`, `line`, edge kind as `via`, and `confidence`.
+Returns a `callers` table with `fqn`, node `kind`, `line`, edge kind as `via`,
+and `confidence`. The table has at most 250 rows. `truncated` is `true` if
+more rows matched.
 `extracted` is parser-derived; `inferred` is call-resolution-derived and may
 miss polymorphic dispatch.
 
@@ -117,9 +120,12 @@ miss polymorphic dispatch.
 
 ## graph_callees
 
-Finds all outgoing edges from an exact FQN: what the node contains,
-imports, or calls. Returns flat TOON rows with `to_fqn`, edge kind, and
-`confidence`.
+Finds outgoing edges from an exact FQN: what the node contains, imports,
+or calls. Returns a `callees` table with `to_fqn`, edge kind, and `confidence`.
+The table has at most 250 rows. `truncated` is `true` if more rows matched.
+
+`graph_callers` and `graph_callees` now wrap their former top-level arrays
+in objects in MCP and both CLI formats.
 
 | Parameter | Required | Description |
 |---|---|---|
@@ -130,7 +136,8 @@ imports, or calls. Returns flat TOON rows with `to_fqn`, edge kind, and
 Returns immediate incoming and outgoing neighbors of an exact FQN; lighter
 than `graph_traverse` for one-hop navigation. Flat TOON output has outgoing
 rows with `fqn` and edge kind as `via`; incoming rows also include node
-`kind` and `line`.
+`kind` and `line`. Each direction returns at most 250 rows. Check
+`outgoing_truncated` and `incoming_truncated` separately.
 
 | Parameter | Required | Description |
 |---|---|---|
@@ -142,7 +149,10 @@ rows with `fqn` and edge kind as `via`; incoming rows also include node
 Traverses deeper dependency chains from an exact start FQN; use after
 locating a symbol, not for discovery from scratch. Returns TOON node rows
 with `depth`, `fqn`, `kind`, and `line` plus edge rows with `from_fqn`,
-`kind`, and `to_fqn`.
+`kind`, and `to_fqn`. Results follow breadth-first order and include up to
+250 nodes (including the start) and 500 unique edges. `truncated` is `true`
+if the next edge or node would exceed either budget. Edges to raw import
+paths can appear without a matching node.
 
 | Parameter | Required | Description |
 |---|---|---|

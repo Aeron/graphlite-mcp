@@ -2,7 +2,9 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::db::types::{EdgeKind, EdgeWithNode, Neighbors, Node, NodeWithDegree, TraverseResult};
+use crate::db::types::{
+    EdgeKind, EdgeList, EdgeWithNode, Neighbors, Node, NodeWithDegree, TraverseResult,
+};
 
 /// Encodes TOON with safe display escapes for controls the encoder leaves raw.
 pub(crate) fn toon_text(value: impl Serialize) -> anyhow::Result<String> {
@@ -75,55 +77,57 @@ pub(crate) fn file_symbols_json(file: &str, nodes: &[Node]) -> anyhow::Result<Va
 }
 
 /// Converts incoming graph edges into compact caller rows.
-pub(crate) fn callers_json(callers: &[EdgeWithNode]) -> serde_json::Value {
-    serde_json::Value::Array(
-        callers
-            .iter()
-            .map(|edge| {
-                serde_json::json!({
-                    "fqn": edge.from_node.fqn,
-                    "kind": edge.from_node.kind,
-                    "line": edge.from_node.line,
-                    "via": edge.kind,
-                    "confidence": edge.kind.confidence(),
-                })
+pub(crate) fn callers_json(callers: &EdgeList<EdgeWithNode>) -> serde_json::Value {
+    let rows: Vec<_> = callers
+        .rows
+        .iter()
+        .map(|edge| {
+            serde_json::json!({
+                "fqn": edge.from_node.fqn,
+                "kind": edge.from_node.kind,
+                "line": edge.from_node.line,
+                "via": edge.kind,
+                "confidence": edge.kind.confidence(),
             })
-            .collect(),
-    )
+        })
+        .collect();
+    serde_json::json!({ "callers": rows, "truncated": callers.truncated })
 }
 
 /// Converts outgoing graph edges into compact callee rows.
-pub(crate) fn callees_json(callees: &[(String, EdgeKind)]) -> serde_json::Value {
-    serde_json::Value::Array(
-        callees
-            .iter()
-            .map(|(fqn, kind)| {
-                serde_json::json!({
-                    "to_fqn": fqn,
-                    "kind": kind,
-                    "confidence": kind.confidence(),
-                })
+pub(crate) fn callees_json(callees: &EdgeList<(String, EdgeKind)>) -> serde_json::Value {
+    let rows: Vec<_> = callees
+        .rows
+        .iter()
+        .map(|(fqn, kind)| {
+            serde_json::json!({
+                "to_fqn": fqn,
+                "kind": kind,
+                "confidence": kind.confidence(),
             })
-            .collect(),
-    )
+        })
+        .collect();
+    serde_json::json!({ "callees": rows, "truncated": callees.truncated })
 }
 
 /// Converts immediate graph neighbors into outgoing and incoming rows.
 pub(crate) fn neighbors_json(neighbors: &Neighbors) -> serde_json::Value {
     let outgoing: Vec<_> = neighbors
         .outgoing
+        .rows
         .iter()
         .map(|(fqn, kind)| serde_json::json!({ "fqn": fqn, "via": kind }))
         .collect();
     let incoming: Vec<_> = neighbors
         .incoming
+        .rows
         .iter()
-        .map(|(node, kind)| {
+        .map(|edge| {
             serde_json::json!({
-                "fqn": node.fqn,
-                "kind": node.kind,
-                "line": node.line,
-                "via": kind,
+                "fqn": edge.from_node.fqn,
+                "kind": edge.from_node.kind,
+                "line": edge.from_node.line,
+                "via": edge.kind,
             })
         })
         .collect();
@@ -131,6 +135,8 @@ pub(crate) fn neighbors_json(neighbors: &Neighbors) -> serde_json::Value {
     serde_json::json!({
         "outgoing": outgoing,
         "incoming": incoming,
+        "outgoing_truncated": neighbors.outgoing.truncated,
+        "incoming_truncated": neighbors.incoming.truncated,
     })
 }
 
@@ -151,7 +157,7 @@ pub(crate) fn traverse_json(result: &TraverseResult) -> serde_json::Value {
         .map(|(from, to, kind)| serde_json::json!({ "from_fqn": from, "to_fqn": to, "kind": kind }))
         .collect();
 
-    serde_json::json!({ "nodes": nodes, "edges": edges })
+    serde_json::json!({ "nodes": nodes, "edges": edges, "truncated": result.truncated })
 }
 
 /// Converts high-degree graph nodes into compact hub rows.
