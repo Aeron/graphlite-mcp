@@ -23,7 +23,7 @@ use tokio::{
 use crate::{
     config::Config,
     db::{GraphStore, LeaderGuard},
-    indexer::{self, watcher::FileWatcher},
+    indexer::{self, watcher},
     mcp::server::GraphServer,
 };
 
@@ -80,8 +80,8 @@ pub(crate) struct ProjectHandle {
     store: Arc<GraphStore>,
     maintenance: Arc<Mutex<()>>,
     spec: ProjectSpec,
-    _leader: Arc<LeaderGuard>,
-    _watcher: Option<FileWatcher>,
+    _leader: LeaderGuard,
+    _watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl ProjectHandle {
@@ -139,7 +139,7 @@ impl Registry {
                 spec.db_path.display()
             )
         })?;
-        let leader = Arc::new(leader);
+
         let store = Arc::new(
             GraphStore::open(&spec.db_path)
                 .await
@@ -147,16 +147,11 @@ impl Registry {
         );
         let maintenance = Arc::new(Mutex::new(()));
 
-        let watcher = if spec.watch {
-            Some(FileWatcher::spawn(
-                root.clone(),
-                Arc::clone(&store),
-                Arc::clone(&leader),
-                Arc::clone(&maintenance),
-            )?)
-        } else {
-            None
-        };
+        let (watcher, events) = spec
+            .watch
+            .then(|| watcher::subscribe(&root))
+            .transpose()?
+            .unzip();
 
         let project = Arc::new(ProjectHandle {
             root,
@@ -166,6 +161,13 @@ impl Registry {
             _leader: leader,
             _watcher: watcher,
         });
+        if let Some(events) = events {
+            tokio::spawn(watcher::watch_loop(
+                project.root.clone(),
+                Arc::downgrade(&project),
+                events,
+            ));
+        }
         projects
             .handles
             .insert(spec.db_path.clone(), Arc::downgrade(&project));
@@ -540,6 +542,16 @@ async fn read_frame<T: DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_spec(root: &Path, db_path: &Path, watch: bool) -> ProjectSpec {
+    ProjectSpec {
+        project_path: root.to_string_lossy().into_owned(),
+        db_path: db_path.to_owned(),
+        scan_on_start: false,
+        watch,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use tempfile::tempdir;
 
@@ -835,6 +847,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reopening_during_a_watcher_batch_reuses_the_live_project() {
+        let root = tempdir().unwrap();
+        let db = tempdir().unwrap();
+        let mut spec = spec(root.path(), db.path());
+        spec.watch = true;
+        let registry = Registry::default();
+        let project = registry.project(&spec).await.unwrap();
+        let weak = Arc::downgrade(&project);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            // Waiting for startup to release its handle before blocking the watcher
+            while weak.strong_count() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let barrier = Arc::clone(&project.maintenance).lock_owned().await;
+            std::fs::write(root.path().join("change.rs"), "fn changed() {}").unwrap();
+            while weak.strong_count() == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(project);
+            let reopened = registry.project(&spec).await.unwrap();
+            assert!(weak.ptr_eq(&Arc::downgrade(&reopened)));
+            assert!(LeaderGuard::try_acquire(&spec.db_path).unwrap().is_none());
+
+            // Listing tools must not wait for the blocked scan
+            let (upstream, downstream) = tokio::io::duplex(4096);
+            let server = GraphServer::new(reopened);
+            let (worker, client) = tokio::join!(server.serve(upstream), ().serve(downstream));
+            let _worker = worker.unwrap();
+            let client = client.unwrap();
+            assert_eq!(client.peer().list_tools(None).await.unwrap().tools.len(), 9);
+            drop(barrier);
+        })
+        .await
+        .expect("watcher did not retain the project or blocked tool listing");
+    }
+
+    #[tokio::test]
     async fn registry_prunes_expired_projects_and_keeps_live_handles() {
         let project = tempdir().unwrap();
         let db_dir = tempdir().unwrap();
@@ -906,11 +955,6 @@ mod tests {
     }
 
     fn spec(project: &Path, db_dir: &Path) -> ProjectSpec {
-        ProjectSpec {
-            project_path: project.to_string_lossy().into_owned(),
-            db_path: db_dir.join("project.db"),
-            scan_on_start: false,
-            watch: false,
-        }
+        test_spec(project, &db_dir.join("project.db"), false)
     }
 }

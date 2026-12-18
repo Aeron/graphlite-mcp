@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
-    path::{Component, PathBuf},
-    sync::Arc,
+    path::{Component, Path, PathBuf},
+    sync::Weak,
     time::Duration,
 };
 
@@ -10,53 +10,30 @@ use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     event::{CreateKind, ModifyKind, RemoveKind},
 };
-use tokio::{
-    sync::{Mutex, mpsc},
-    time::Instant,
-};
+use tokio::{sync::mpsc, time::Instant};
 
 use super::project;
-use crate::{
-    db::{GraphStore, LeaderGuard},
-    parser,
-};
+use crate::{parser, worker::ProjectHandle};
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// Watches a project directory until dropped.
-pub struct FileWatcher {
-    _watcher: RecommendedWatcher,
+type Events = mpsc::UnboundedReceiver<notify::Result<Event>>;
+
+/// Subscribes before publishing the project so watcher setup errors reach the client.
+pub(crate) fn subscribe(root: &Path) -> Result<(RecommendedWatcher, Events)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut watcher = RecommendedWatcher::new(
+        move |event| {
+            let _ = tx.send(event);
+        },
+        Config::default(),
+    )?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok((watcher, rx))
 }
 
-impl FileWatcher {
-    /// Spawns a watcher that reconciles the index after each burst of events.
-    pub fn spawn(
-        root: PathBuf,
-        store: Arc<GraphStore>,
-        leader: Arc<LeaderGuard>,
-        maintenance: Arc<Mutex<()>>,
-    ) -> Result<Self> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mut watcher = RecommendedWatcher::new(
-            move |event| {
-                let _ = tx.send(event);
-            },
-            Config::default(),
-        )?;
-        watcher.watch(&root, RecursiveMode::Recursive)?;
-        tokio::spawn(watch_loop(root, store, leader, maintenance, rx));
-        Ok(Self { _watcher: watcher })
-    }
-}
-
-async fn watch_loop(
-    root: PathBuf,
-    store: Arc<GraphStore>,
-    _leader: Arc<LeaderGuard>,
-    maintenance: Arc<Mutex<()>>,
-    mut rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
-) {
+pub(crate) async fn watch_loop(root: PathBuf, project: Weak<ProjectHandle>, mut rx: Events) {
     let mut paths = HashSet::new();
     let mut reconcile_all = false;
     let mut retry_calls = false;
@@ -102,9 +79,12 @@ async fn watch_loop(
                 }
             }
             _ = tokio::time::sleep_until(deadline), if !paths.is_empty() || retry_calls => {
-                let _maintenance = maintenance.lock().await;
+                // Keeping the registry entry and writer lock alive only during a batch
+                let Some(handle) = project.upgrade() else { break };
+                let _maintenance = handle.maintenance().lock().await;
+                let store = handle.store();
                 if !paths.is_empty() {
-                    match project::scan_paths(&root, &store, paths.clone(), reconcile_all, true).await {
+                    match project::scan_paths(&root, store, paths.clone(), reconcile_all, true).await {
                         Ok(_) => {
                             paths.clear();
                             reconcile_all = false;
@@ -112,7 +92,7 @@ async fn watch_loop(
                         Err(error) => tracing::warn!(error = %format_args!("{error:#}"), "watcher scan failed; will retry"),
                     }
                 }
-                retry_calls = if let Err(error) = project::resolve_call_graph(&store, false).await {
+                retry_calls = if let Err(error) = project::resolve_call_graph(store, false).await {
                     tracing::warn!(error = %format_args!("{error:#}"), "call-graph rebuild failed; will retry");
                     true
                 } else {
@@ -127,7 +107,12 @@ async fn watch_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{fs, sync::Arc};
+
+    use crate::{
+        db::GraphStore,
+        worker::{Registry, test_spec},
+    };
 
     use notify::event::{AccessKind, Flag};
 
@@ -162,20 +147,16 @@ mod tests {
         root: &Path,
         db_path: &Path,
     ) -> (
-        Arc<GraphStore>,
+        Arc<ProjectHandle>,
         mpsc::UnboundedSender<notify::Result<Event>>,
     ) {
-        let store = Arc::new(GraphStore::open(db_path).await.unwrap());
-        let leader = Arc::new(LeaderGuard::try_acquire(db_path).unwrap().unwrap());
+        let handle = Registry::default()
+            .project(&test_spec(root, db_path, false))
+            .await
+            .unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(watch_loop(
-            root.to_path_buf(),
-            Arc::clone(&store),
-            leader,
-            Arc::new(Mutex::new(())),
-            rx,
-        ));
-        (store, tx)
+        tokio::spawn(watch_loop(root.to_path_buf(), Arc::downgrade(&handle), rx));
+        (handle, tx)
     }
 
     #[tokio::test]
@@ -185,15 +166,11 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let db_path = dir.path().join("graph.db");
-        let store = Arc::new(GraphStore::open(&db_path).await.unwrap());
-        let leader = Arc::new(LeaderGuard::try_acquire(&db_path).unwrap().unwrap());
-        let _watcher = FileWatcher::spawn(
-            root.clone(),
-            Arc::clone(&store),
-            leader,
-            Arc::new(Mutex::new(())),
-        )
-        .unwrap();
+        let handle = Registry::default()
+            .project(&test_spec(&root, &db_path, true))
+            .await
+            .unwrap();
+        let store = Arc::clone(handle.store());
 
         let source = root.join("source.rs");
         fs::write(&source, "fn source() {}\n").unwrap();
@@ -231,7 +208,8 @@ mod tests {
         let source = root.join("source.rs");
         fs::write(&source, "fn original() {}\n").unwrap();
         fs::write(root.join("sub/nested.rs"), "fn nested() {}\n").unwrap();
-        let (store, tx) = start_watcher(&root, &dir.path().join("graph.db")).await;
+        let (handle, tx) = start_watcher(&root, &dir.path().join("graph.db")).await;
+        let store = Arc::clone(handle.store());
         project::scan_project(&root, &root, &store, false)
             .await
             .unwrap();
@@ -264,7 +242,8 @@ mod tests {
         let gitignore = root.join("src/.gitignore");
         fs::write(&old, "fn old() {}\n").unwrap();
         fs::write(&keep, "fn keep() {}\n").unwrap();
-        let (store, tx) = start_watcher(&root, &db_path).await;
+        let (handle, tx) = start_watcher(&root, &db_path).await;
+        let store = Arc::clone(handle.store());
         project::scan_project(&root, &root, &store, false)
             .await
             .unwrap();
