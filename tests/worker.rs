@@ -229,6 +229,50 @@ fn legacy_client_selects_advertised_root() {
 }
 
 #[test]
+fn unanswered_roots_allow_listing_without_forwarding_a_cancelled_call() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let log_path = db_dir.path().join("unanswered-roots.log");
+    let mut command = ServerProcess::command(project.path(), None, db_dir.path());
+    command.args(["--no-scan-on-start", "--no-watch"]);
+    command.env("RUST_LOG", "info,rmcp::service=debug");
+    let mut server = ServerProcess::spawn(command, &log_path, Duration::from_secs(30));
+    server.begin_initialize(json!({"roots": {}}));
+    let request = server.receive();
+    assert_eq!(request["method"], "roots/list", "{request}");
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "graph_stats", "arguments": {}}
+    }));
+    server.send(json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 3}
+    }));
+    server.list_tools(json!({}));
+    server.assert_project(&project.path().canonicalize().unwrap());
+
+    // Waiting for the cancelled handler to finish before counting worker calls
+    for _ in 0..100 {
+        let log = fs::read_to_string(&log_path).unwrap();
+        if log.contains("dropping response for cancelled request") {
+            let calls = log
+                .lines()
+                .filter(|line| line.contains("received request") && line.contains("graph_stats"))
+                .count();
+            assert_eq!(
+                calls, 1,
+                "only the proxy should receive graph_stats:\n{log}"
+            );
+            server.shutdown();
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("cancelled handler did not finish");
+}
+
+#[test]
 fn modern_client_uses_explicit_project_or_cwd_without_roots() {
     let cwd = tempfile::tempdir().unwrap();
     let cwd_path = cwd.path().canonicalize().unwrap();

@@ -17,8 +17,6 @@ use crate::{
     worker::{CONNECT_TIMEOUT, ProjectSpec, Remote},
 };
 
-const READY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Serves one editor client while delegating graph work to the elected worker.
 pub struct ProxyServer {
     config: Config,
@@ -77,6 +75,8 @@ impl ProxyServer {
                 .map_err(internal_error);
         }
 
+        // Allowing 10s for roots, 10s for connection retries, and one final attempt
+        const READY_TIMEOUT: Duration = Duration::from_secs(25);
         tokio::time::timeout(READY_TIMEOUT, async {
             loop {
                 let notified = self.ready.notified();
