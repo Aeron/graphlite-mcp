@@ -79,8 +79,18 @@ pub(super) async fn scan_paths(
     force: bool,
 ) -> Result<ScanReport> {
     tracing::info!(project_root = %project_root.display(), "starting project scan");
-    let indexed_mtimes = store.indexed_file_mtimes().await?;
     let reconcile_all = reconcile_all || paths.contains(Path::new(""));
+    let indexed_mtimes = if reconcile_all {
+        store.indexed_file_mtimes().await?
+    } else {
+        let scopes: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| path.components().collect())
+            .collect();
+        store
+            .scoped_file_mtimes(scopes.iter().filter_map(|path| file_key(path).ok()))
+            .await?
+    };
     let root = project_root.to_path_buf();
     let root_dir = Arc::new(File::from(
         open(
@@ -534,15 +544,15 @@ pub fn resolve_project_relative_path(path: &Path, project_root: &Path) -> Result
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
-        fs::{File, FileTimes},
+        fs::{self, File, FileTimes},
         path::{Path, PathBuf},
         sync::Arc,
         time::{Duration, SystemTime},
     };
 
     use super::{
-        metadata_mtime, open_source, resolve_call_graph, resolve_project_relative_path,
-        resolve_raw_callee, scan_project,
+        index_project, metadata_mtime, open_source, resolve_call_graph,
+        resolve_project_relative_path, resolve_raw_callee, scan_project,
     };
     use crate::db::{EdgeKind, GraphStore, Language, NodeKind, ParseResult, ParsedNode};
 
@@ -1166,6 +1176,42 @@ def outer():
         let error = super::file_key(invalid).unwrap_err();
         assert!(error.to_string().contains("source path is not valid UTF-8"));
         assert_eq!(super::file_key(Path::new("a�.rs")).unwrap(), "a�.rs");
+    }
+
+    #[tokio::test]
+    async fn scoped_index_repairs_ambiguity_in_unscanned_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Arc::new(GraphStore::open(&root.join("test.db")).await.unwrap());
+        let scope = root.join("scope");
+        fs::create_dir(&scope).unwrap();
+        fs::write(root.join("caller.rs"), "fn caller() { target(); }").unwrap();
+        fs::write(root.join("original.rs"), "fn target() {}").unwrap();
+        index_project(&root, &root, &store, false).await.unwrap();
+        assert_eq!(
+            store.callees("caller.rs::caller").await.unwrap().rows,
+            [("original.rs::target".into(), EdgeKind::Calls)]
+        );
+
+        let duplicate = scope.join("duplicate.rs");
+        fs::write(&duplicate, "fn target() {}").unwrap();
+        index_project(&scope, &root, &store, false).await.unwrap();
+        assert!(
+            store
+                .callees("caller.rs::caller")
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(store.stats().await.unwrap().calls_current);
+
+        fs::remove_file(&duplicate).unwrap();
+        index_project(&scope, &root, &store, false).await.unwrap();
+        assert_eq!(
+            store.callees("caller.rs::caller").await.unwrap().rows,
+            [("original.rs::target".into(), EdgeKind::Calls)]
+        );
     }
 
     #[tokio::test]

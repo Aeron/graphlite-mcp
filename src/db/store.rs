@@ -572,6 +572,35 @@ impl GraphStore {
         Ok(mtimes)
     }
 
+    /// Loads indexed mtimes only for the given files and directory subtrees.
+    pub(crate) async fn scoped_file_mtimes<'a>(
+        &self,
+        scopes: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, i64>> {
+        let tx = self.read_transaction().await?;
+        let query = tx
+            .prepare(
+                "select path, mtime from files
+             where path = ?1 or (path >= ?2 and path < ?3)",
+            )
+            .await?;
+        let mut mtimes = HashMap::new();
+        for scope in scopes {
+            // Bounding literal descendants with the byte immediately after '/' in binary order
+            let mut rows = query
+                .query(libsql::params![
+                    scope,
+                    format!("{scope}/"),
+                    format!("{scope}0")
+                ])
+                .await?;
+            while let Some(row) = rows.next().await? {
+                mtimes.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        Ok(mtimes)
+    }
+
     async fn calls_current(conn: &Connection) -> Result<bool> {
         Ok(conn
             .query("select 1 from meta where key = 'calls_current'", ())
@@ -616,28 +645,14 @@ impl GraphStore {
     }
 
     /// Returns persisted call sites with caller identity and language.
-    async fn persisted_call_sites(
-        conn: &Connection,
-    ) -> Result<Vec<(i64, String, String, Language)>> {
-        let mut rows = conn
+    async fn persisted_call_sites(conn: &Connection) -> Result<libsql::Rows> {
+        Ok(conn
             .query(
                 "select c.caller_id, n.fqn, c.raw_callee, n.language
-                 from call_sites c
-                 join nodes n on n.id = c.caller_id
-                 order by c.caller_id, c.raw_callee",
+             from call_sites c join nodes n on n.id = c.caller_id",
                 (),
             )
-            .await?;
-        let mut sites = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let language: String = row.get(3)?;
-            let Ok(language) = language.parse::<Language>() else {
-                tracing::warn!(%language, "unknown language stored for call site; skipping");
-                continue;
-            };
-            sites.push((row.get(0)?, row.get(1)?, row.get(2)?, language));
-        }
-        Ok(sites)
+            .await?)
     }
 
     /// Rebuilds stale call edges from one transaction snapshot.
@@ -655,25 +670,35 @@ impl GraphStore {
             return Ok(());
         }
 
+        // Resolving each site against the same global name index without buffering the sites
         let names = Self::name_index(&tx).await?;
-        let sites = Self::persisted_call_sites(&tx).await?;
-        let edges: HashSet<_> = sites
-            .into_iter()
-            .filter_map(|(caller_id, caller, raw, language)| {
-                let target = resolve(&raw, &caller, names.get(&language)?)?;
-                Some((caller_id, target))
-            })
-            .collect();
+        let mut sites = Self::persisted_call_sites(&tx).await?;
+        let mut edges = HashSet::new();
+        while let Some(row) = sites.next().await? {
+            let language: String = row.get(3)?;
+            let Ok(language) = language.parse::<Language>() else {
+                tracing::warn!(%language, "unknown language stored for call site; skipping");
+                continue;
+            };
+            if let Some(symbols) = names.get(&language)
+                && let Some(target) =
+                    resolve(&row.get::<String>(2)?, &row.get::<String>(1)?, symbols)
+            {
+                edges.insert((row.get::<i64>(0)?, target));
+            }
+        }
+        drop(sites);
 
         // Replacing derived edges and recording freshness in the same commit
         tx.execute("delete from edges where kind = 'calls'", ())
             .await?;
-        for (caller_id, target) in &edges {
-            tx.execute(
-                "insert into edges (from_id, to_fqn, kind) values (?, ?, 'calls')",
-                libsql::params![*caller_id, target.as_str()],
-            )
+        let insert = tx
+            .prepare("insert into edges (from_id, to_fqn, kind) values (?, ?, 'calls')")
             .await?;
+        for (caller_id, target) in &edges {
+            insert
+                .execute(libsql::params![*caller_id, target.as_str()])
+                .await?;
         }
         tx.execute(
             "insert or replace into meta (key, value) values ('calls_current', '1')",
@@ -1253,10 +1278,9 @@ mod tests {
             Some(&1)
         );
         assert_eq!(
-            GraphStore::persisted_call_sites(&store.read_conn)
+            count(&store.read_conn, "select count(*) from call_sites")
                 .await
-                .unwrap()
-                .len(),
+                .unwrap(),
             1
         );
     }
@@ -1310,13 +1334,14 @@ mod tests {
     #[tokio::test]
     async fn call_sites_persist_cascade_and_reindex() {
         let (store, _dir) = sample_store().await;
-        let sites = GraphStore::persisted_call_sites(&store.read_conn)
+        let mut sites = GraphStore::persisted_call_sites(&store.read_conn)
             .await
             .unwrap();
-        assert_eq!(sites.len(), 1);
-        assert_eq!(sites[0].1, "src/lib.rs::Foo::new");
-        assert_eq!(sites[0].2, "Foo");
-        assert_eq!(sites[0].3, Language::Rust);
+        let site = sites.next().await.unwrap().unwrap();
+        assert_eq!(site.get::<String>(1).unwrap(), "src/lib.rs::Foo::new");
+        assert_eq!(site.get::<String>(2).unwrap(), "Foo");
+        assert_eq!(site.get::<String>(3).unwrap(), "rust");
+        assert!(sites.next().await.unwrap().is_none());
 
         let mut updated = sample_result();
         updated.call_sites = vec![("src/lib.rs::Foo::new".into(), "new".into())];
@@ -1324,18 +1349,22 @@ mod tests {
             .index_file("src/lib.rs", Language::Rust, 2, updated)
             .await
             .unwrap();
-        let sites = GraphStore::persisted_call_sites(&store.read_conn)
+        let mut sites = GraphStore::persisted_call_sites(&store.read_conn)
             .await
             .unwrap();
-        assert_eq!(sites.len(), 1);
-        assert_eq!(sites[0].2, "new");
+        let site = sites.next().await.unwrap().unwrap();
+        assert_eq!(site.get::<String>(2).unwrap(), "new");
+        assert!(sites.next().await.unwrap().is_none());
 
         store.delete_file("src/lib.rs").await.unwrap();
         assert!(
             GraphStore::persisted_call_sites(&store.read_conn)
                 .await
                 .unwrap()
-                .is_empty()
+                .next()
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
