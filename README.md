@@ -137,6 +137,16 @@ memlite memories carry an optional `refs` field for file paths and symbol names.
 
 An agent can resolve the ref via `graph_callers` or `graph_neighbors` to navigate from the memory to live code context.
 
+**Reindex after upgrading the parser.** Run `graph_index` with `force: true`
+or `graphlite tool index --force` to reparse unchanged files. Unambiguous
+keys stay unchanged. Colliding Rust methods include the receiver and trait
+arguments, as in `a.rs::S::From<u8>::from`. Remaining ties and repeated Go
+initializers use source order within each group (`b.go::init#1`, `b.go::init#2`).
+Adding, removing, or reordering declarations can change these keys or which
+body an ordinal refers to. Reindexing does not rewrite external references.
+Use `graph_file_symbols` to check affected keys and update memlite `refs`
+and other saved references manually.
+
 ## Contributing
 
 You’re welcome to fork GraphLite, report bugs, suggest improvements, and submit

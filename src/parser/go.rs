@@ -18,10 +18,26 @@ pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
     let root = tree.root_node();
     let mut cursor = root.walk();
 
+    // Counting only package initializers, not methods named init
+    let repeated_init = root
+        .named_children(&mut cursor)
+        .filter(|node| {
+            node.kind() == "function_declaration" && field_text(*node, "name", src) == "init"
+        })
+        .nth(1)
+        .is_some();
+    let mut init_number = 0;
     for child in root.named_children(&mut cursor) {
         match child.kind() {
             "function_declaration" => {
-                handle_function(src, child, rel_path, &mut result);
+                let name = field_text(child, "name", src);
+                let fqn = if repeated_init && name == "init" {
+                    init_number += 1;
+                    format!("{rel_path}::init#{init_number}")
+                } else {
+                    format!("{rel_path}::{name}")
+                };
+                handle_function(src, child, rel_path, name, fqn, &mut result);
             }
             "method_declaration" => {
                 handle_method(src, child, rel_path, &mut result);
@@ -42,17 +58,27 @@ pub fn parse_go(source: &str, rel_path: &str) -> ParseResult {
         }
     }
 
-    result.call_sites = extract_call_sites_from_tree(src, root, rel_path);
     result
 }
 
-fn handle_function(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) {
-    let name = field_text(node, "name", src);
-    // Blank identifier is not a real symbol; Go allows repeated `func _()`
-    if name.is_empty() || name == "_" {
+fn handle_function(
+    src: &[u8],
+    node: Node<'_>,
+    file: &str,
+    name: &str,
+    fqn: String,
+    result: &mut ParseResult,
+) {
+    if name.is_empty() {
         return;
     }
-    let fqn = format!("{file}::{name}");
+    if let Some(body) = node.child_by_field_name("body") {
+        collect_go_call_exprs(src, body, &fqn, &mut result.call_sites);
+    }
+    // Blank identifier is not a real symbol; Go allows repeated `func _()`
+    if name == "_" {
+        return;
+    }
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Fn,
@@ -81,6 +107,9 @@ fn handle_method(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResul
         format!("{file}::{receiver_type}")
     };
     let fqn = format!("{container_fqn}::{name}");
+    if let Some(body) = node.child_by_field_name("body") {
+        collect_go_call_exprs(src, body, &fqn, &mut result.call_sites);
+    }
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind: NodeKind::Method,
@@ -212,51 +241,7 @@ fn push_import(src: &[u8], spec: Node<'_>, file: &str, result: &mut ParseResult)
 /// Returns (caller_fqn, raw_callee_text) pairs for every function call found
 /// inside function or method bodies.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
-    let Some(tree) = parse_tree(source, tree_sitter_go::LANGUAGE.into()) else {
-        return vec![];
-    };
-    extract_call_sites_from_tree(source.as_bytes(), tree.root_node(), rel_path)
-}
-
-fn extract_call_sites_from_tree(
-    src: &[u8],
-    root: Node<'_>,
-    rel_path: &str,
-) -> Vec<(String, String)> {
-    let mut sites = Vec::new();
-    let mut cursor = root.walk();
-
-    for child in root.named_children(&mut cursor) {
-        match child.kind() {
-            "function_declaration" => {
-                let name = field_text(child, "name", src);
-                if name.is_empty() {
-                    continue;
-                }
-                let caller_fqn = format!("{rel_path}::{name}");
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_go_call_exprs(src, body, &caller_fqn, &mut sites);
-                }
-            }
-            "method_declaration" => {
-                let name = field_text(child, "name", src);
-                if name.is_empty() {
-                    continue;
-                }
-                let recv = receiver_type_name(src, child);
-                let caller_fqn = if recv.is_empty() {
-                    format!("{rel_path}::{name}")
-                } else {
-                    format!("{rel_path}::{recv}::{name}")
-                };
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_go_call_exprs(src, body, &caller_fqn, &mut sites);
-                }
-            }
-            _ => {}
-        }
-    }
-    sites
+    parse_go(source, rel_path).call_sites
 }
 
 /// Recursively collects call_expression nodes in a subtree.
@@ -349,6 +334,30 @@ mod tests {
         assert_eq!(node.kind, NodeKind::Fn);
         assert_eq!(node.fqn, "cmd/main.go::Run");
         assert_eq!(node.line, 2);
+    }
+
+    #[test]
+    fn only_repeated_package_initializers_get_ordinals() {
+        let source = "package p\ntype S struct{}\nfunc (S) init() {}\nfunc init() { First() }";
+        let single = parse_go(source, "p.go");
+        assert_eq!(single.call_sites, [("p.go::init".into(), "First".into())]);
+
+        let source = format!("\n{source}\nfunc Other() {{}}\n\nfunc init() {{ Second() }}");
+        let result = parse_go(&source, "p.go");
+        let keys: Vec<_> = result
+            .nodes
+            .iter()
+            .filter(|node| node.name == "init")
+            .map(|node| node.fqn.as_str())
+            .collect();
+        assert_eq!(keys, ["p.go::S::init", "p.go::init#1", "p.go::init#2"]);
+        assert_eq!(
+            result.call_sites,
+            [
+                ("p.go::init#1".into(), "First".into()),
+                ("p.go::init#2".into(), "Second".into()),
+            ]
+        );
     }
 
     #[test]

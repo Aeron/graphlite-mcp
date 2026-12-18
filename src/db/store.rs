@@ -1244,6 +1244,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn colliding_declarations_keep_separate_parents_and_calls_after_reopen() {
+        let (store, dir) = new_store().await;
+        let rust = r#"
+            struct S;
+            fn byte() -> S { S }
+            fn word() -> S { S }
+            impl From<u8> for S { fn from(_: u8) -> Self { byte() } }
+            impl From<u16> for S { fn from(_: u16) -> Self { word() } }
+        "#;
+        let go = r#"package example
+            func First() {}
+            func Second() {}
+            func init() { First() }
+            func init() { Second() }
+        "#;
+        for (file, language, source) in [("a.rs", Language::Rust, rust), ("b.go", Language::Go, go)]
+        {
+            let result = crate::parser::parse_file(source, file, language);
+            store.index_file(file, language, 1, result).await.unwrap();
+        }
+        drop(store);
+
+        // Rebuilding from persisted sites without access to either syntax tree
+        let store = GraphStore::open(&dir.path().join("test.db")).await.unwrap();
+        crate::indexer::resolve_call_graph(&store, false)
+            .await
+            .unwrap();
+        for (parent, caller, target) in [
+            ("a.rs::S", "a.rs::S::From<u8>::from", "a.rs::byte"),
+            ("a.rs::S", "a.rs::S::From<u16>::from", "a.rs::word"),
+            ("b.go", "b.go::init#1", "b.go::First"),
+            ("b.go", "b.go::init#2", "b.go::Second"),
+        ] {
+            let incoming = store.callers(caller).await.unwrap();
+            assert_eq!(incoming.len(), 1, "{caller}");
+            assert_eq!(incoming[0].kind, EdgeKind::Contains);
+            assert_eq!(incoming[0].from_node.fqn, parent);
+            assert_eq!(
+                store.callees(caller).await.unwrap(),
+                vec![(target.to_owned(), EdgeKind::Calls)],
+                "{caller}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn call_sites_persist_cascade_and_reindex() {
         let (store, _dir) = sample_store().await;
         let sites = GraphStore::persisted_call_sites(&store.read_conn)

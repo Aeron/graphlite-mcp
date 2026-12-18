@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use super::{field_text, node_text, parse_tree, synthetic_file_result};
@@ -16,17 +18,27 @@ pub fn parse_rust(source: &str, rel_path: &str) -> ParseResult {
 
     let src = source.as_bytes();
     let root = tree.root_node();
-    walk_block(src, root, rel_path, rel_path, &mut result);
-    result.call_sites = extract_call_sites_from_tree(src, root, rel_path);
+    // Sharing one method namespace across modules that import the same type
+    let mut methods = Vec::new();
+    walk_block(src, root, rel_path, rel_path, &mut result, &mut methods);
+    emit_methods(src, methods, &mut result);
     result
 }
 
-fn walk_block(
+struct Method<'tree> {
+    implementation: Node<'tree>,
+    function: Node<'tree>,
+    type_fqn: String,
+    fqn: String,
+}
+
+fn walk_block<'tree>(
     src: &[u8],
-    parent: Node<'_>,
+    parent: Node<'tree>,
     file: &str,
     container_fqn: &str,
     result: &mut ParseResult,
+    methods: &mut Vec<Method<'tree>>,
 ) {
     let mut cursor = parent.walk();
     for child in parent.named_children(&mut cursor) {
@@ -53,10 +65,10 @@ fn walk_block(
                 handle_named_item(src, child, container_fqn, NodeKind::Var, result);
             }
             "mod_item" => {
-                handle_mod(src, child, file, container_fqn, result);
+                handle_mod(src, child, file, container_fqn, result, methods);
             }
             "impl_item" => {
-                handle_impl(src, child, container_fqn, result);
+                handle_impl(src, child, container_fqn, methods);
             }
             "use_declaration" => {
                 handle_use(src, child, file, result);
@@ -79,6 +91,11 @@ fn handle_named_item(
         return;
     }
     let fqn = make_fqn(container_fqn, name);
+    if kind == NodeKind::Fn
+        && let Some(body) = node.child_by_field_name("body")
+    {
+        collect_call_exprs(src, body, &fqn, &mut result.call_sites);
+    }
     let pos = node.start_position();
     result.nodes.push(ParsedNode {
         kind,
@@ -94,12 +111,13 @@ fn handle_named_item(
     });
 }
 
-fn handle_mod(
+fn handle_mod<'tree>(
     src: &[u8],
-    node: Node<'_>,
+    node: Node<'tree>,
     file: &str,
     container_fqn: &str,
     result: &mut ParseResult,
+    methods: &mut Vec<Method<'tree>>,
 ) {
     let name = field_text(node, "name", src);
     if name.is_empty() {
@@ -122,11 +140,16 @@ fn handle_mod(
 
     // Walking the module body if it's an inline mod
     if let Some(body) = node.child_by_field_name("body") {
-        walk_block(src, body, file, &fqn, result);
+        walk_block(src, body, file, &fqn, result, methods);
     }
 }
 
-fn handle_impl(src: &[u8], node: Node<'_>, container_fqn: &str, result: &mut ParseResult) {
+fn handle_impl<'tree>(
+    src: &[u8],
+    node: Node<'tree>,
+    container_fqn: &str,
+    methods: &mut Vec<Method<'tree>>,
+) {
     let Some(type_fqn) = impl_type_fqn(src, node, container_fqn) else {
         return;
     };
@@ -151,23 +174,85 @@ fn handle_impl(src: &[u8], node: Node<'_>, container_fqn: &str, result: &mut Par
             if name.is_empty() || name == "_" {
                 continue;
             }
-            let fqn = make_fqn(&method_prefix, name);
-            let pos = child.start_position();
-            result.nodes.push(ParsedNode {
-                kind: NodeKind::Method,
-                name: name.to_owned(),
-                fqn: fqn.clone(),
-                line: pos.row as u32 + 1,
-                col: pos.column as u32,
-            });
-            // Containment points to the type node, not the trait-qualified prefix
-            result.edges.push(ParsedEdge {
-                from_fqn: type_fqn.clone(),
-                to_fqn: fqn,
-                kind: EdgeKind::Contains,
+            methods.push(Method {
+                implementation: node,
+                function: child,
+                type_fqn: type_fqn.clone(),
+                fqn: make_fqn(&method_prefix, name),
             });
         }
     }
+}
+
+fn emit_methods(src: &[u8], mut methods: Vec<Method<'_>>, result: &mut ParseResult) {
+    // Restoring generic arguments only for methods sharing the same short key
+    let mut groups = HashMap::new();
+    for method in &mut methods {
+        groups
+            .entry(method.fqn.clone())
+            .or_insert_with(Vec::new)
+            .push(method);
+    }
+    for group in groups.into_values().filter(|group| group.len() > 1) {
+        let mut qualified = HashMap::new();
+        for method in group {
+            qualified
+                .entry(qualified_method_fqn(src, method))
+                .or_insert_with(Vec::new)
+                .push(method);
+        }
+
+        // Breaking remaining ties between identically spelled impls in source order
+        for (key, mut ties) in qualified {
+            if let [method] = ties.as_mut_slice() {
+                method.fqn = key;
+            } else {
+                for (index, method) in ties.into_iter().enumerate() {
+                    method.fqn = format!("{key}#{}", index + 1);
+                }
+            }
+        }
+    }
+
+    for method in methods {
+        let fqn = method.fqn;
+        if let Some(body) = method.function.child_by_field_name("body") {
+            collect_call_exprs(src, body, &fqn, &mut result.call_sites);
+        }
+        let pos = method.function.start_position();
+        result.nodes.push(ParsedNode {
+            kind: NodeKind::Method,
+            name: field_text(method.function, "name", src).to_owned(),
+            fqn: fqn.clone(),
+            line: pos.row as u32 + 1,
+            col: pos.column as u32,
+        });
+        // Containment points to the type node, not the trait-qualified prefix
+        result.edges.push(ParsedEdge {
+            from_fqn: method.type_fqn,
+            to_fqn: fqn,
+            kind: EdgeKind::Contains,
+        });
+    }
+}
+
+fn qualified_method_fqn(src: &[u8], method: &Method<'_>) -> String {
+    let receiver = field_text(method.implementation, "type", src);
+    let trait_name = field_text(method.implementation, "trait", src);
+    let name = field_text(method.function, "name", src);
+
+    // Preserving whitespace in the resolved file path, not in generic arguments
+    let scope = method
+        .type_fqn
+        .strip_suffix(&strip_generics(receiver))
+        .expect("impl_type_fqn ends with the base receiver");
+    let mut prefix = if trait_name.is_empty() {
+        receiver.to_owned()
+    } else {
+        make_fqn(receiver, trait_name)
+    };
+    prefix.retain(|ch| !ch.is_whitespace());
+    format!("{scope}{prefix}::{name}")
 }
 
 fn impl_type_fqn(src: &[u8], node: Node<'_>, container_fqn: &str) -> Option<String> {
@@ -226,71 +311,7 @@ fn handle_use(src: &[u8], node: Node<'_>, file: &str, result: &mut ParseResult) 
 /// bodies. Direct `self::` and `super::` calls use same-file function FQNs
 /// when known; other callee names retain their existing heuristic form.
 pub fn extract_call_sites(source: &str, rel_path: &str) -> Vec<(String, String)> {
-    let Some(tree) = parse_tree(source, tree_sitter_rust::LANGUAGE.into()) else {
-        return vec![];
-    };
-    extract_call_sites_from_tree(source.as_bytes(), tree.root_node(), rel_path)
-}
-
-fn extract_call_sites_from_tree(
-    src: &[u8],
-    root: Node<'_>,
-    rel_path: &str,
-) -> Vec<(String, String)> {
-    let mut sites = Vec::new();
-    walk_for_calls(src, root, rel_path, &mut sites);
-    sites
-}
-
-/// Walks declaration-level nodes to locate function/method bodies.
-fn walk_for_calls(
-    src: &[u8],
-    parent: Node<'_>,
-    container_fqn: &str,
-    sites: &mut Vec<(String, String)>,
-) {
-    let mut cursor = parent.walk();
-    for child in parent.named_children(&mut cursor) {
-        match child.kind() {
-            "function_item" => {
-                let name = field_text(child, "name", src);
-                if name.is_empty() {
-                    continue;
-                }
-                let caller_fqn = format!("{container_fqn}::{name}");
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_call_exprs(src, body, &caller_fqn, sites);
-                }
-            }
-            "impl_item" => {
-                let Some(type_fqn) = impl_type_fqn(src, child, container_fqn) else {
-                    continue;
-                };
-                // Mirroring handle_impl's trait-qualified prefix so a caller
-                // inside a trait method matches its node FQN
-                let trait_name = strip_generics(field_text(child, "trait", src));
-                let impl_fqn = if trait_name.is_empty() {
-                    type_fqn
-                } else {
-                    make_fqn(&type_fqn, &trait_name)
-                };
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk_for_calls(src, body, &impl_fqn, sites);
-                }
-            }
-            "mod_item" => {
-                let name = field_text(child, "name", src);
-                if name.is_empty() {
-                    continue;
-                }
-                let mod_fqn = format!("{container_fqn}::{name}");
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk_for_calls(src, body, &mod_fqn, sites);
-                }
-            }
-            _ => {}
-        }
-    }
+    parse_rust(source, rel_path).call_sites
 }
 
 /// Recursively collects call_expression and method_call_expression in a subtree.
@@ -592,6 +613,46 @@ mod tests {
             "src/lib.rs::Foo::Debug::fmt",
             EdgeKind::Contains
         ));
+    }
+
+    #[test]
+    fn only_colliding_methods_restore_impl_arguments_across_modules() {
+        let source = r#"
+            struct S<T>(T);
+            impl S<u16> { fn run() { word(); } fn unique() {} }
+            mod inner {
+                use super::S;
+                impl S< u8 > { fn run() { byte(); } }
+            }
+        "#;
+        let result = parse_rust(source, "a.rs");
+        assert_eq!(find_fqn(&result, "unique"), Some("a.rs::S::unique"));
+        for (key, target) in [("a.rs::S<u16>::run", "word"), ("a.rs::S<u8>::run", "byte")] {
+            assert!(result.nodes.iter().any(|n| n.name == "run" && n.fqn == key));
+            assert!(has_edge(&result, "a.rs::S", key, EdgeKind::Contains));
+            assert!(has_site(&result.call_sites, key, target));
+        }
+    }
+
+    #[test]
+    fn identically_spelled_impls_use_ordinals_within_their_qualified_key() {
+        let source = r#"
+            struct S;
+            mod a { use super::S; struct T; impl From<T> for S { fn from(_: T) -> S { first() } } }
+            impl From<u8> for S { fn from(_: u8) -> S { byte() } }
+            mod b { use super::S; struct T; impl From<T> for S { fn from(_: T) -> S { second() } } }
+        "#;
+        for source in [source.to_owned(), format!("\n\n{source}")] {
+            let result = parse_rust(&source, "my dir/a.rs");
+            assert_eq!(
+                result.call_sites,
+                [
+                    ("my dir/a.rs::S::From<T>::from#1".into(), "first".into()),
+                    ("my dir/a.rs::S::From<u8>::from".into(), "byte".into()),
+                    ("my dir/a.rs::S::From<T>::from#2".into(), "second".into()),
+                ]
+            );
+        }
     }
 
     #[test]
