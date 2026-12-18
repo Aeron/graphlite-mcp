@@ -4,6 +4,7 @@ use rmcp::{
     ErrorData as McpError, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
+    service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
 };
 
@@ -44,16 +45,28 @@ impl GraphServer {
     async fn graph_index(
         &self,
         Parameters(p): Parameters<IndexParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.project.store();
-        let root = self.project.root();
-        let _maintenance = self.project.maintenance().lock().await;
+        let Some(_maintenance) = context
+            .ct
+            .run_until_cancelled(self.project.maintenance().lock())
+            .await
+        else {
+            return Err(tool_err_mcp("request cancelled"));
+        };
 
+        let root = self.project.root();
         let target = match indexer::resolve_index_target(p.path.as_deref(), root) {
             Ok(target) => target,
             Err(error) => return tool_err(error),
         };
-        match indexer::index_project(&target, root, store, p.force).await {
+        // Checking again because a ready lock can win the cancellation race
+        if context.ct.is_cancelled() {
+            return Err(tool_err_mcp("request cancelled"));
+        }
+
+        // Holding maintenance through call repair even after cancellation
+        match indexer::index_project(&target, root, self.project.store(), p.force).await {
             Ok(()) => tool_ok(self.project.stats().await.map_err(tool_err_mcp)?),
             Err(e) => tool_err(e),
         }
@@ -224,7 +237,87 @@ fn tool_err_mcp(msg: impl std::fmt::Display) -> McpError {
 
 #[cfg(test)]
 mod server_tests {
+    use std::{future::poll_fn, pin::pin, time::Duration};
+
+    use rmcp::ServiceExt;
+    use tokio::{io::duplex, sync::Notify};
+
     use super::*;
+    use crate::worker::{Registry, test_spec};
+
+    struct IndexProbe {
+        server: GraphServer,
+        waiting: Notify,
+        finished: Notify,
+    }
+
+    impl ServerHandler for IndexProbe {
+        fn get_info(&self) -> ServerConfig {
+            self.server.get_info()
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, McpError> {
+            let mut call = pin!(self.server.call_tool(request, context));
+            let result = poll_fn(|cx| {
+                let poll = call.as_mut().poll(cx);
+                if poll.is_pending() {
+                    self.waiting.notify_one();
+                }
+                poll
+            })
+            .await;
+            self.finished.notify_one();
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_graph_index_leaves_the_store_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Registry::default()
+            .project(&test_spec(dir.path(), &dir.path().join("graph.db"), false))
+            .await
+            .unwrap();
+        let barrier = project.maintenance().lock().await;
+        std::fs::write(dir.path().join("queued.rs"), "fn queued() {}\n").unwrap();
+        let before = project.store().indexed_file_mtimes().await.unwrap();
+        assert!(before.is_empty());
+
+        let probe = IndexProbe {
+            server: GraphServer::new(Arc::clone(&project)),
+            waiting: Notify::new(),
+            finished: Notify::new(),
+        };
+        let (upstream, downstream) = duplex(4096);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (worker, client) = tokio::join!(probe.serve(upstream), ().serve(downstream));
+            let worker = worker.unwrap();
+            let client = client.unwrap();
+            let params = CallToolRequestParams::new("graph_index").with_arguments(
+                JsonObject::from_iter([("path".into(), "queued.rs".into()), ("force".into(), true.into())]),
+            );
+
+            // Dropping the request only after its handler is waiting for maintenance
+            {
+                let mut request = pin!(client.peer().call_tool(params));
+                tokio::select! {
+                    result = &mut request => panic!("graph_index finished before cancellation: {result:?}"),
+                    () = worker.service().waiting.notified() => {}
+                }
+            }
+            worker.service().finished.notified().await;
+        })
+        .await
+        .expect("cancelled graph_index did not finish while maintenance was held");
+
+        drop(barrier);
+        let _maintenance = project.maintenance().lock().await;
+        assert_eq!(project.store().indexed_file_mtimes().await.unwrap(), before);
+    }
 
     #[test]
     fn tool_errors_preserve_source_chains() {

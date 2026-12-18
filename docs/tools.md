@@ -34,8 +34,11 @@ treating filesystem errors as deletions. Even if a scan fails, GraphLite
 attempts to publish calls for committed files before reporting the error.
 
 Every MCP session can run this tool; proxy sessions forward it to the shared
-worker that owns project maintenance. Direct `tool index` exits with an error
-when the same per-project maintenance lock is held by the worker.
+worker that owns project maintenance. If the worker observes cancellation before
+a scan starts, it skips the scan. Once a scan starts, the worker holds the lock
+through call repair even if the caller cancels or disconnects. The proxy does
+not replay cancelled requests. Direct `tool index` exits with an error when the
+same per-project maintenance lock is held by the worker.
 
 | Parameter | Required | Description |
 |---|---|---|
