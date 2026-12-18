@@ -59,13 +59,17 @@ authority are case-insensitive; GraphLite preserves path case and decodes
 percent-encoded UTF-8 names. Remote hosts, other schemes, malformed escapes,
 and URI queries or fragments are skipped.
 
-Relative paths become absolute before database hashing. Parent segments such
-as `/..` are resolved before hashing and validation, using filesystem resolution
-when possible and lexical normalization otherwise. Filesystem-root and home
-directory aliases, including symlinks, require `--allow-root true` or
-`--allow-home true`. Other symlink paths retain their existing database identity.
-Existing GraphLite databases keyed by a path containing `..` are not migrated;
-re-index the resolved project if needed.
+Relative paths become absolute before database hashing. GraphLite removes
+redundant separators, including trailing slashes, without resolving symlinks.
+Parent segments such as `/..` still use filesystem resolution when possible
+and lexical normalization otherwise. Filesystem-root and home directory
+aliases, including symlinks, require `--allow-root true` or `--allow-home true`.
+Other symlink paths retain their own database identity.
+
+Caches keyed by an old spelling are not migrated. If an existing cache was
+keyed by a trailing slash or another spelling that now resolves differently,
+reindex the project. For source path changes that affect an existing cache,
+see [FQN format](graph.md#fqn-format).
 
 Both servers select one project, not an entire MCP root set. In multi-root
 workspaces, set a stable absolute `GRAPHLITE_PROJECT_PATH` to the repository

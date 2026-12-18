@@ -202,9 +202,13 @@ impl Config {
                 normalized
             })
         } else {
-            path
+            // Removing redundant separators without resolving symlinks
+            path.components().collect()
         };
-        let path = path.to_string_lossy().into_owned();
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("project path is not valid UTF-8"))?;
 
         if !self.allow_root
             && (path == "/"
@@ -512,6 +516,25 @@ mod tests {
     }
 
     #[test]
+    fn resolve_separator_aliases_share_cwd_identity() {
+        let c = config_no_path();
+        let cwd = c.resolve_project_path(&[]).unwrap();
+        let explicit = config(&format!("{cwd}//"))
+            .resolve_project_path(&[])
+            .unwrap();
+        let uri_path = cwd
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let uri = c
+            .resolve_project_path(&[format!("file://{uri_path}/./")])
+            .unwrap();
+        assert_eq!(explicit, cwd);
+        assert_eq!(uri, cwd);
+        assert_eq!(c.db_path_for(&explicit), c.db_path_for(&uri));
+    }
+
+    #[test]
     fn resolve_rejects_broad_path_aliases() {
         for path in ["/", "/..", "/../..", "/missing-project/../.."] {
             assert!(config(path).resolve_project_path(&[]).is_err(), "{path}");
@@ -578,7 +601,7 @@ mod tests {
         let link = root.join("alias");
         std::os::unix::fs::symlink(target, &link).unwrap();
         assert_eq!(
-            config(link.to_str().unwrap())
+            config(&format!("{}/", link.display()))
                 .resolve_project_path(&[])
                 .unwrap(),
             link.to_str().unwrap()

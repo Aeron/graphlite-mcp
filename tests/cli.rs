@@ -85,6 +85,49 @@ fn text_escapes_filename_controls_but_json_keeps_the_fqn() {
 }
 
 #[test]
+fn file_keys_keep_backslashes_distinct_during_lookup_and_scoped_pruning() {
+    let project = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir().unwrap();
+    let nested = "a/b.rs";
+    let flat = r"a\b.rs";
+    fs::create_dir(project.path().join("a")).unwrap();
+    fs::write(project.path().join(nested), "fn nested() {}").unwrap();
+    fs::write(project.path().join(flat), "fn flat() {}").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+            .args(["tool", "--format", "json", "--db-dir"])
+            .arg(db_dir.path())
+            .args(args)
+            .current_dir(project.path())
+            .env_remove("GRAPHLITE_PROJECT_PATH")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let root = project.path().canonicalize().unwrap();
+    assert_eq!(
+        run(&["index", "--project-path", &format!("{}/", root.display())])["total_files"],
+        2
+    );
+    for (file, symbol) in [(nested, "nested"), (flat, "flat")] {
+        let outline = run(&["file-symbols", file]);
+        assert_eq!(outline["file"], file);
+        assert_eq!(outline["symbols"][0]["symbol"], symbol);
+    }
+
+    fs::remove_file(project.path().join(nested)).unwrap();
+    assert_eq!(run(&["index", "a"])["total_files"], 1);
+    assert_eq!(run(&["find", "flat"])[0]["fqn"], format!("{flat}::flat"));
+    assert_eq!(run(&["find", "nested"]), serde_json::json!([]));
+}
+
+#[test]
 fn invalid_index_target_does_not_create_storage() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = project.path().join("missing-db-dir");

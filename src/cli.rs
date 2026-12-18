@@ -148,14 +148,13 @@ async fn file_symbols(
     args: FileSymbolsParams,
 ) -> Result<()> {
     let (root, store) = open_store(config).await?;
-    let file = indexer::resolve_project_relative_path(args.file.as_ref(), &root)?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let relative = indexer::resolve_project_relative_path(args.file.as_ref(), &root)?;
+    let file = indexer::file_key(&relative)?;
     let nodes = match store {
-        Some(store) => store.file_symbols(&file).await?,
+        Some(store) => store.file_symbols(file).await?,
         None => Vec::new(),
     };
-    write_value(format, file_symbols_json(&file, &nodes)?)
+    write_value(format, file_symbols_json(file, &nodes)?)
 }
 
 async fn callers(config: &Config, format: OutputFormat, args: FqnParams) -> Result<()> {

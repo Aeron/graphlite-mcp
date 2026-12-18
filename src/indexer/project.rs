@@ -54,6 +54,9 @@ pub async fn scan_project(
         force,
     )
     .await?;
+    if let Some(error) = scan.failed.iter().find_map(|path| file_key(path).err()) {
+        return Err(error);
+    }
     if !scan.failed.is_empty() || !scan.walk_complete {
         bail!("index scan incomplete; unreadable or unseen files may retain stale entries");
     }
@@ -145,7 +148,14 @@ pub(super) async fn scan_paths(
             if !reconcile_all && !scoped {
                 continue;
             }
-            let rel = relative.to_string_lossy().replace('\\', "/");
+            let rel = match file_key(relative) {
+                Ok(key) => key.to_owned(),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping unsupported source path");
+                    failed.insert(relative.to_owned());
+                    continue;
+                }
+            };
             seen.insert(rel.clone());
             let mtime = match entry.metadata().map_err(anyhow::Error::from).and_then(metadata_mtime) {
                 Ok(m) => m,
@@ -459,6 +469,13 @@ pub(crate) fn resolve_index_target(path: Option<&str>, root: &Path) -> Result<Pa
         );
     }
     Ok(target)
+}
+
+/// Returns the exact UTF-8 key for a project-relative path.
+pub(crate) fn file_key(relative: &Path) -> Result<&str> {
+    relative
+        .to_str()
+        .ok_or_else(|| anyhow!("source path is not valid UTF-8: {relative:?}"))
 }
 
 /// Resolves a supported path form to a path relative to the project root.
@@ -893,6 +910,16 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         assert!(scan_project(&root, &root, &store, false).await.unwrap());
         assert!(store.indexed_file_mtimes().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_key_rejects_non_utf8_instead_of_aliasing_valid_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let invalid = Path::new(OsStr::from_bytes(b"a\xff.rs"));
+        let error = super::file_key(invalid).unwrap_err();
+        assert!(error.to_string().contains("source path is not valid UTF-8"));
+        assert_eq!(super::file_key(Path::new("a�.rs")).unwrap(), "a�.rs");
     }
 
     #[tokio::test]

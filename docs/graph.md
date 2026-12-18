@@ -30,7 +30,13 @@ name index; see
 ## FQN format
 
 All symbols use: `{relative_file_path}::{container}::{name}` or
-`{relative_file_path}::{name}` for top-level.
+`{relative_file_path}::{name}` for top-level. File keys use UTF-8 and preserve
+literal backslashes on Unix. Scans report non-UTF-8 source paths as unsupported
+rather than indexing them under lossy aliases.
+
+If an older cache indexed a filename containing a literal backslash, run a
+full forced index to repair keys and their FQNs. Update any saved references
+that used the old keys.
 
 Examples:
 - `src/db/store.rs`: file node

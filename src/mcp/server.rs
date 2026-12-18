@@ -102,12 +102,16 @@ impl GraphServer {
     ) -> Result<CallToolResult, McpError> {
         let store = self.project.store();
         let root = self.project.root();
-        let file = match indexer::resolve_project_relative_path(Path::new(&p.file), root) {
-            Ok(path) => path.to_string_lossy().replace('\\', "/"),
+        let relative = match indexer::resolve_project_relative_path(Path::new(&p.file), root) {
+            Ok(path) => path,
             Err(error) => return tool_err(error),
         };
-        let nodes = store.file_symbols(&file).await.map_err(tool_err_mcp)?;
-        tool_ok(file_symbols_json(&file, &nodes).map_err(tool_err_mcp)?)
+        let file = match indexer::file_key(&relative) {
+            Ok(file) => file,
+            Err(error) => return tool_err(error),
+        };
+        let nodes = store.file_symbols(file).await.map_err(tool_err_mcp)?;
+        tool_ok(file_symbols_json(file, &nodes).map_err(tool_err_mcp)?)
     }
 
     /// Returns nodes that have an edge pointing to the given target.
