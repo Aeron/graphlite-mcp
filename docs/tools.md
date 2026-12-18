@@ -70,7 +70,8 @@ supersedes the initial result. It does not change the historical `startup` field
 
 Matches the start of a symbol's unqualified name, with case sensitivity.
 Use grep to search source text. The tool skips file nodes unless `kind` is
-`file`. It returns TOON rows with `fqn`, `kind`, and `line`.
+`file`. It returns TOON rows with `fqn`, `kind`, and `line`, sorted by name
+then FQN.
 
 | Parameter | Required | Description |
 |---|---|---|
@@ -164,7 +165,7 @@ paths can appear without a matching node.
 
 Returns the top nodes by total edge degree as flat TOON rows with `fqn`,
 `kind`, `line`, `in_degree`, and `out_degree`. Use early to orient in an
-unfamiliar project and find architectural hotspots. High `out_degree` means
+unfamiliar project and find architectural hotspots. Ties sort by FQN. High `out_degree` means
 the node depends on many things; high `in_degree` means many things depend
 on it.
 

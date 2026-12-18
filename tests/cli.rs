@@ -128,6 +128,47 @@ fn file_keys_keep_backslashes_distinct_during_lookup_and_scoped_pruning() {
 }
 
 #[test]
+fn limited_find_and_hubs_keep_fqn_order_after_forced_index() {
+    let project = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    for file in ["c.rs", "b.rs", "a.rs"] {
+        fs::write(project.path().join(file), "fn run() {}\n").unwrap();
+    }
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_graphlite"))
+            .args(["tool", "--format", "json", "--project-path"])
+            .arg(project.path())
+            .arg("--db-dir")
+            .arg(db.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    for index in [&["index"][..], &["index", "a.rs", "--force"]] {
+        run(index);
+        for args in [
+            &["find", "run", "--limit", "2"][..],
+            &["hubs", "--top-n", "2"],
+        ] {
+            let result = run(args);
+            let fqns: Vec<_> = result
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["fqn"].as_str().unwrap())
+                .collect();
+            assert_eq!(fqns, ["a.rs::run", "b.rs::run"]);
+        }
+    }
+}
+
+#[test]
 fn invalid_index_target_does_not_create_storage() {
     let project = tempfile::tempdir().unwrap();
     let db_dir = project.path().join("missing-db-dir");

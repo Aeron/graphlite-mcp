@@ -12,7 +12,9 @@ use libsql::{Builder, Connection, Database, OpenFlags, Value};
 use tokio::sync::Mutex;
 
 use super::{
-    helpers::{get_node_by_fqn, parse_edge_kind, parse_node_row, read_edge_list},
+    helpers::{
+        get_node_by_fqn, parse_edge_kind, parse_node_row, prefix_upper_bound, read_edge_list,
+    },
     migrations,
     types::{
         EdgeKind, EdgeList, EdgeWithNode, GraphStats, Language, Neighbors, Node, NodeKind,
@@ -284,19 +286,23 @@ impl GraphStore {
         limit: i64,
     ) -> Result<Vec<Node>> {
         let conn = &self.read_conn;
-        let mut clauses: Vec<String> = vec!["instr(name, ?) = 1".to_owned()];
-        let mut params: Vec<Value> = vec![Value::Text(prefix.to_owned())];
+        let mut clauses = vec!["name >= ?"];
+        let mut params = vec![Value::Text(prefix.to_owned())];
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            clauses.push("name < ?");
+            params.push(Value::Text(upper));
+        }
 
         // Hiding file nodes from general queries unless explicitly requested
         if kind.map(|k| k != NodeKind::File).unwrap_or(true) {
-            clauses.push("kind != 'file'".to_owned());
+            clauses.push("kind != 'file'");
         }
         if let Some(lang) = language {
-            clauses.push("language = ?".to_owned());
+            clauses.push("language = ?");
             params.push(Value::Text(lang.to_string()));
         }
         if let Some(k) = kind {
-            clauses.push("kind = ?".to_owned());
+            clauses.push("kind = ?");
             params.push(Value::Text(k.to_string()));
         }
         params.push(Value::Integer(limit));
@@ -305,7 +311,7 @@ impl GraphStore {
         let sql = format!(
             "select id, kind, fqn, line
              from nodes {where_clause}
-             order by name limit ?"
+             order by name, fqn limit ?"
         );
 
         let mut rows = conn.query(&sql, libsql::params_from_iter(params)).await?;
@@ -500,7 +506,7 @@ impl GraphStore {
                         (select count(*) from edges where to_fqn = n.fqn) as in_deg
                  from nodes n
                  where n.kind != 'file'
-                 order by (out_deg + in_deg) desc
+                 order by (out_deg + in_deg) desc, n.fqn
                  limit ?",
                 libsql::params_from_iter([Value::Integer(top_n)]),
             )
@@ -971,6 +977,13 @@ mod tests {
             ("src/a.rs", "A_b%"),
             ("src/b.rs", "a_b%"),
             ("src/c.rs", "Axb%"),
+            ("src/d.rs", "Élan"),
+            ("src/e.rs", "élan"),
+            ("src/f.rs", "\u{d7ff}before_gap"),
+            ("src/g.rs", "\u{e000}after_gap"),
+            ("src/h.rs", "a\u{10ffff}suffix"),
+            ("src/i.rs", "b_after_carry"),
+            ("src/j.rs", "\u{10ffff}suffix"),
         ] {
             store
                 .index_file(
@@ -992,17 +1005,18 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let found = store.find_nodes("A_b%", None, None, 10).await.unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].fqn, "src/a.rs::A_b%");
-        assert!(
-            store
-                .find_nodes("a_b", None, None, 10)
-                .await
-                .unwrap()
-                .iter()
-                .all(|node| node.fqn == "src/b.rs::a_b%")
-        );
+        for (prefix, expected) in [
+            ("A_b%", "src/a.rs::A_b%"),
+            ("a_b", "src/b.rs::a_b%"),
+            ("É", "src/d.rs::Élan"),
+            ("\u{d7ff}", "src/f.rs::\u{d7ff}before_gap"),
+            ("a\u{10ffff}", "src/h.rs::a\u{10ffff}suffix"),
+            ("\u{10ffff}", "src/j.rs::\u{10ffff}suffix"),
+        ] {
+            let found = store.find_nodes(prefix, None, None, 10).await.unwrap();
+            assert_eq!(found.len(), 1, "prefix {prefix:?}");
+            assert_eq!(found[0].fqn, expected);
+        }
     }
 
     #[tokio::test]

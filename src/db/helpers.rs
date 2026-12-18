@@ -43,6 +43,24 @@ pub(super) async fn get_node_by_fqn(conn: &libsql::Connection, fqn: &str) -> Res
     }
 }
 
+/// Computes the exclusive upper bound for a literal prefix in UTF-8 binary order.
+pub(super) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    for (offset, ch) in prefix.char_indices().rev() {
+        // Carrying past the largest scalar and skipping the surrogate gap
+        let next = if ch == '\u{d7ff}' {
+            0xe000
+        } else {
+            u32::from(ch) + 1
+        };
+        if let Some(next) = char::from_u32(next) {
+            let mut bound = prefix[..offset].to_owned();
+            bound.push(next);
+            return Some(bound);
+        }
+    }
+    None
+}
+
 const EDGE_LIST_LIMIT: usize = 250;
 
 /// Reads one extra row to distinguish an exact fit from a truncated list.
