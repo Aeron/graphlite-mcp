@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     path::{Component, Path, PathBuf},
-    sync::Weak,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -16,97 +16,214 @@ use super::project;
 use crate::{parser, worker::ProjectHandle};
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
+const MAX_BATCH_AGE: Duration = Duration::from_secs(2);
+const MAX_PENDING_PATHS: usize = 1024;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-type Events = mpsc::UnboundedReceiver<notify::Result<Event>>;
+struct Batch {
+    paths: HashSet<PathBuf>,
+    reconcile_all: bool,
+    first_at: Instant,
+    last_at: Instant,
+}
+
+impl Batch {
+    fn deadline(&self) -> Instant {
+        (self.first_at + MAX_BATCH_AGE).min(self.last_at + DEBOUNCE)
+    }
+
+    fn record_path(pending: &mut Option<Self>, path: &Path, reconcile_all: bool, now: Instant) {
+        let batch = pending.get_or_insert_with(|| Self {
+            paths: HashSet::new(),
+            reconcile_all: false,
+            first_at: now,
+            last_at: now,
+        });
+        batch.last_at = batch.last_at.max(now);
+        batch.reconcile_all |= reconcile_all;
+        if batch.paths.contains(Path::new("")) || batch.paths.contains(path) {
+            return;
+        }
+        if path.as_os_str().is_empty() || batch.paths.len() == MAX_PENDING_PATHS {
+            // Forcing a full scan because dropped paths can have unchanged mtimes
+            batch.paths = HashSet::from([PathBuf::new()]);
+        } else {
+            batch.paths.insert(path.to_owned());
+        }
+    }
+}
+
+struct EventSender {
+    root: PathBuf,
+    pending: Arc<Mutex<Option<Batch>>>,
+    wake: mpsc::Sender<()>,
+}
+
+impl EventSender {
+    fn send(&self, event: notify::Result<Event>, now: Instant) {
+        let mut pending = self.pending.lock().unwrap();
+        let was_empty = pending.is_none();
+        record_event(&mut pending, &self.root, event, now);
+        if was_empty && pending.is_some() {
+            // Waking for new batches only because later events cannot shorten their deadline
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
+pub(crate) struct Events {
+    pending: Arc<Mutex<Option<Batch>>>,
+    wake: mpsc::Receiver<()>,
+}
+
+impl Events {
+    async fn ready(&mut self, retry_at: Option<Instant>) -> bool {
+        loop {
+            let batch_at = self.pending.lock().unwrap().as_ref().map(Batch::deadline);
+            if let Some(deadline) = batch_at.into_iter().chain(retry_at).min() {
+                if deadline <= Instant::now() {
+                    return true;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {},
+                    wake = self.wake.recv() => if wake.is_none() { return false; },
+                }
+            } else if self.wake.recv().await.is_none() {
+                return false;
+            }
+        }
+    }
+}
+
+fn event_channel(root: &Path) -> (EventSender, Events) {
+    let pending = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::channel(1);
+    (
+        EventSender {
+            root: root.to_owned(),
+            pending: Arc::clone(&pending),
+            wake: tx,
+        },
+        Events { pending, wake: rx },
+    )
+}
 
 /// Subscribes before publishing the project so watcher setup errors reach the client.
 pub(crate) fn subscribe(root: &Path) -> Result<(RecommendedWatcher, Events)> {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = event_channel(root);
     let mut watcher = RecommendedWatcher::new(
-        move |event| {
-            let _ = tx.send(event);
-        },
+        move |event| tx.send(event, Instant::now()),
         Config::default(),
     )?;
     watcher.watch(root, RecursiveMode::Recursive)?;
     Ok((watcher, rx))
 }
 
+fn record_event(
+    pending: &mut Option<Batch>,
+    root: &Path,
+    event: notify::Result<Event>,
+    now: Instant,
+) {
+    let event = match event {
+        Ok(event) => event,
+        Err(error) => {
+            tracing::warn!(%error, "watcher backend error; scheduling a project rescan");
+            Batch::record_path(pending, Path::new(""), true, now);
+            return;
+        }
+    };
+    if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
+        Batch::record_path(pending, Path::new(""), true, now);
+        return;
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return;
+    }
+    let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+    let maybe_directory = matches!(
+        event.kind,
+        EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+            | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+    );
+    for path in event.paths {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            continue;
+        }
+        let ignore_change = relative
+            .file_name()
+            .is_some_and(|name| name == ".gitignore");
+        // Reconciling both sides of renames, even if only one side was reported
+        if rename
+            || ignore_change
+            || maybe_directory
+            || parser::language_from_path(relative).is_some()
+        {
+            Batch::record_path(pending, relative, rename || ignore_change, now);
+        }
+    }
+}
+
 pub(crate) async fn watch_loop(root: PathBuf, project: Weak<ProjectHandle>, mut rx: Events) {
     let mut paths = HashSet::new();
     let mut reconcile_all = false;
-    let mut retry_calls = false;
+    let mut retry_at = None;
     let mut retry_delay = RETRY_DELAY;
-    let mut deadline = Instant::now();
-    loop {
-        tokio::select! {
-            event = rx.recv() => {
-                let Some(event) = event else { break };
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        tracing::warn!(%error, "watcher backend error; scheduling a project rescan");
-                        paths.insert(PathBuf::new());
-                        deadline = Instant::now() + DEBOUNCE;
-                        continue;
-                    }
-                };
-                if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
-                    paths.insert(PathBuf::new());
-                    deadline = Instant::now() + DEBOUNCE;
-                    continue;
+    while rx.ready(retry_at).await {
+        // Keeping the registry entry and writer lock alive only during a batch
+        let Some(handle) = project.upgrade() else {
+            break;
+        };
+        let _maintenance = handle.maintenance().lock().await;
+        let store = handle.store();
+
+        // Taking pending paths before the scan so later events start a separate batch
+        let batch = rx.pending.lock().unwrap().take();
+        if let Some(batch) = batch {
+            if batch.paths.contains(Path::new("")) {
+                paths = batch.paths;
+            } else if !paths.contains(Path::new("")) {
+                paths.extend(batch.paths);
+            }
+            reconcile_all |= batch.reconcile_all;
+        }
+        if !paths.is_empty() || reconcile_all {
+            match project::scan_paths(&root, store, paths.clone(), reconcile_all, true).await {
+                Ok(scan) => {
+                    paths = scan.failed;
+                    reconcile_all = !scan.walk_complete;
                 }
-                if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
-                    continue;
-                }
-                let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
-                let maybe_directory = matches!(event.kind,
-                    EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
-                    | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
-                );
-                for path in event.paths {
-                    let Ok(relative) = path.strip_prefix(&root) else { continue };
-                    if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
-                        continue;
-                    }
-                    let ignore_change = relative.file_name().is_some_and(|name| name == ".gitignore");
-                    // Reconciling both sides of renames, even if only one side was reported
-                    reconcile_all |= rename || ignore_change;
-                    if rename || ignore_change || maybe_directory || parser::language_from_path(relative).is_some() {
-                        paths.insert(relative.to_owned());
-                        deadline = Instant::now() + DEBOUNCE;
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"), "watcher scan failed; will retry");
+                    // Bounding retained paths across repeated scan errors
+                    if paths.len() > MAX_PENDING_PATHS {
+                        paths = HashSet::from([PathBuf::new()]);
                     }
                 }
             }
-            _ = tokio::time::sleep_until(deadline), if !paths.is_empty() || reconcile_all || retry_calls => {
-                // Keeping the registry entry and writer lock alive only during a batch
-                let Some(handle) = project.upgrade() else { break };
-                let _maintenance = handle.maintenance().lock().await;
-                let store = handle.store();
-                if !paths.is_empty() || reconcile_all {
-                    match project::scan_paths(&root, store, paths.clone(), reconcile_all, true).await {
-                        Ok(scan) => {
-                            paths = scan.failed;
-                            reconcile_all = !scan.walk_complete;
-                        }
-                        Err(error) => tracing::warn!(error = %format_args!("{error:#}"), "watcher scan failed; will retry"),
-                    }
-                }
-                retry_calls = if let Err(error) = project::resolve_call_graph(store, false).await {
-                    tracing::warn!(error = %format_args!("{error:#}"), "call-graph rebuild failed; will retry");
-                    true
-                } else {
-                    false
-                };
-                deadline = Instant::now() + retry_delay;
-                retry_delay = if paths.is_empty() && !reconcile_all && !retry_calls {
-                    RETRY_DELAY
-                } else {
-                    (retry_delay * 2).min(MAX_RETRY_DELAY)
-                };
-            }
+        }
+        let retry_calls = if let Err(error) = project::resolve_call_graph(store, false).await {
+            tracing::warn!(error = %format_args!("{error:#}"), "call-graph rebuild failed; will retry");
+            true
+        } else {
+            false
+        };
+        if paths.is_empty() && !reconcile_all && !retry_calls {
+            retry_at = None;
+            retry_delay = RETRY_DELAY;
+        } else {
+            retry_at = Some(Instant::now() + retry_delay);
+            retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
         }
     }
     tracing::debug!("watch loop exited");
@@ -114,7 +231,7 @@ pub(crate) async fn watch_loop(root: PathBuf, project: Weak<ProjectHandle>, mut 
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::fs;
 
     use crate::{
         db::GraphStore,
@@ -125,9 +242,11 @@ mod tests {
 
     use super::*;
 
-    fn send_event(tx: &mpsc::UnboundedSender<notify::Result<Event>>, kind: EventKind, path: &Path) {
-        tx.send(Ok(Event::new(kind).add_path(path.to_path_buf())))
-            .unwrap();
+    fn send_event(tx: &EventSender, kind: EventKind, path: &Path) {
+        tx.send(
+            Ok(Event::new(kind).add_path(path.to_path_buf())),
+            Instant::now(),
+        );
     }
 
     async fn wait_for_files(store: &GraphStore, expected: &[&str]) {
@@ -150,20 +269,119 @@ mod tests {
         .expect("watcher did not reconcile indexed files");
     }
 
-    async fn start_watcher(
-        root: &Path,
-        db_path: &Path,
-    ) -> (
-        Arc<ProjectHandle>,
-        mpsc::UnboundedSender<notify::Result<Event>>,
-    ) {
+    async fn start_watcher(root: &Path, db_path: &Path) -> (Arc<ProjectHandle>, EventSender) {
         let handle = Registry::default()
             .project(&test_spec(root, db_path, false))
             .await
             .unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = event_channel(root);
         tokio::spawn(watch_loop(root.to_path_buf(), Arc::downgrade(&handle), rx));
         (handle, tx)
+    }
+
+    #[tokio::test]
+    async fn sustained_ignored_events_cannot_postpone_source_update() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("generated")).unwrap();
+        fs::write(root.join(".gitignore"), "generated/\n").unwrap();
+        let (handle, tx) = start_watcher(&root, &dir.path().join("graph.db")).await;
+        let source = root.join("app.rs");
+        let ignored = root.join("generated/code.rs");
+        fs::write(&source, "fn app() {}\n").unwrap();
+
+        // Advancing event timestamps without depending on host timer precision
+        let interval = Duration::from_millis(150);
+        let first = Instant::now() - 14 * interval;
+        tx.send(
+            Ok(Event::new(EventKind::Create(CreateKind::File)).add_path(source)),
+            first,
+        );
+        for i in 1..=14 {
+            fs::write(&ignored, format!("fn generated_{i}() {{}}\n")).unwrap();
+            tx.send(
+                Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(ignored.clone())),
+                first + i * interval,
+            );
+        }
+        {
+            let pending = tx.pending.lock().unwrap();
+            let batch = pending.as_ref().unwrap();
+            assert_eq!(batch.deadline(), first + MAX_BATCH_AGE);
+            assert!(batch.deadline() < batch.last_at + DEBOUNCE);
+            assert_eq!(batch.paths.len(), 2);
+        }
+        wait_for_files(handle.store(), &["app.rs"]).await;
+    }
+
+    #[tokio::test]
+    async fn bounded_overflow_forces_reconciliation_after_maintenance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("app.rs");
+        let obsolete = root.join("obsolete.rs");
+        fs::write(&source, "fn original() {}\n").unwrap();
+        fs::write(&obsolete, "fn obsolete() {}\n").unwrap();
+        let mtime = source.metadata().unwrap().modified().unwrap();
+        let (handle, tx) = start_watcher(&root, &dir.path().join("graph.db")).await;
+        let store = handle.store();
+        let maintenance = handle.maintenance().lock().await;
+        project::scan_project(&root, &root, store, false)
+            .await
+            .unwrap();
+
+        let modify = EventKind::Modify(ModifyKind::Any);
+        for i in 0..MAX_PENDING_PATHS {
+            send_event(&tx, modify, &root.join(format!("generated/{i}.rs")));
+        }
+        send_event(&tx, modify, &root.join("generated/0.rs"));
+        assert_eq!(
+            tx.pending.lock().unwrap().as_ref().unwrap().paths.len(),
+            MAX_PENDING_PATHS
+        );
+
+        fs::remove_file(&obsolete).unwrap();
+        fs::write(&source, "fn updated() {}\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        send_event(&tx, modify, &source);
+        let late = root.join("late.rs");
+        fs::write(&late, "fn late() {}\n").unwrap();
+        send_event(&tx, EventKind::Create(CreateKind::File), &late);
+        assert_eq!(
+            tx.pending.lock().unwrap().as_ref().unwrap().paths,
+            HashSet::from([PathBuf::new()])
+        );
+        drop(maintenance);
+
+        wait_for_files(store, &["app.rs", "late.rs"]).await;
+        assert_eq!(
+            store.file_symbols("app.rs").await.unwrap()[0].fqn,
+            "app.rs::updated"
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_wakeup_does_not_hide_a_batch_arriving_after_handoff() {
+        let root = Path::new("project");
+        let (tx, mut rx) = event_channel(root);
+        let at = Instant::now() - MAX_BATCH_AGE;
+        let kind = EventKind::Modify(ModifyKind::Any);
+        tx.send(Ok(Event::new(kind).add_path(root.join("first.rs"))), at);
+        assert!(rx.ready(None).await);
+        let claimed = rx.pending.lock().unwrap().take().unwrap();
+        assert!(claimed.paths.contains(Path::new("first.rs")));
+        assert_eq!(tx.wake.capacity(), 0);
+
+        tx.send(Ok(Event::new(kind).add_path(root.join("late.rs"))), at);
+        assert!(rx.ready(None).await);
+        let pending = rx.pending.lock().unwrap().take().unwrap();
+        assert_eq!(pending.paths, HashSet::from([PathBuf::from("late.rs")]));
     }
 
     #[tokio::test]
@@ -226,15 +444,17 @@ mod tests {
         fs::remove_dir_all(root.join("sub")).unwrap();
         symlink(dir.path(), root.join("sub")).unwrap();
         fs::write(root.join("missed.rs"), "fn missed() {}\n").unwrap();
-        tx.send(Ok(
-            Event::new(EventKind::Access(AccessKind::Any)).set_flag(Flag::Rescan)
-        ))
-        .unwrap();
+        tx.send(
+            Ok(Event::new(EventKind::Access(AccessKind::Any)).set_flag(Flag::Rescan)),
+            Instant::now(),
+        );
         wait_for_files(&store, &["missed.rs"]).await;
 
         fs::write(root.join("late.rs"), "fn late() {}\n").unwrap();
-        tx.send(Err(notify::Error::generic("test backend error")))
-            .unwrap();
+        tx.send(
+            Err(notify::Error::generic("test backend error")),
+            Instant::now(),
+        );
         wait_for_files(&store, &["missed.rs", "late.rs"]).await;
     }
 
