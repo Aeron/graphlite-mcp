@@ -209,7 +209,8 @@ and [settings paths][zed-settings].
 Ask the agent to call [`graph_stats`](tools.md#graph_stats). A new project
 starts indexing on first use by default. Poll while `startup` is `pending`.
 The tool reference explains when to run a full index before relying on results.
-GraphLite exposes nine `graph_*` tools; clients may prefix their names.
+GraphLite exposes nine `graph_*` tools; clients may prefix their names. See the
+[navigation workflow](graph.md#navigation-workflow) for what to do next.
 
 If the graph is empty after a full scan and you expected results, check that
 GraphLite selected the intended project and that its Rust, Go, or Python files

@@ -94,6 +94,7 @@ project paths, shared workers, and upgrades.
 
 - [Code graph](docs/graph.md)
 - [MCP tools](docs/tools.md)
+- [Benchmarks and measured results](docs/benchmarks.md)
 
 ## Contributing
 

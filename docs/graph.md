@@ -99,6 +99,19 @@ backend errors or missed-event notifications. After changing ignore rules,
 run a full `graph_index` without a path to reconcile indexed files with the
 current rules.
 
+## Navigation workflow
+
+1. Use [`graph_stats`](tools.md#graph_stats) to check that the index is ready.
+   For an unfamiliar project, use `graph_hubs` to find highly connected symbols.
+2. Use `graph_find` for name prefixes and grep for exact text. Run
+   `graph_file_symbols` on a candidate file to find the relevant lines before
+   reading it.
+3. Follow `graph_callers` or `graph_callees` to trace relationships. Use
+   `graph_neighbors` for one hop in each direction or `graph_traverse` for
+   deeper chains.
+4. Read the relevant source lines to verify behavior. Inferred call edges are
+   possible targets, not proof of dispatch.
+
 ## References
 
 [MemLite](https://github.com/Aeron/memlite-mcp) stores agent memories. Use its
