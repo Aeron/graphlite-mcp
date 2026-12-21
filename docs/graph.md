@@ -1,10 +1,10 @@
-# Code Graph
+# Code graph
 
-This document describes the shape of the code graph GraphLite builds from
-project source files. It applies uniformly to the MCP tools (see
-[tools.md](tools.md)) and the direct CLI (see
-[configuration.md](configuration.md)); both are thin interfaces over the
-same underlying store.
+The MCP tools and direct CLI use the same code graph. See [tools.md](tools.md)
+for the MCP tools and [cli.md](cli.md) for the CLI.
+
+GraphLite parses Rust, Go, and Python source files with Tree-sitter. It builds
+an index of symbols and directed relationships, not a full-text search index.
 
 ## Graph schema
 
@@ -30,16 +30,17 @@ from persisted call sites against a same-language name index; see
 
 ## FQN format
 
-All symbols use: `{relative_file_path}::{container}::{name}` or
-`{relative_file_path}::{name}` for top-level. File keys use UTF-8 and preserve
-literal backslashes on Unix. Scans report non-UTF-8 source paths as unsupported
-rather than indexing them under lossy aliases.
+A fully qualified name (FQN) is `{relative_file_path}::{container}::{name}`
+or `{relative_file_path}::{name}` for top-level symbols. File keys use UTF-8
+and preserve literal backslashes on Unix. Scans report non-UTF-8 source paths
+as unsupported rather than indexing them under lossy aliases.
 
 If an older cache indexed a filename containing a literal backslash, run a
 full forced index to repair keys and their FQNs. Update any saved references
 that used the old keys.
 
 Examples:
+
 - `src/db/store.rs`: file node
 - `src/db/store.rs::GraphStore`: struct
 - `src/db/store.rs::GraphStore::open`: method
@@ -54,6 +55,12 @@ modules. `crate::` type lookup is limited to conventional `lib.rs` and `main.rs`
 crate roots. Trait-qualified method names remain distinct. If there is no
 matching same-file type declaration, the file node contains the method instead.
 GraphLite does not guess cross-file type links or chase reexports.
+
+Colliding Rust method names can include the receiver and trait arguments,
+as in `a.rs::S::From<u8>::from`. Remaining ties and repeated Go initializers
+use source order within each group (`b.go::init#1`, `b.go::init#2`). Adding,
+removing, or reordering declarations can change these keys or which body an
+ordinal refers to.
 
 ## Call-graph resolution
 
@@ -88,9 +95,29 @@ call sites. Update saved references to affected method FQNs, for example
 
 Watcher and explicit scans use the same project ignore rules and index only
 regular source files. The watcher reconciles directory moves and rescans after
-backend errors or missed-event notifications.
+backend errors or missed-event notifications. After changing ignore rules,
+run a full `graph_index` without a path to reconcile indexed files with the
+current rules.
 
-The elected worker manages one database per active project and starts one
-watcher per project if watching is on. MCP proxies forward graph operations
-to the worker. When it exits, the proxies elect a replacement. See
-[shared worker election](configuration.md#shared-worker-election).
+## References
+
+[MemLite](https://github.com/Aeron/memlite-mcp) stores agent memories. Use its
+optional `refs` field to point from a memory to a GraphLite symbol. For example,
+pass this to MemLite's `memory_store` tool:
+
+```json
+{
+  "items": [
+    {
+      "content": "GraphLite stores indexed symbols and edges in a local SQLite database.",
+      "summary": "Code graph storage",
+      "memory_type": "project",
+      "refs": ["src/db/store.rs::GraphStore"]
+    }
+  ]
+}
+```
+
+An agent can pass the stored name to `graph_callers` or `graph_neighbors` to
+explore that symbol in GraphLite. Reindexing does not rewrite saved references.
+Use `graph_file_symbols` to check affected names and update references manually.

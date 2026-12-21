@@ -1,11 +1,12 @@
-# Tools Reference
+# Tools reference
 
-GraphLite exposes nine MCP tools. See [graph.md](graph.md) for the schema and
-symbol names, and [configuration.md](configuration.md) for CLI commands and
-settings.
+GraphLite exposes the nine MCP tools below. See [graph.md](graph.md) for the
+schema and symbol names, the [CLI reference](cli.md) for direct commands,
+[configuration](configuration.md) for storage and worker settings, or the
+[README](../README.md#usage) for installation.
 
 MCP requests and tool arguments use JSON. Structured tool results are
-encoded as [TOON](https://toonformat.dev). Row-oriented results use tables
+encoded as [TOON v4.1](https://toonformat.dev). Row-oriented results use tables
 that avoid repeating keys; `graph_stats` and `graph_index` use nested
 objects for grouped counts. TOON displays DEL, C1 controls, and Unicode line
 separators in string values as visible `\u{...}` escapes. Use CLI `--format json`
@@ -21,9 +22,9 @@ means the row budget omitted results, not that the requested depth was reached.
 
 ## Direct CLI
 
-Every tool below is also available as `graphlite tool <name>` (names
-omit the `graph_` prefix). See [configuration.md](configuration.md) for the
-full command and flag reference.
+Every tool below is also available as `graphlite tool <name>`. CLI names
+omit the `graph_` prefix. See the [CLI reference](cli.md) for commands,
+options, and flags.
 
 ## graph_index
 
