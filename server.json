@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Aeron/graphlite-mcp",
+  "title": "GraphLite MCP",
+  "description": "Local code graph MCP server and CLI for AI agents.",
+  "repository": {
+    "url": "https://github.com/Aeron/graphlite-mcp",
+    "source": "github",
+    "id": "1507399537"
+  },
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/Aeron/graphlite-mcp#usage",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "graphlite-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ]
+    }
+  ]
+}
