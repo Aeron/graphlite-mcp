@@ -1,6 +1,6 @@
 # GraphLite MCP
 
-A local-only MCP server and command-line tool for navigating code structure. It
+A local MCP server and command-line tool for navigating code structure. It
 uses [tree-sitter](https://github.com/tree-sitter/tree-sitter) to parse source
 and [libSQL](https://github.com/tursodatabase/libsql) to store the code graph in
 SQLite.
@@ -64,8 +64,18 @@ So, that’s it. I hope you’ll find it useful and enjoyable.
 
 ## Usage
 
-GraphLite runs as a standalone `graphlite` binary. To build or install it from
-source, see the [building guide](docs/building.md).
+GraphLite runs as a standalone `graphlite` binary. Download it from the
+[releases page](https://github.com/Aeron/graphlite-mcp/releases) or install with
+Homebrew.
+
+For Cargo installation, source builds, and development commands, see the
+[building guide](docs/building.md).
+
+Install with Homebrew:
+
+```sh
+brew install aeron/tap/graphlite-mcp
+```
 
 Configure your MCP client to run `graphlite serve`. No special `AGENTS.md`
 instructions are required. You can optionally add
