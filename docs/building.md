@@ -43,3 +43,17 @@ just test -- --test-threads=1
 `just check` checks formatting, runs Clippy on all targets, and runs tests.
 Build, install, lint, and test recipes forward extra arguments to Cargo.
 `just run` forwards them to GraphLite.
+
+## Releases
+
+Update `Cargo.toml`, `Cargo.lock`, and `server.json` together. Run
+`mcp-publisher validate` to check the Registry manifest without publishing.
+Push the version bump to `main` and wait for Testing to pass on that exact
+push. Then push a bare numeric tag matching `Cargo.toml`. Manual Testing runs
+do not count toward the release gate.
+
+Release builds and smoke-tests the extracted archive on Linux x86-64, Linux
+ARM64, and Apple Silicon. It checks the packaged Cargo source and promotes a
+GitHub draft only after verifying the uploaded archive digests. Do not publish
+the draft by hand. Use **Re-run failed jobs** to retry. If staged artifacts have
+expired, rerun all jobs or dispatch Release on the tag.

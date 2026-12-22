@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+
+jobs:
+  verify-testing:
+    name: Verify tagged commit passed Testing
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify successful Testing run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          run_url=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow testing.yml \
+            --branch main --event push --commit "$commit" --status success \
+            --limit 1 --json url --jq '.[].url')
+          if [ -z "$run_url" ]; then
+            echo "::error::No successful Testing run from a push to main for $commit."
+            exit 1
+          fi
+          echo "Verified Testing run: $run_url"
+
+  build:
+    name: Build and stage (${{ matrix.target }})
+    needs: verify-testing
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate tag and package version
+        run: python3 .github/scripts/release.py "$RELEASE_TAG"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Build and smoke-test archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target "$TARGET" --target-dir target
+          python3 .github/scripts/release.py "$RELEASE_TAG" --stage "$TARGET"
+      - name: Verify packaged Cargo source
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo publish --dry-run --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          # Keeping names stable across attempts so successful shards can be reused
+          name: graphlite-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  publish-release:
+    name: Verify and publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: graphlite-*
+          path: staged
+      - name: Verify assets before promotion or retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release.py "$RELEASE_TAG" --promote staged
+
+  publish-crate:
+    name: Publish Cargo package
+    needs: publish-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check whether crate version is already published
+        id: crate
+        run: python3 .github/scripts/release.py "$RELEASE_TAG" --check-published >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.crate.outputs.published == 'false'
+        with:
+          toolchain: stable
+      - name: Publish to crates.io
+        if: steps.crate.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked # arbitre ignore=use-trusted-publishing
+      - name: Keep existing crate version
+        if: steps.crate.outputs.published == 'true'
+        run: echo "Crate version $RELEASE_TAG is already published; skipping Cargo publication."
