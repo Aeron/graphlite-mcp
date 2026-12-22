@@ -4,6 +4,16 @@ Building GraphLite requires Rust 1.91 or newer and a native build toolchain.
 GraphLite uses Unix sockets and file locks for its shared worker. The commands
 below are for macOS and Linux.
 
+## Prebuilt binary requirements
+
+The Apple Silicon release binary targets macOS 11.0 or newer. Raw Linux release
+archives for x86-64 and ARM64 require glibc 2.34 or newer and the GCC runtime
+(`libgcc_s.so.1`). The Homebrew formula uses Homebrew's Linux loader and library
+paths, so Homebrew can provide compatible runtime libraries when needed.
+
+Release CI smoke-tests on macOS 15 and Ubuntu 24.04, not on the minimum runtimes.
+Intel macOS, musl Linux, and Windows binaries are not provided.
+
 ## Install with Cargo
 
 From the repository root, install the release binary into Cargo's binary
